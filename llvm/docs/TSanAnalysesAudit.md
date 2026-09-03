@@ -37,7 +37,8 @@ commit and a positive control that still elides. Reach is measured per commit
 | 13 | a store reached from a lock-free path counted as protected (held-lock record from an intermediate visit; found during the audit, reproduced on 297881ddc1c5) | worklist seeded with the entry only; empty held set never recorded | LO-3/5 — fixed c8debe12f363 |
 | 14 | an access after `pthread_mutex_timedlock` (or a timed/clock rwlock, `mtx_timedlock`) counted as protected on the timeout path, which the runtime treats as no lock (found in the second read of the consolidated tree, reproduced on 7d856d641027) | timed acquisitions were unconditional in the lock table; only try-locks were conditional | LO-6 — fixed 3d70ff61f640 (static counts unchanged: no timed locks in memcached, sqlite3.c, shell.c) |
 | 15 | `main(){ start_worker(); g = 1; }` with the thread that writes `g` started inside a call this unit has no body for — a helper in another unit, a library's initialisation; an indirect call in a helper likewise (the STC-3 decision, closed 2026-09-04; reproduced on 3d70ff61f640 by `preservation_stc_unknown_external.c`: the race unreported in 8/8 runs, reported 8/8 after) | a bodiless callee was MultiThreaded (per-unit) or SingleThreaded (whole-program), never a creator; an indirect call outside `main` was skipped by the fixpoint | STC-3 — fixed 198e1b5c1332 (with STC-3b: a static constructor that starts a thread makes `main` multi-threaded from its entry) |
-| 16 | dominance across `qsort` whose comparator releases a lock that another thread acquires before writing the location (the sync-free-default decision, closed 2026-09-04; reproduced on 3d70ff61f640 by `elim-by-dominance-tli-sync-free-table.ll`) | `TLI::isSyncFree` answered true for every library function its blocklist did not name — every file, directory and time system call, `qsort`, `strtok`, the `_unlocked` stream family | DE-6 — fixed in the last commit on tsan-dev |
+| 16 | dominance across `qsort` whose comparator releases a lock that another thread acquires before writing the location (the sync-free-default decision, closed 2026-09-04; reproduced on 3d70ff61f640 by `elim-by-dominance-tli-sync-free-table.ll`) | `TLI::isSyncFree` answered true for every library function its blocklist did not name — every file, directory and time system call, `qsort`, `strtok`, the `_unlocked` stream family | DE-6 — fixed 92f2b95e9d83 |
+| 17 | a store after `__kmpc_fork_call` counted as protected although the microtask, which the fork runs on the calling thread too, released the lock (found in the STC-3 design review; reproduced on 3d70ff61f640 by `fork-call-runs-on-caller.ll`) | LO's callback exemption assumed every known thread creator runs its routine only on the new thread | LO-7 — fixed in the last commit on tsan-dev |
 
 ## Design versus paper
 
@@ -132,7 +133,14 @@ acquisitions. Opaque calls (indirect, non-transparent declarations) —
 policy C as decided: may release any non-private mutex and a private one
 only through a callback; private = local-linkage global used only as a
 mutex operand; callback candidates = externally visible functions and
-address-taken locals other than thread start routines. Cost on memcached:
+address-taken locals other than thread start routines. The start-routine
+exemption is exact to the creators that run the routine only on the new
+thread (`pthread_create`, `__pthread_create_2_1`, `thrd_create`,
+`std::thread`'s start): an OpenMP fork runs its microtask on the calling
+thread as well, and a fiber on the same OS thread, so a routine handed to
+`__kmpc_fork_call`, `__kmpc_fork_teams`, `__kmpc_fork_call_if` or
+`__tsan_create_fiber` may release the caller's mutex — `fixed:LO-7` (the
+last commit on tsan-dev). Cost on memcached:
 LO alone 46 → 9 elisions (its mutexes are external globals). Must-analysis
 initialisation and the recording of held sets from an intermediate iteration
 — `pending:LO-3/5` (predicted; the constructed counterexample did not
@@ -175,7 +183,7 @@ including libfuncs and intrinsics — `fixed:DE-3` (3b23aa757035; yield
 unchanged at -O2 where the attributes are inferred); fd I/O (`read/write/pread/pwrite/open`)
 fell to the sync-free default although TSan's interceptors make them
 release/acquire edges — `fixed:DE-5` (450fc39a8545, listed as not
-sync-free); the default itself inverted — `fixed:DE-6` (this commit: the
+sync-free); the default itself inverted — `fixed:DE-6` (92f2b95e9d83: the
 table now names the sync-free functions — mathematics, integer and bit
 operations, memory and string operations on the caller's buffers,
 conversions, formatting into buffers, byte order — and every other library
@@ -299,7 +307,7 @@ intrinsic without nosync/no-memory attributes (x86 fences probed: three
 stores kept); every fd-synchronising interceptor that is a library function
 (`read/pread/write/pwrite/open/open64`) is listed as not sync-free, and
 `fstatvfs` is an FD_ACCESS, not a sync. Found and fixed: shape 14, timed
-acquisitions (LO-6, the last commit on tsan-dev; gate on it 12 × 292/0 and check-tsan 371/0;
+acquisitions (LO-6, 3d70ff61f640; gate on it 12 × 292/0 and check-tsan 371/0;
 the gate on 7d856d641027 before it the same). Recorded assumptions, not holes: a plain
 `pthread_mutex_lock` returning an error is assumed not to happen (the
 runtime records the lock only on success; a program that proceeds after a
@@ -401,7 +409,7 @@ Lines as of b4bf8b8f4613.
 |---|---|---|---|
 | `doesArgEscape` (1417) | does libc retain the argument | fixed:EA-8 (bfaa2b859100: `setbuf/setvbuf` retain arg 1, realloc arg 0 aliases the result); default true sound | tli-retention |
 | `isReturnValueEscaping` (1723) | does libc return non-fresh memory | fixed:EA-8 (bfaa2b859100: `realloc` family escaping; section III left as is, unreachable for pointer returns) | tli-retention |
-| `isSyncFree` (1836) | libc function synchronises? | fixed:DE-5 (450fc39a8545: fd I/O not sync-free); fixed:DE-6 (this commit: an explicit sync-free list, unlisted ⇒ not sync-free; the blocklist kept and tested first) | elim-by-dominance-across-fd-io, elim-by-dominance-tli-sync-free-table |
+| `isSyncFree` (1836) | libc function synchronises? | fixed:DE-5 (450fc39a8545: fd I/O not sync-free); fixed:DE-6 (92f2b95e9d83: an explicit sync-free list, unlisted ⇒ not sync-free; the blocklist kept and tested first) | elim-by-dominance-across-fd-io, elim-by-dominance-tli-sync-free-table |
 | `isLockAcquireFunction` / `isLockReleaseFunction` (2123/2148) | exact-name lock tables | sound; LO now has the same exact-name discipline (LO-1) | elim-by-dominance-across-acq-rel-* |
 
 ### SingleThreaded.cpp / .h
@@ -434,7 +442,7 @@ Lines as of b4bf8b8f4613.
 | `getLockCallInfo` | classify a call as lock/unlock | — | fixed:LO-1 (exact tables); defined wrappers go through summaries | exact-names · lines 94.44%, branches 94.44% |
 | `handleLock` (181), `handleUnlock` (200) | state transitions | — | sound (no assert; pair only with an acquisition) | lock-identity.ll · lines 83.33%, branches 22.73% |
 | `applyTransferFunc` | transfer incl. callee releases, exit acquisitions, opaque calls | interprocedural must-lockset | fixed:LO-2 (20c178992bfd); unknown release clears — sound | callee-releases, external-call-policy · lines 96.43%, branches 70.00% |
-| `computeReleaseSummaries`, `mayBeCalledBack`, `isPrivateMutex`, `applyOpaqueCall`, `applyCalleeReleases` | syntactic may-release facts, callback set, private-mutex policy C | interprocedural must-lockset | fixed:LO-2 — sound: releases are a may-set applied as definite; a thread start routine cannot release the creator's mutex | external-call-policy · lines 98.86%, branches 83.33% |
+| `computeReleaseSummaries`, `mayBeCalledBack`, `startsRoutineOnNewThreadOnly`, `isPrivateMutex`, `applyOpaqueCall`, `applyCalleeReleases` | syntactic may-release facts, callback set, private-mutex policy C | interprocedural must-lockset | fixed:LO-2 — sound: releases are a may-set applied as definite; a thread start routine cannot release the creator's mutex — **fixed:LO-7** (the last commit on tsan-dev): only for creators that run it solely on the new thread; OpenMP forks and fibers run it on the caller | external-call-policy, fork-call-runs-on-caller · lines 100.00%, branches 88.89% |
 | `buildSummary` | per-function fixpoint + exit state | — | fixed:LO-3/5 (c8debe12f363): every block seeded once in RPO; the held-lock record is replaced on every visit and erased when empty | stale-held-record · lines 100.00%, branches 66.67% |
 | `doIPALockOwnershipAnalysis` (378) | bottom-up SCC iteration | — | sound | — · lines 95.45%, branches 85.71% |
 | `loadSummary`, `writeSummary` | whole-program summaries: external entities only, sorted, id-stamped; overlay on the per-unit result | whole-program mode | fixed:S (fafbebedb41e) | summary-whole-program.ll · lines 100.00%, branches 75.00% |
@@ -467,7 +475,7 @@ Lines as of b4bf8b8f4613.
 | `createInstrIndexMap` (1458), `getReverseReachable` (1467) | indices; predecessor closure (memoised) | — | sound | elim-by-dominance-paths |
 | `locationCovers` (1494) | must-alias and size coverage | condition 2 | sound (stronger than the paper) | elim-by-dominance-locations |
 | `isTsanAtomic` (1527) | atomic access | — | sound | — · lines 100.00%, branches 100.00% |
-| `classifySyncEffect` (1537) | acquire/release/unknown/may-not-return per instruction | conditions 4/5 | fixed:DE-5 (450fc39a8545); fixed:DE-6 (this commit, through `isSyncFree`'s inverted default); fixed:DE-3 (3b23aa757035, termination bit for every call); fixed:DE-2 (2aa46b60cb86, explicit SFI pointer) | elim-by-dominance-across-fd-io, elim-by-dominance-tli-sync-free-table, across-acq-rel-*, across-intrinsics |
+| `classifySyncEffect` (1537) | acquire/release/unknown/may-not-return per instruction | conditions 4/5 | fixed:DE-5 (450fc39a8545); fixed:DE-6 (92f2b95e9d83, through `isSyncFree`'s inverted default); fixed:DE-3 (3b23aa757035, termination bit for every call); fixed:DE-2 (2aa46b60cb86, explicit SFI pointer) | elim-by-dominance-across-fd-io, elim-by-dominance-tli-sync-free-table, across-acq-rel-*, across-intrinsics |
 | `isInstrDangerous` (1604) | any sync effect | — | sound | — |
 | `scanPaths` (1619) | union of effects on all paths, incl. the removed access's cycle | conditions 4/5 | sound; DE-4 root re-check added (dc7d9e0a8a20) | elim-by-dominance-paths, elim-by-dominance-chain-across-latch |
 | `eliminateInstrByPrePostDominance` (1720) | find covers, chain them | Props. really-red / post | sound (chains argued and, since dc7d9e0a8a20, re-scanned against the root); dead `ToRemove` test hygiene | elim-by-*-simple/diamond/coverage |
@@ -512,6 +520,73 @@ tests — `race_on_barrier2.c` (either side reports), `fd_location_closed.cpp`
 re-replay shows reported in 3/20 stock runs and 4–7/20 under SWMR, DE,
 DE+peel and sound-only: a timing-dependent report in every configuration,
 stock included, now listed with the other two.
+
+## Verification after STC-3, DE-6 and LO-7 (2026-09-04)
+
+The tree after the three fixes (working tree over `3d70ff61f640`; the same
+code was then committed as the three commits named in the commit map and
+rebuilt for the stamp). The 12-configuration TSan suite matrix 293/0 in
+every configuration (one test more than before: the end-to-end
+`preservation_stc_unknown_external.c`); `check-tsan` 372/0; the faithful
+K=5 report replay against stock (295 tests, 138 reporting) L1-identical in
+every configuration, the only "other" buckets the documented
+non-deterministic `race_on_barrier2.c` and `fork_atexit.cpp`; `check-llvm`
+31556 passed, 0 failed; `check-clang` 33721 passed, 0 failed. Every new
+negative test was run against the frozen parent (`3d70ff61f640`'s `opt`
+and `clang`) and fails there at the intended check; the end-to-end test's
+race is unreported in 8/8 runs of the parent's STC build and reported in
+8/8 runs of the new one (stock: 4/4 in both).
+
+Reach, static instrumented-access counts at -O2 (`-fsanitize=thread`,
+`grep -c __tsan_(read|write|unaligned)`), frozen parent `3d70ff61f640`
+against the new tree, before the `-tsan-thread-free-names` option was
+added (it changes nothing when unset):
+
+| configuration | memcached (26 modules) old → new | sqlite3.c old → new | shell.c old → new |
+|---|---|---|---|
+| stock | 6911 → 6911 | 56636 → 56636 | 6452 → 6452 |
+| STC | 6515 → 6910 | 56636 → 56636 | 4336 → 6447 |
+| SWMR | 6893 → 6911 | 56636 → 56636 | 6380 → 6452 |
+| LO | 6902 → 6902 | 56636 → 56636 | 6452 → 6452 |
+| sound-only | 6356 → 6760 | 55725 → 55725 | 4235 → 6304 |
+| DE | 6672 → 6672 | 55699 → 55699 | 6302 → 6312 |
+| DE+peel | 7510 → 7510 | 61323 → 61323 | 7409 → 7419 |
+| AllOpt+peel | 6865 → 7338 | 60380 → 60380 | 4757 → 7254 |
+| AllOpt+peel, per-unit `-tsan-whole-program` | 5975 → 6941 | — | — |
+
+What the numbers say. DE-6 costs ten accesses on shell.c and none on
+memcached or sqlite3.c: on this code the unlisted library calls that sit
+between a covering access and a covered one are rare, and the sync-free
+summary's propagation changes nothing at -O2. LO-7 costs nothing (no OpenMP
+forks or fibers in the three programs). STC-3 removes nearly all of the
+single-threaded-context yield on memcached and shell.c, and SWMR's with it:
+memcached's `main` begins with `sanitycheck()`, whose first call is
+libevent's `event_get_version()`, and shell.c's `main` calls into sqlite3.c
+before anything else — a bodiless callee in both cases, so the
+single-threaded prefix ends at once and everything `main` calls afterwards
+is multi-threaded. That is the rule working as specified: the thread that
+races with the prefix is started inside exactly such a call in the general
+case, and the analysis cannot tell libevent from a thread pool by name. Two
+sound ways to recover the yield exist and are Alexey's to choose: the
+whole-program summaries (shell.c's callees are in the linked program and
+are found single-threaded there, so the seeded per-unit compile keeps its
+prefix — the `unknown-external-summary.ll` path), and the
+`-tsan-thread-free-names=<names>` option added with this change, which lets
+a project vouch for a library's API by exact name (libevent's `event_*`,
+say) on the user's responsibility while the default stays sound.
+sqlite3.c has no `main`, so STC never applied to it and its counts do not
+move.
+
+Coverage of the changed functions on the IR suites (shadow libraries with
+`-fprofile-instr-generate`, `llvm-cov` per function; lines / branches):
+`mayCreateThread` 92.59% / 85.71%, `isKnownThreadFree` 96.30% / 86.36%,
+`callbackParams` 100% / 100%, `isStdNamespaceName` 54.05% / 50.00% before
+the thunk and substitution cases were added to `unknown-external.ll`,
+`identifyBaseThreadCreators` 100% / 61.11%, `runSTMTAnalysis` 98.65% /
+50.00%, `computeMainMTBlocks` 90.00% / 75.00%, `ctorMayCreateThread`
+82.61% / 68.18%, `mayBeCalledBack` 100% / 88.89%,
+`startsRoutineOnNewThreadOnly` 100% / 100%, `isSyncFree` 27.58% / 51.37%
+(a table: only the named cases the tests call are counted as covered).
 
 ## Coverage
 
@@ -565,6 +640,7 @@ eight audit steps and the LO-6 fix with this ledger.
 | `a08292850aee`, `ad0623610ef6` (eviction counters; thirteen shapes, EA-7/8, RT-2) | `fe1e4f609675` |
 | `43111f84d936`, `f80e80b1dbe6` (summaries mode, evict_watch; final code before LO-6) | `48aebcf67c5d` |
 | `8e271eab146d` (LO-6, before the message rewrite) | `3d70ff61f640` |
+| the copy frozen from this commit (its hash in `TSAN_AUDIT_HASH`; STC-3, DE-6, LO-7) | the last commit on tsan-dev (this one) |
 
 | fixes (old hashes) | consolidated step |
 |---|---|
@@ -578,4 +654,5 @@ eight audit steps and the LO-6 fix with this ledger.
 | 44da093b1b45, babd3b0a01df, d6ea6277e35c tests; every ledger commit | `0f9437de0f82` |
 | 4b39e6bde9db LO-6 | `3d70ff61f640` |
 | STC-3, STC-3b | 198e1b5c1332 |
-| DE-6 | the last commit on tsan-dev (this one) |
+| DE-6 | 92f2b95e9d83 |
+| LO-7, this verification | the last commit on tsan-dev (this one) |

@@ -339,11 +339,28 @@ static const StringSet<> MutexAuxNames = {
     "omp_init_lock",         "omp_destroy_lock",       "omp_init_nest_lock",
     "omp_destroy_nest_lock"};
 
+/// Thread creators whose start routine runs only on the new thread. Not every
+/// known creator qualifies: __kmpc_fork_call and __kmpc_fork_teams run the
+/// microtask on the calling (master) thread as well as on the team, and a
+/// fiber started by __tsan_create_fiber runs on the same OS thread once it is
+/// switched to -- a routine handed to those may release, on the calling
+/// thread, a mutex the caller holds (LO-7).
+static bool startsRoutineOnNewThreadOnly(const Function &Callee) {
+  static const StringSet<> Names = {"pthread_create", "__pthread_create_2_1",
+                                    "thrd_create"};
+  const StringRef Name = Callee.getName();
+  if (Names.contains(Name))
+    return true;
+  return llvm::any_of(ThreadCreatorPrefixes, [&Name](StringRef Prefix) {
+    return Name.starts_with(Prefix);
+  });
+}
+
 /// Whether an opaque call could invoke \p F synchronously on the calling
 /// thread. An externally visible function can be called from anywhere. A
 /// local one only if its address is taken -- except as the start routine of
-/// a thread creator: that runs on the new thread, which cannot release a
-/// mutex the creating thread holds.
+/// a thread creator that runs it only on the new thread, which cannot release
+/// a mutex the creating thread holds.
 static bool mayBeCalledBack(const Function &F) {
   if (!TsanWholeProgram && !F.hasLocalLinkage())
     return true;
@@ -353,7 +370,7 @@ static bool mayBeCalledBack(const Function &F) {
       continue;
     if (CB && CB->isArgOperand(&U)) {
       const Function *Callee = CB->getCalledFunction();
-      if (Callee && isKnownThreadCreator(*Callee))
+      if (Callee && startsRoutineOnNewThreadOnly(*Callee))
         continue;
     }
     return true;
