@@ -21,6 +21,9 @@
 
 namespace llvm {
 
+class CallBase;
+class TargetLibraryInfo;
+
 /// Whether an analysis may seed itself from a summary written while compiling
 /// an earlier translation unit.
 ///
@@ -65,7 +68,7 @@ const std::string SummaryHeaderSWMR =
 const SmallDenseSet<StringRef, 8> KnownThreadCreators = {
     "pthread_create",      "__pthread_create_2_1",
     "thrd_create",         "__kmpc_fork_call",
-    "__kmpc_fork_teams",
+    "__kmpc_fork_teams",   "__kmpc_fork_call_if",
     // A fiber is a second logical thread of control in the same OS thread.
     // TSan models one as a thread, and so must we: without this, a program
     // whose concurrency is entirely fiber-based looked single-threaded
@@ -84,6 +87,27 @@ constexpr StringRef ThreadCreatorPrefixes[] = {
 
 /// Whether \p F starts a thread, by exact name or mangled prefix.
 bool isKnownThreadCreator(const Function &F);
+
+/// Whether a function this module has no body for is known not to start a
+/// thread: an intrinsic (other than the few that wrap a call to arbitrary
+/// code), a library function TargetLibraryInfo recognises by name and
+/// prototype, a callback carrier (whose callbacks are judged per call site,
+/// see callbackParams), an exact name from the POSIX/glibc/runtime allowlist,
+/// a closed runtime family by prefix, or a member of namespace std other than
+/// the thread-starting ones. Everything else may start a thread: a call into
+/// code this unit cannot see -- another unit of the program, libevent, a
+/// plugin -- is exactly where the thread that races with the caller's next
+/// access gets created (STC-3). Processes are not threads: fork, posix_spawn,
+/// system and exec are thread-free.
+bool isKnownThreadFree(const Function &F, const TargetLibraryInfo &TLI);
+
+/// The parameter indices through which the library function \p F receives a
+/// callback it may invoke -- qsort's comparator, signal's handler,
+/// pthread_once's initialiser. Empty for a function that takes none (or one
+/// whose callback arrives through memory, such as sigaction, which is then
+/// not thread-free at all). A carrier's own body starts no thread; whether
+/// the call does depends on the callback passed at each call site.
+ArrayRef<unsigned> callbackParams(const Function &F);
 
 /// Collect the instructions that access \p V, looking through constant
 /// expressions.
@@ -178,8 +202,20 @@ private:
   /// True if \p BB contains a call that may start a thread.
   bool blockCreatesThreads(const BasicBlock &BB) const;
 
-  /// True if \p I may start a thread.
+  /// True if the call \p CB may start a thread, judged against \p Map (the
+  /// map under construction during the fixpoint, or the final one): the
+  /// callee is unknown (indirect call, inline asm), a known creator, mapped
+  /// as a creator -- which after identifyBaseThreadCreators includes every
+  /// declaration not known thread-free -- or a callback carrier handed a
+  /// callback that is not a constant or is itself a creator.
+  bool mayCreateThread(const CallBase &CB, const FuncTypeMap &Map) const;
+
+  /// True if \p I may start a thread, against the final map.
   bool mayCreateThread(const Instruction &I) const;
+
+  /// Whether a static constructor of this module may start a thread; then
+  /// main is multi-threaded from its entry.
+  bool ctorMayCreateThread() const;
 
   /// Propagate multi-threadedness forward through main's CFG, so that the
   /// prefix of main that runs before any thread exists can still be left
@@ -213,7 +249,11 @@ private:
   /// @return false on success, true if analysis cannot be performed
   bool runSTMTAnalysis();
 
-  /// Find all base functions-thread creators
+  /// Seed the map: every function named as a thread creator, and every
+  /// declaration that is not known thread-free (STC-3) -- the latter so that
+  /// the fixpoint's ordinary "calls a creator" propagation makes their callers
+  /// creators. Must run after loadSummary: a declaration the whole-program
+  /// summary found single-threaded is thereby known not to create threads.
   void identifyBaseThreadCreators();
 
   /// Recursively marks all callees of a function as multi-threaded in the

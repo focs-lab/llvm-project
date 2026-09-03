@@ -35,7 +35,8 @@ commit and a positive control that still elides. Reach is measured per commit
 | 11 | dominance across `write(2)` | `TLI::isSyncFree` defaults true | DE-5 — fixed 450fc39a8545 |
 | 12 | post-dominance across `read(2)` | same | DE-5 — fixed 450fc39a8545 |
 | 13 | a store reached from a lock-free path counted as protected (held-lock record from an intermediate visit; found during the audit, reproduced on 297881ddc1c5) | worklist seeded with the entry only; empty held set never recorded | LO-3/5 — fixed c8debe12f363 |
-| 14 | an access after `pthread_mutex_timedlock` (or a timed/clock rwlock, `mtx_timedlock`) counted as protected on the timeout path, which the runtime treats as no lock (found in the second read of the consolidated tree, reproduced on 7d856d641027) | timed acquisitions were unconditional in the lock table; only try-locks were conditional | LO-6 — fixed in the last commit on tsan-dev (static counts unchanged: no timed locks in memcached, sqlite3.c, shell.c) |
+| 14 | an access after `pthread_mutex_timedlock` (or a timed/clock rwlock, `mtx_timedlock`) counted as protected on the timeout path, which the runtime treats as no lock (found in the second read of the consolidated tree, reproduced on 7d856d641027) | timed acquisitions were unconditional in the lock table; only try-locks were conditional | LO-6 — fixed 3d70ff61f640 (static counts unchanged: no timed locks in memcached, sqlite3.c, shell.c) |
+| 15 | `main(){ start_worker(); g = 1; }` with the thread that writes `g` started inside a call this unit has no body for — a helper in another unit, a library's initialisation; an indirect call in a helper likewise (the STC-3 decision, closed 2026-09-04; reproduced on 3d70ff61f640 by `preservation_stc_unknown_external.c`: the race unreported in 8/8 runs, reported 8/8 after) | a bodiless callee was MultiThreaded (per-unit) or SingleThreaded (whole-program), never a creator; an indirect call outside `main` was skipped by the fixpoint | STC-3 — fixed in the last commit on tsan-dev (with STC-3b: a static constructor that starts a thread makes `main` multi-threaded from its entry) |
 
 ## Design versus paper
 
@@ -53,10 +54,48 @@ functions" is not applied to a *creator's* callees — `pending:STC-1`; (b) a
 function this unit never calls and never takes the address of defaults to ST,
 which is only valid with whole-program visibility — `pending:STC-2` (per-TU:
 external linkage ⇒ MT); (c) a call to a bodiless function is not a possible
-thread creation — `pending:STC-3`; (d) the paper's "program starts at `main`,
-never called" is assumed and unchecked. The dynamic variant (`th:stc-dyn`) is
-implemented as the paper says: counter in the runtime, incremented at create,
-decremented at join, guard load `monotonic` and never instrumented — `sound`.
+thread creation — `fixed:STC-3` (this commit; see below); (d) the paper's
+"program starts at `main`, never called" is assumed and unchecked; a static
+constructor of this unit that starts a thread now makes `main`
+multi-threaded from its entry — `fixed:STC-3b` (same commit) — while
+constructors of other units remain the assumption. The dynamic variant
+(`th:stc-dyn`) is implemented as the paper says: counter in the runtime,
+incremented at create, decremented at join, guard load `monotonic` and never
+instrumented — `sound`.
+
+*STC-3, the rule.* A call may start a thread if its callee is unknown (an
+indirect call, inline asm), a known creator, a function mapped as a creator,
+or a callback carrier (`qsort`, `signal`, `pthread_once`, `atexit`, …)
+handed a callback that is not a constant or is itself a creator. Every
+declaration is seeded as a creator unless it is *known thread-free*: an
+intrinsic (other than the statepoint/patchpoint/branch-funnel wrappers), a
+library function TargetLibraryInfo recognises by name and prototype, a
+carrier, a name the whole-program summary found single-threaded, an exact
+name from the POSIX/glibc/runtime allowlist in SingleThreaded.cpp, a closed
+runtime family by prefix (`__tsan_`, `__sanitizer_`, `Annotate`, `__cxa_`,
+`_Unwind_`, `__kmpc_`, `omp_`, `__isoc99_`, `__isoc23_`, the fortify
+`__…_chk` shape), or a member of namespace `std` other than
+`std::thread`'s members, `std::async`, the future machinery and
+`std::jthread`. Kept creators on purpose: `sigaction` (the handler arrives
+in a struct through memory), `clone`, `timer_create`, `mq_notify`, `aio_*`,
+`getaddrinfo_a`, `dlopen`/`dlclose`, `daemon`, `qsort_r`, `__once_proxy`
+(so `std::call_once` is a creator), every non-libc library. Processes are
+not threads: `fork`, `vfork`, `posix_spawn`, `system`, `popen`, `exec*`
+are thread-free. The same predicate now decides `main`'s per-block
+classification and the fixpoint's per-call-site test, so an indirect call or
+a creating callback in a helper is no longer missed. Recorded assumptions:
+a libc/libstdc++ name binds to that library (the assumption EA's and LO's
+library tables already make); inline asm counts as creation (a raw `clone`
+syscall is possible, `rdtsc` pays for it). Cost: memcached's
+single-threaded prefix now ends at `event_init()` (libevent, bodiless),
+before `stats_init`, `conn_init`, `assoc_init`, `slabs_init` and
+`memcached_thread_init`; `signal(SIGINT, handler)` with a constant handler,
+`setbuf`, `getopt_long`, `getrlimit`/`setrlimit` and `getpwnam` stay
+thread-free. A project may vouch for further exact names with
+`-tsan-thread-free-names=<names>` (a hidden option; the default list stays
+sound on its own, a listed name is the user's responsibility, a known
+creator cannot be overridden). Measured deltas in the verification section
+at the end.
 
 ### SWMR (`3a-2-swmr.tex`, Prop. swmr)
 
@@ -258,8 +297,9 @@ the gate on 7d856d641027 before it the same). Recorded assumptions, not holes: a
 runtime records the lock only on success; a program that proceeds after a
 failed plain lock is outside the model, unlike the timed variants whose
 timeout is a normal path); thread creation through `clone()` or a
-`timer_create` SIGEV_THREAD notification is not on the creator list — the
-unknown-external question (STC-3) covers it.
+`timer_create` SIGEV_THREAD notification is not on the creator list — closed
+by STC-3 on 2026-09-04: neither name is thread-free, so both calls end the
+single-threaded prefix.
 
 Branches: the audit branch was merged linearly into `tsan-dev` (main
 branch); merged and superseded TSan branches were moved under `archive/`,
@@ -361,15 +401,16 @@ Lines as of b4bf8b8f4613.
 | function | contract | preserves | verdict | tests |
 |---|---|---|---|---|
 | `collectAccessingInstrs` (45) | users of a global through ConstantExpr/alias | over-approximation of accesses | sound | aggregate-and-st-only.ll · lines 90.00%, branches 60.00% |
-| `isKnownThreadCreator` (58) | creator by exact name / mangled prefix | rule 2 | sound; single list after NAMES-1 | thread-creators.ll · lines 100.00%, branches 100.00% |
+| `isKnownThreadCreator` (58) | creator by exact name / mangled prefix (`__kmpc_fork_call_if` added) | rule 2 | sound; single list after NAMES-1 | thread-creators.ll · lines 100.00%, branches 100.00% |
+| `isKnownThreadFree`, `callbackParams`, `isStdNamespaceName`, `intrinsicWrapsCall` (new) | is a bodiless function known not to start a thread: intrinsic, TLI-recognised library function, carrier, exact allowlist, closed prefix families, namespace std minus thread starters | rule 2 | fixed:STC-3 (this commit): tables, unlisted ⇒ creator; recorded assumption: a libc/libstdc++ name binds to that library | unknown-external.ll, thread-free-names.ll · lines 96.30%, branches 86.36% |
 | `isSingleThreaded(Function*)` (67) | wholesale ST; `main` never | — | sound at the query | single-threaded.ll · lines 100.00%, branches 87.50% |
-| `mayCreateThread` (75) | call may start a thread | rule 2 | fixed:STC-3 (bodiless callee ⇒ false) | single-threaded-unknown-external · lines 100.00%, branches 100.00% |
-| `blockCreatesThreads` (97), `computeMainMTBlocks` (102) | MT blocks of `main` = successors of creating blocks, closed | rule 1/5 | sound | single-threaded.ll · lines 100.00%, branches 0.00% |
+| `mayCreateThread` (75) | call may start a thread: unknown callee, known or mapped creator, carrier handed a non-constant or creating callback; one predicate for `main`'s blocks and the fixpoint | rule 2 | **fixed:STC-3** (this commit; before, a bodiless callee answered false and the fixpoint skipped indirect calls) | unknown-external.ll, single-threaded-unknown-external.ll, swmr-unknown-external.ll, preservation_stc_unknown_external.c · lines 92.59%, branches 85.71% |
+| `blockCreatesThreads` (97), `computeMainMTBlocks` (102), `ctorMayCreateThread` (new) | MT blocks of `main` = successors of creating blocks, closed; the entry block when a static constructor of this unit is a creator | rule 1/5 | fixed:STC-3b (this commit) | single-threaded.ll, global-ctor-creates-threads.ll · lines 90.00%, branches 75.00% |
 | `propagateMTFromMain` (122) | callees of MT instructions of `main` | rule 5 | sound | single-threaded.ll · lines 100.00%, branches 83.33% |
 | `isSingleThreaded(Instruction*)` (143) | per-instruction in `main` | rule 1 | sound | preservation_stc_main.cpp · lines 100.00%, branches 87.50% |
-| `identifyBaseThreadCreators` (165) | seed creators | rule 2 | sound | thread-creators.ll · lines 100.00%, branches 62.50% |
+| `identifyBaseThreadCreators` (165) | seed creators, and every declaration not known thread-free (after `loadSummary`, whose declarations are exempt) | rule 2 | fixed:STC-3 (this commit) | thread-creators.ll, unknown-external.ll, unknown-external-summary.ll · lines 100.00%, branches 61.11% |
 | `markFuncAndAllCalleesAsMultithreaded` (175) | mark F and callees MT | rule 4 | **fixed:STC-1** (no-op at its call site) | single-threaded-creator-callee · lines 100.00%, branches 75.00% |
-| `runSTMTAnalysis` (199) | fixpoint over the call graph | rules 1-5 | fixed:STC-2 (default ST for unseen functions) | single-threaded-linkage · lines 100.00%, branches 53.95% |
+| `runSTMTAnalysis` (199) | fixpoint over the call graph; `mayCreateThread` at every call-site edge | rules 1-5 | fixed:STC-2 (default ST for unseen functions); fixed:STC-3 (this commit: indirect calls and callbacks judged in every function, not only `main`) | single-threaded-linkage, unknown-external.ll · lines 98.65%, branches 50.00% |
 | ctor (286) | driver; ignores `runSTMTAnalysis`'s return | — | hygiene | — |
 | `findSWMRGlobals` (314) | globals never written in MT | Prop. swmr | **fixed:SWMR-1** | swmr.ll, swmr-linkage · lines 100.00%, branches 62.50% |
 | `print` (369), `createLogDir` (416), `writeSummary` (424), `readSummary` (451) | printer, summaries | whole-program mode | pending:S | (planned) · lines 100.00%, branches 100.00% |
@@ -515,7 +556,7 @@ eight audit steps and the LO-6 fix with this ledger.
 | `297881ddc1c5` tsan-audit-297881ddc1c5 (twelve shapes) | `53ff2c8868c8` |
 | `a08292850aee`, `ad0623610ef6` (eviction counters; thirteen shapes, EA-7/8, RT-2) | `fe1e4f609675` |
 | `43111f84d936`, `f80e80b1dbe6` (summaries mode, evict_watch; final code before LO-6) | `48aebcf67c5d` |
-| `8e271eab146d` (LO-6, before the message rewrite) | the last commit on tsan-dev (this one) |
+| `8e271eab146d` (LO-6, before the message rewrite) | `3d70ff61f640` |
 
 | fixes (old hashes) | consolidated step |
 |---|---|
@@ -527,4 +568,5 @@ eight audit steps and the LO-6 fix with this ledger.
 | 5eca63015f63 P3, 0d63553b3e43 RT-2, 248f45c260ef evict_watch | `fe1e4f609675` |
 | fafbebedb41e S, 9ef1fce44e2d PASS-1 | `48aebcf67c5d` |
 | 44da093b1b45, babd3b0a01df, d6ea6277e35c tests; every ledger commit | `0f9437de0f82` |
-| 4b39e6bde9db LO-6 | the last commit on tsan-dev (this one) |
+| 4b39e6bde9db LO-6 | `3d70ff61f640` |
+| STC-3, STC-3b | the last commit on tsan-dev (this one) |
