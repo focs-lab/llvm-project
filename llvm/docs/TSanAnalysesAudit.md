@@ -36,7 +36,8 @@ commit and a positive control that still elides. Reach is measured per commit
 | 12 | post-dominance across `read(2)` | same | DE-5 — fixed 450fc39a8545 |
 | 13 | a store reached from a lock-free path counted as protected (held-lock record from an intermediate visit; found during the audit, reproduced on 297881ddc1c5) | worklist seeded with the entry only; empty held set never recorded | LO-3/5 — fixed c8debe12f363 |
 | 14 | an access after `pthread_mutex_timedlock` (or a timed/clock rwlock, `mtx_timedlock`) counted as protected on the timeout path, which the runtime treats as no lock (found in the second read of the consolidated tree, reproduced on 7d856d641027) | timed acquisitions were unconditional in the lock table; only try-locks were conditional | LO-6 — fixed 3d70ff61f640 (static counts unchanged: no timed locks in memcached, sqlite3.c, shell.c) |
-| 15 | `main(){ start_worker(); g = 1; }` with the thread that writes `g` started inside a call this unit has no body for — a helper in another unit, a library's initialisation; an indirect call in a helper likewise (the STC-3 decision, closed 2026-09-04; reproduced on 3d70ff61f640 by `preservation_stc_unknown_external.c`: the race unreported in 8/8 runs, reported 8/8 after) | a bodiless callee was MultiThreaded (per-unit) or SingleThreaded (whole-program), never a creator; an indirect call outside `main` was skipped by the fixpoint | STC-3 — fixed in the last commit on tsan-dev (with STC-3b: a static constructor that starts a thread makes `main` multi-threaded from its entry) |
+| 15 | `main(){ start_worker(); g = 1; }` with the thread that writes `g` started inside a call this unit has no body for — a helper in another unit, a library's initialisation; an indirect call in a helper likewise (the STC-3 decision, closed 2026-09-04; reproduced on 3d70ff61f640 by `preservation_stc_unknown_external.c`: the race unreported in 8/8 runs, reported 8/8 after) | a bodiless callee was MultiThreaded (per-unit) or SingleThreaded (whole-program), never a creator; an indirect call outside `main` was skipped by the fixpoint | STC-3 — fixed 198e1b5c1332 (with STC-3b: a static constructor that starts a thread makes `main` multi-threaded from its entry) |
+| 16 | dominance across `qsort` whose comparator releases a lock that another thread acquires before writing the location (the sync-free-default decision, closed 2026-09-04; reproduced on 3d70ff61f640 by `elim-by-dominance-tli-sync-free-table.ll`) | `TLI::isSyncFree` answered true for every library function its blocklist did not name — every file, directory and time system call, `qsort`, `strtok`, the `_unlocked` stream family | DE-6 — fixed in the last commit on tsan-dev |
 
 ## Design versus paper
 
@@ -54,7 +55,7 @@ functions" is not applied to a *creator's* callees — `pending:STC-1`; (b) a
 function this unit never calls and never takes the address of defaults to ST,
 which is only valid with whole-program visibility — `pending:STC-2` (per-TU:
 external linkage ⇒ MT); (c) a call to a bodiless function is not a possible
-thread creation — `fixed:STC-3` (this commit; see below); (d) the paper's
+thread creation — `fixed:STC-3` (198e1b5c1332; see below); (d) the paper's
 "program starts at `main`, never called" is assumed and unchecked; a static
 constructor of this unit that starts a thread now makes `main`
 multi-threaded from its entry — `fixed:STC-3b` (same commit) — while
@@ -174,8 +175,15 @@ including libfuncs and intrinsics — `fixed:DE-3` (3b23aa757035; yield
 unchanged at -O2 where the attributes are inferred); fd I/O (`read/write/pread/pwrite/open`)
 fell to the sync-free default although TSan's interceptors make them
 release/acquire edges — `fixed:DE-5` (450fc39a8545, listed as not
-sync-free; inverting the default is `decision:Alexey`, with a dominance
-yield cost). Lock names were never a DE problem: `classifySyncEffect`
+sync-free); the default itself inverted — `fixed:DE-6` (this commit: the
+table now names the sync-free functions — mathematics, integer and bit
+operations, memory and string operations on the caller's buffers,
+conversions, formatting into buffers, byte order — and every other library
+function is treated as possibly synchronising: every file, directory and
+time system call, the `_unlocked` stream family, `strtok`, `qsort`; the
+inversion also propagates through the sync-free summary, since a function
+calling an unlisted library function is no longer sync-free; measured cost
+in the verification section at the end). Lock names were never a DE problem: `classifySyncEffect`
 always used TargetLibraryInfo's exact table; `invoke` callees not scanned — `fixed:DE-1`; the sync-free summary
 consulted its own not-yet-built static pointer — `fixed:DE-2`
 (2aa46b60cb86: a module analysis, explicit pointer; measured reach at -O2
@@ -393,7 +401,7 @@ Lines as of b4bf8b8f4613.
 |---|---|---|---|
 | `doesArgEscape` (1417) | does libc retain the argument | fixed:EA-8 (bfaa2b859100: `setbuf/setvbuf` retain arg 1, realloc arg 0 aliases the result); default true sound | tli-retention |
 | `isReturnValueEscaping` (1723) | does libc return non-fresh memory | fixed:EA-8 (bfaa2b859100: `realloc` family escaping; section III left as is, unreachable for pointer returns) | tli-retention |
-| `isSyncFree` (1836) | libc function synchronises? | fixed:DE-5 (450fc39a8545: fd I/O not sync-free; default still true — decision:Alexey) | elim-by-dominance-across-fd-io |
+| `isSyncFree` (1836) | libc function synchronises? | fixed:DE-5 (450fc39a8545: fd I/O not sync-free); fixed:DE-6 (this commit: an explicit sync-free list, unlisted ⇒ not sync-free; the blocklist kept and tested first) | elim-by-dominance-across-fd-io, elim-by-dominance-tli-sync-free-table |
 | `isLockAcquireFunction` / `isLockReleaseFunction` (2123/2148) | exact-name lock tables | sound; LO now has the same exact-name discipline (LO-1) | elim-by-dominance-across-acq-rel-* |
 
 ### SingleThreaded.cpp / .h
@@ -402,15 +410,15 @@ Lines as of b4bf8b8f4613.
 |---|---|---|---|---|
 | `collectAccessingInstrs` (45) | users of a global through ConstantExpr/alias | over-approximation of accesses | sound | aggregate-and-st-only.ll · lines 90.00%, branches 60.00% |
 | `isKnownThreadCreator` (58) | creator by exact name / mangled prefix (`__kmpc_fork_call_if` added) | rule 2 | sound; single list after NAMES-1 | thread-creators.ll · lines 100.00%, branches 100.00% |
-| `isKnownThreadFree`, `callbackParams`, `isStdNamespaceName`, `intrinsicWrapsCall` (new) | is a bodiless function known not to start a thread: intrinsic, TLI-recognised library function, carrier, exact allowlist, closed prefix families, namespace std minus thread starters | rule 2 | fixed:STC-3 (this commit): tables, unlisted ⇒ creator; recorded assumption: a libc/libstdc++ name binds to that library | unknown-external.ll, thread-free-names.ll · lines 96.30%, branches 86.36% |
+| `isKnownThreadFree`, `callbackParams`, `isStdNamespaceName`, `intrinsicWrapsCall` (new) | is a bodiless function known not to start a thread: intrinsic, TLI-recognised library function, carrier, exact allowlist, closed prefix families, namespace std minus thread starters | rule 2 | fixed:STC-3 (198e1b5c1332): tables, unlisted ⇒ creator; recorded assumption: a libc/libstdc++ name binds to that library | unknown-external.ll, thread-free-names.ll · lines 96.30%, branches 86.36% |
 | `isSingleThreaded(Function*)` (67) | wholesale ST; `main` never | — | sound at the query | single-threaded.ll · lines 100.00%, branches 87.50% |
-| `mayCreateThread` (75) | call may start a thread: unknown callee, known or mapped creator, carrier handed a non-constant or creating callback; one predicate for `main`'s blocks and the fixpoint | rule 2 | **fixed:STC-3** (this commit; before, a bodiless callee answered false and the fixpoint skipped indirect calls) | unknown-external.ll, single-threaded-unknown-external.ll, swmr-unknown-external.ll, preservation_stc_unknown_external.c · lines 92.59%, branches 85.71% |
-| `blockCreatesThreads` (97), `computeMainMTBlocks` (102), `ctorMayCreateThread` (new) | MT blocks of `main` = successors of creating blocks, closed; the entry block when a static constructor of this unit is a creator | rule 1/5 | fixed:STC-3b (this commit) | single-threaded.ll, global-ctor-creates-threads.ll · lines 90.00%, branches 75.00% |
+| `mayCreateThread` (75) | call may start a thread: unknown callee, known or mapped creator, carrier handed a non-constant or creating callback; one predicate for `main`'s blocks and the fixpoint | rule 2 | **fixed:STC-3** (198e1b5c1332; before, a bodiless callee answered false and the fixpoint skipped indirect calls) | unknown-external.ll, single-threaded-unknown-external.ll, swmr-unknown-external.ll, preservation_stc_unknown_external.c · lines 92.59%, branches 85.71% |
+| `blockCreatesThreads` (97), `computeMainMTBlocks` (102), `ctorMayCreateThread` (new) | MT blocks of `main` = successors of creating blocks, closed; the entry block when a static constructor of this unit is a creator | rule 1/5 | fixed:STC-3b (198e1b5c1332) | single-threaded.ll, global-ctor-creates-threads.ll · lines 90.00%, branches 75.00% |
 | `propagateMTFromMain` (122) | callees of MT instructions of `main` | rule 5 | sound | single-threaded.ll · lines 100.00%, branches 83.33% |
 | `isSingleThreaded(Instruction*)` (143) | per-instruction in `main` | rule 1 | sound | preservation_stc_main.cpp · lines 100.00%, branches 87.50% |
-| `identifyBaseThreadCreators` (165) | seed creators, and every declaration not known thread-free (after `loadSummary`, whose declarations are exempt) | rule 2 | fixed:STC-3 (this commit) | thread-creators.ll, unknown-external.ll, unknown-external-summary.ll · lines 100.00%, branches 61.11% |
+| `identifyBaseThreadCreators` (165) | seed creators, and every declaration not known thread-free (after `loadSummary`, whose declarations are exempt) | rule 2 | fixed:STC-3 (198e1b5c1332) | thread-creators.ll, unknown-external.ll, unknown-external-summary.ll · lines 100.00%, branches 61.11% |
 | `markFuncAndAllCalleesAsMultithreaded` (175) | mark F and callees MT | rule 4 | **fixed:STC-1** (no-op at its call site) | single-threaded-creator-callee · lines 100.00%, branches 75.00% |
-| `runSTMTAnalysis` (199) | fixpoint over the call graph; `mayCreateThread` at every call-site edge | rules 1-5 | fixed:STC-2 (default ST for unseen functions); fixed:STC-3 (this commit: indirect calls and callbacks judged in every function, not only `main`) | single-threaded-linkage, unknown-external.ll · lines 98.65%, branches 50.00% |
+| `runSTMTAnalysis` (199) | fixpoint over the call graph; `mayCreateThread` at every call-site edge | rules 1-5 | fixed:STC-2 (default ST for unseen functions); fixed:STC-3 (198e1b5c1332: indirect calls and callbacks judged in every function, not only `main`) | single-threaded-linkage, unknown-external.ll · lines 98.65%, branches 50.00% |
 | ctor (286) | driver; ignores `runSTMTAnalysis`'s return | — | hygiene | — |
 | `findSWMRGlobals` (314) | globals never written in MT | Prop. swmr | **fixed:SWMR-1** | swmr.ll, swmr-linkage · lines 100.00%, branches 62.50% |
 | `print` (369), `createLogDir` (416), `writeSummary` (424), `readSummary` (451) | printer, summaries | whole-program mode | pending:S | (planned) · lines 100.00%, branches 100.00% |
@@ -459,7 +467,7 @@ Lines as of b4bf8b8f4613.
 | `createInstrIndexMap` (1458), `getReverseReachable` (1467) | indices; predecessor closure (memoised) | — | sound | elim-by-dominance-paths |
 | `locationCovers` (1494) | must-alias and size coverage | condition 2 | sound (stronger than the paper) | elim-by-dominance-locations |
 | `isTsanAtomic` (1527) | atomic access | — | sound | — · lines 100.00%, branches 100.00% |
-| `classifySyncEffect` (1537) | acquire/release/unknown/may-not-return per instruction | conditions 4/5 | fixed:DE-5 (450fc39a8545); fixed:DE-3 (3b23aa757035, termination bit for every call); fixed:DE-2 (2aa46b60cb86, explicit SFI pointer) | elim-by-dominance-across-fd-io, across-acq-rel-*, across-intrinsics |
+| `classifySyncEffect` (1537) | acquire/release/unknown/may-not-return per instruction | conditions 4/5 | fixed:DE-5 (450fc39a8545); fixed:DE-6 (this commit, through `isSyncFree`'s inverted default); fixed:DE-3 (3b23aa757035, termination bit for every call); fixed:DE-2 (2aa46b60cb86, explicit SFI pointer) | elim-by-dominance-across-fd-io, elim-by-dominance-tli-sync-free-table, across-acq-rel-*, across-intrinsics |
 | `isInstrDangerous` (1604) | any sync effect | — | sound | — |
 | `scanPaths` (1619) | union of effects on all paths, incl. the removed access's cycle | conditions 4/5 | sound; DE-4 root re-check added (dc7d9e0a8a20) | elim-by-dominance-paths, elim-by-dominance-chain-across-latch |
 | `eliminateInstrByPrePostDominance` (1720) | find covers, chain them | Props. really-red / post | sound (chains argued and, since dc7d9e0a8a20, re-scanned against the root); dead `ToRemove` test hygiene | elim-by-*-simple/diamond/coverage |
@@ -569,4 +577,5 @@ eight audit steps and the LO-6 fix with this ledger.
 | fafbebedb41e S, 9ef1fce44e2d PASS-1 | `48aebcf67c5d` |
 | 44da093b1b45, babd3b0a01df, d6ea6277e35c tests; every ledger commit | `0f9437de0f82` |
 | 4b39e6bde9db LO-6 | `3d70ff61f640` |
-| STC-3, STC-3b | the last commit on tsan-dev (this one) |
+| STC-3, STC-3b | 198e1b5c1332 |
+| DE-6 | the last commit on tsan-dev (this one) |

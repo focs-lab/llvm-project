@@ -2044,11 +2044,307 @@ bool TargetLibraryInfo::isSyncFree(LibFunc F) const {
 
     return false; // These functions are NOT sync-free.
 
-  default:
-    // All other functions (mathematical, string operations without memory
-    // allocation, I/O with _unlocked suffix, buffer operations like
-    // sprintf/sscanf, etc.) are considered sync-free.
+  // Functions that ARE sync-free: they take no lock, touch no descriptor or
+  // stream, and call nothing of the caller's.
+
+  // Mathematics: no shared state beyond errno, which is thread-local and no
+  // happens-before edge.
+  case LibFunc_acos:
+  case LibFunc_acos_finite:
+  case LibFunc_acosf:
+  case LibFunc_acosf_finite:
+  case LibFunc_acosh:
+  case LibFunc_acosh_finite:
+  case LibFunc_acoshf:
+  case LibFunc_acoshf_finite:
+  case LibFunc_acoshl:
+  case LibFunc_acoshl_finite:
+  case LibFunc_acosl:
+  case LibFunc_acosl_finite:
+  case LibFunc_asin:
+  case LibFunc_asin_finite:
+  case LibFunc_asinf:
+  case LibFunc_asinf_finite:
+  case LibFunc_asinh:
+  case LibFunc_asinhf:
+  case LibFunc_asinhl:
+  case LibFunc_asinl:
+  case LibFunc_asinl_finite:
+  case LibFunc_atan:
+  case LibFunc_atan2:
+  case LibFunc_atan2_finite:
+  case LibFunc_atan2f:
+  case LibFunc_atan2f_finite:
+  case LibFunc_atan2l:
+  case LibFunc_atan2l_finite:
+  case LibFunc_atanf:
+  case LibFunc_atanh:
+  case LibFunc_atanh_finite:
+  case LibFunc_atanhf:
+  case LibFunc_atanhf_finite:
+  case LibFunc_atanhl:
+  case LibFunc_atanhl_finite:
+  case LibFunc_atanl:
+  case LibFunc_cabs:
+  case LibFunc_cabsf:
+  case LibFunc_cabsl:
+  case LibFunc_cbrt:
+  case LibFunc_cbrtf:
+  case LibFunc_cbrtl:
+  case LibFunc_ceil:
+  case LibFunc_ceilf:
+  case LibFunc_ceill:
+  case LibFunc_copysign:
+  case LibFunc_copysignf:
+  case LibFunc_copysignl:
+  case LibFunc_cos:
+  case LibFunc_cosf:
+  case LibFunc_cosh:
+  case LibFunc_cosh_finite:
+  case LibFunc_coshf:
+  case LibFunc_coshf_finite:
+  case LibFunc_coshl:
+  case LibFunc_coshl_finite:
+  case LibFunc_cosl:
+  case LibFunc_cospi:
+  case LibFunc_cospif:
+  case LibFunc_erf:
+  case LibFunc_erff:
+  case LibFunc_erfl:
+  case LibFunc_exp:
+  case LibFunc_exp10:
+  case LibFunc_exp10_finite:
+  case LibFunc_exp10f:
+  case LibFunc_exp10f_finite:
+  case LibFunc_exp10l:
+  case LibFunc_exp10l_finite:
+  case LibFunc_exp2:
+  case LibFunc_exp2_finite:
+  case LibFunc_exp2f:
+  case LibFunc_exp2f_finite:
+  case LibFunc_exp2l:
+  case LibFunc_exp2l_finite:
+  case LibFunc_exp_finite:
+  case LibFunc_expf:
+  case LibFunc_expf_finite:
+  case LibFunc_expl:
+  case LibFunc_expl_finite:
+  case LibFunc_expm1:
+  case LibFunc_expm1f:
+  case LibFunc_expm1l:
+  case LibFunc_fabs:
+  case LibFunc_fabsf:
+  case LibFunc_fabsl:
+  case LibFunc_floor:
+  case LibFunc_floorf:
+  case LibFunc_floorl:
+  case LibFunc_fmax:
+  case LibFunc_fmaxf:
+  case LibFunc_fmaxl:
+  case LibFunc_fmin:
+  case LibFunc_fminf:
+  case LibFunc_fminl:
+  case LibFunc_fmod:
+  case LibFunc_fmodf:
+  case LibFunc_fmodl:
+  case LibFunc_frexp:
+  case LibFunc_frexpf:
+  case LibFunc_frexpl:
+  case LibFunc_ldexp:
+  case LibFunc_ldexpf:
+  case LibFunc_ldexpl:
+  case LibFunc_log:
+  case LibFunc_log10:
+  case LibFunc_log10_finite:
+  case LibFunc_log10f:
+  case LibFunc_log10f_finite:
+  case LibFunc_log10l:
+  case LibFunc_log10l_finite:
+  case LibFunc_log1p:
+  case LibFunc_log1pf:
+  case LibFunc_log1pl:
+  case LibFunc_log2:
+  case LibFunc_log2_finite:
+  case LibFunc_log2f:
+  case LibFunc_log2f_finite:
+  case LibFunc_log2l:
+  case LibFunc_log2l_finite:
+  case LibFunc_log_finite:
+  case LibFunc_logb:
+  case LibFunc_logbf:
+  case LibFunc_logbl:
+  case LibFunc_logf:
+  case LibFunc_logf_finite:
+  case LibFunc_logl:
+  case LibFunc_logl_finite:
+  case LibFunc_modf:
+  case LibFunc_modff:
+  case LibFunc_modfl:
+  case LibFunc_nearbyint:
+  case LibFunc_nearbyintf:
+  case LibFunc_nearbyintl:
+  case LibFunc_pow:
+  case LibFunc_pow_finite:
+  case LibFunc_powf:
+  case LibFunc_powf_finite:
+  case LibFunc_powl:
+  case LibFunc_powl_finite:
+  case LibFunc_remainder:
+  case LibFunc_remainderf:
+  case LibFunc_remainderl:
+  case LibFunc_rint:
+  case LibFunc_rintf:
+  case LibFunc_rintl:
+  case LibFunc_round:
+  case LibFunc_roundeven:
+  case LibFunc_roundevenf:
+  case LibFunc_roundevenl:
+  case LibFunc_roundf:
+  case LibFunc_roundl:
+  case LibFunc_sin:
+  case LibFunc_sincospi_stret:
+  case LibFunc_sincospif_stret:
+  case LibFunc_sinf:
+  case LibFunc_sinh:
+  case LibFunc_sinh_finite:
+  case LibFunc_sinhf:
+  case LibFunc_sinhf_finite:
+  case LibFunc_sinhl:
+  case LibFunc_sinhl_finite:
+  case LibFunc_sinl:
+  case LibFunc_sinpi:
+  case LibFunc_sinpif:
+  case LibFunc_sqrt:
+  case LibFunc_sqrt_finite:
+  case LibFunc_sqrtf:
+  case LibFunc_sqrtf_finite:
+  case LibFunc_sqrtl:
+  case LibFunc_sqrtl_finite:
+  case LibFunc_tan:
+  case LibFunc_tanf:
+  case LibFunc_tanh:
+  case LibFunc_tanhf:
+  case LibFunc_tanhl:
+  case LibFunc_tanl:
+  case LibFunc_trunc:
+  case LibFunc_truncf:
+  case LibFunc_truncl:
+  // Integer and bit operations.
+  case LibFunc_abs:
+  case LibFunc_labs:
+  case LibFunc_llabs:
+  case LibFunc_ffs:
+  case LibFunc_ffsl:
+  case LibFunc_ffsll:
+  case LibFunc_fls:
+  case LibFunc_flsl:
+  case LibFunc_flsll:
+  // Memory operations on caller-provided buffers. TSan intercepts them as
+  // range accesses, not as synchronisation.
+  case LibFunc_memcpy:
+  case LibFunc_memmove:
+  case LibFunc_memset:
+  case LibFunc_memcmp:
+  case LibFunc_memchr:
+  case LibFunc_memrchr:
+  case LibFunc_mempcpy:
+  case LibFunc_memccpy:
+  case LibFunc_bcmp:
+  case LibFunc_bcopy:
+  case LibFunc_bzero:
+  case LibFunc_memset_pattern4:
+  case LibFunc_memset_pattern8:
+  case LibFunc_memset_pattern16:
+  case LibFunc_memcpy_chk:
+  case LibFunc_memmove_chk:
+  case LibFunc_memset_chk:
+  case LibFunc_mempcpy_chk:
+  case LibFunc_memccpy_chk:
+  // String operations on caller-provided buffers. strtok keeps static state
+  // between calls and is not listed; strtok_r is.
+  case LibFunc_strlen:
+  case LibFunc_strnlen:
+  case LibFunc_strcmp:
+  case LibFunc_strncmp:
+  case LibFunc_strcasecmp:
+  case LibFunc_strncasecmp:
+  case LibFunc_strcoll:
+  case LibFunc_strxfrm:
+  case LibFunc_strcpy:
+  case LibFunc_strncpy:
+  case LibFunc_strcat:
+  case LibFunc_strncat:
+  case LibFunc_strlcpy:
+  case LibFunc_strlcat:
+  case LibFunc_stpcpy:
+  case LibFunc_stpncpy:
+  case LibFunc_strchr:
+  case LibFunc_strrchr:
+  case LibFunc_strstr:
+  case LibFunc_strpbrk:
+  case LibFunc_strspn:
+  case LibFunc_strcspn:
+  case LibFunc_strtok_r:
+  case LibFunc_dunder_strtok_r:
+  case LibFunc_wcslen:
+  case LibFunc_strcpy_chk:
+  case LibFunc_strncpy_chk:
+  case LibFunc_strcat_chk:
+  case LibFunc_strncat_chk:
+  case LibFunc_strlcpy_chk:
+  case LibFunc_strlcat_chk:
+  case LibFunc_strlen_chk:
+  case LibFunc_stpcpy_chk:
+  case LibFunc_stpncpy_chk:
+  // Numeric conversions: read the locale, take no lock.
+  case LibFunc_atof:
+  case LibFunc_atoi:
+  case LibFunc_atol:
+  case LibFunc_atoll:
+  case LibFunc_strtod:
+  case LibFunc_strtof:
+  case LibFunc_strtol:
+  case LibFunc_strtold:
+  case LibFunc_strtoll:
+  case LibFunc_strtoul:
+  case LibFunc_strtoull:
+  // Character classification.
+  case LibFunc_isascii:
+  case LibFunc_isdigit:
+  case LibFunc_toascii:
+  // Formatting into and scanning from caller-provided buffers: no FILE, no
+  // stream lock. The stream versions are on the list above.
+  case LibFunc_sprintf:
+  case LibFunc_snprintf:
+  case LibFunc_vsprintf:
+  case LibFunc_vsnprintf:
+  case LibFunc_sscanf:
+  case LibFunc_vsscanf:
+  case LibFunc_siprintf:
+  case LibFunc_small_sprintf:
+  case LibFunc_dunder_isoc99_sscanf:
+  case LibFunc_sprintf_chk:
+  case LibFunc_snprintf_chk:
+  case LibFunc_vsprintf_chk:
+  case LibFunc_vsnprintf_chk:
+  // Byte order.
+  case LibFunc_htonl:
+  case LibFunc_htons:
+  case LibFunc_ntohl:
+  case LibFunc_ntohs:
+
     return true;
+
+  default:
+    // A library function this table does not name is not known to be
+    // sync-free. The previous default assumed the opposite, which made
+    // every LibFunc absent from the list above silently sync-free -- among
+    // them every file, directory and time system call, qsort with its
+    // callback into the program, and whatever LLVM adds to the table later.
+    // The intrinsic side (Intrinsic::isIntrinsicSyncFree) fell the same way
+    // and was inverted for the same reason. An unlisted function costs a
+    // dominance elision at most; a misnamed one costs a race.
+    return false;
   }
 }
 
