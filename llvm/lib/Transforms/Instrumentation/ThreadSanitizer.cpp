@@ -90,6 +90,7 @@
 #include <fstream>
 #include <array>
 #include <bitset>
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
@@ -408,6 +409,14 @@ static cl::opt<bool> ClDELoopRanges(
              "sync-free counted innermost loop that sweep one contiguous "
              "extent with one range call per exit edge"),
     cl::Hidden);
+static cl::opt<bool> ClDEAllPaths(
+    "tsan-de-all-paths", cl::init(false), cl::Hidden,
+    cl::desc("Dominance-based elimination, both modes: after dominance, also "
+             "take an access as covered when every path that reaches it has "
+             "checked its location (same address, at least as wide, a write "
+             "for a write) since the last instruction that may release; found "
+             "by a forward must-dataflow over the CFG to a fixed point. Off "
+             "with -tsan-loop-guard or -tsan-batch-checks"));
 static cl::opt<bool> ClDENoAssumedFinite(
     "tsan-de-no-assumed-finite", cl::init(false), cl::Hidden,
     cl::desc("Loop ranges and post-dominance take a loop to end only if scalar "
@@ -742,6 +751,12 @@ STATISTIC(NumMemTransferSrcUnchecked,
           "Number of memcpy/memmove whose source read check is dropped "
           "(-tsan-memintrin-one-side)");
 STATISTIC(NumOmittedByDominance, "Number of accesses ignored due to dominance");
+STATISTIC(NumCoveredByAllPaths,
+          "Number of accesses covered on every path but by no single dominating "
+          "check (-tsan-de-all-paths)");
+STATISTIC(NumAllPathsGateWithheld,
+          "Number of removed accesses withheld from the all-paths facts because "
+          "post-dominance removed their cover");
 STATISTIC(NumDELoopRangeSites,
           "Accesses checked by a range call on their loop's exit edges");
 STATISTIC(NumDELoopRangeGroups, "Contiguous streams checked as ranges");
@@ -764,6 +779,8 @@ const char kTsanModuleCtorName[] = "tsan.module_ctor";
 const char kTsanInitName[] = "__tsan_init";
 const char kTsanLoObjPrivateCtorName[] = "tsan.loobj.private_ctor";
 const char kTsanLoObjPrivateEnableName[] = "__tsan_lo_obj_private_enable";
+const char kTsanLoObjCtorName[] = "tsan.loobj.ctor";
+const char kTsanLoObjEnableName[] = "__tsan_lo_obj_enable";
 
 //===----------------------------------------------------------------------===//
 // LO-OBJ-G: lock ownership relative to an object, with a run-time lock test
@@ -2030,6 +2047,10 @@ private:
       const DominatorTreeBase<BasicBlock, IsPostDom> *DTBase, AAResults *AA,
       const TargetLibraryInfo &TLI, const LoopInfo *LI, ScalarEvolution *SE,
       const DominatorTree *DT);
+  /// -tsan-de-all-paths: after dominance, cover an access whose location every
+  /// path has checked since the last instruction that may release.
+  void eliminateInstrByAllPaths(SmallVectorImpl<InstructionInfo> &AllInstr,
+                                const TargetLibraryInfo &TLI);
 
   /// True if DomInst's instrumentation call covers everything CurrInst's
   /// would: the same address, and at least as many bytes.
@@ -2053,6 +2074,11 @@ private:
 
   /// Accesses that some removed access relies on as its cover.
   SmallPtrSet<const Instruction *, 16> DECoverUsed;
+  /// Removal mode: the accesses dominance removed, each with the root of its
+  /// cover chain. While the root's check stays, the location is checked at the
+  /// removed access's own point with nothing between that may release, so the
+  /// all-paths dataflow may take it as a check there (-tsan-de-all-paths).
+  SmallVector<std::pair<Instruction *, Instruction *>, 16> DERemovedByDom;
   /// Covers whose covered checks removal mode deleted: if a write, its check
   /// keeps its record when it reports (audit A38, F1).
   SmallPtrSet<const Instruction *, 16> DEKeepCover;
@@ -2276,6 +2302,16 @@ void insertModuleCtor(Module &M) {
       /*InitArgs=*/{},
       // This callback is invoked when the functions are created the first
       // time. Hook them into the global ctors list in that case:
+      [&](Function *Ctor, FunctionCallee) { appendToGlobalCtors(M, Ctor, 0); });
+}
+
+/// LO-OBJ-G: tell the runtime that this program tests owners' locks, so that
+/// it runs the lock, unlock and free hooks behind those tests; a program
+/// without such a module pays one load for each.
+void insertLoObjCtor(Module &M) {
+  getOrCreateSanitizerCtorAndInitFunctions(
+      M, kTsanLoObjCtorName, kTsanLoObjEnableName,
+      /*InitArgTypes=*/{}, /*InitArgs=*/{},
       [&](Function *Ctor, FunctionCallee) { appendToGlobalCtors(M, Ctor, 0); });
 }
 
@@ -2571,6 +2607,8 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
     MAM.getResult<SingleThreaded>(M);
 
   insertModuleCtor(M);
+  if (!ClLoObjSpec.empty())
+    insertLoObjCtor(M);
   if (loObjPrivateMode())
     insertLoObjPrivateCtor(M);
 
@@ -4949,8 +4987,13 @@ void ThreadSanitizer::eliminateInstrByPrePostDominance(
   // The covered checks go; a cover that reports a race must keep its record,
   // as they would have been stored after it (audit A38, F1).
   for (size_t k = 0; k < AllInstr.size(); ++k)
-    if (ToRemove[k])
+    if (ToRemove[k]) {
       DEKeepCover.insert(AllInstr[CoverRoot[k]].Inst);
+      // A dominance cover runs before, so the location is checked at the
+      // removed access's own point; a post-dominance cover runs after.
+      if (!IsPostDom)
+        DERemovedByDom.push_back({AllInstr[k].Inst, AllInstr[findRoot(k)].Inst});
+    }
   SmallVector<InstructionInfo, 8> NewAllInstr;
   NewAllInstr.reserve(AllInstr.size() - RemovedCount);
   for (size_t k = 0; k < AllInstr.size(); ++k)
@@ -4965,6 +5008,254 @@ void ThreadSanitizer::eliminateInstrByPrePostDominance(
 
   LLVM_DEBUG(dbgs() << "=== " << (IsPostDom ? "Post-dominance" : "Dominance")
                     << " removed " << RemovedCount << " accesses ===\n");
+}
+
+/// -tsan-de-all-paths. Dominance covers an access with one check that runs
+/// before it on every path. A location can be checked on every path by
+/// different checks, none of which dominates the access: the two arms of a
+/// diamond, or a check before a loop and a re-check inside it after a call that
+/// may release (a condition-variable wait), with the access after the loop. A
+/// forward must-dataflow over the CFG finds those. A fact says "this address
+/// was checked, at least this wide, as a read or a write, since the last
+/// instruction that may release"; a block starts with the facts every
+/// predecessor leaves (meet = intersection), iterated to a fixed point from
+/// "everything", which is how loops are handled.
+///
+/// - Generate: every instrumented access still listed, whose check runs at its
+///   point (in verified mode a covered access keeps the hit test, which is
+///   stock's check); and in removal mode every access dominance removed, whose
+///   cover runs before it with nothing that may release in between, so the
+///   location is checked at its point too: a removed check generates only
+///   because its own cover is still valid there. That needs the cover's check
+///   to have stayed: post-dominance may have removed it for a later one, and
+///   then the removed access generates nothing.
+/// - An access this pass covers generates too. It is sound by induction along
+///   any run: at the entry nothing is assumed; if every fact reaching an
+///   access holds, a covered access finds its location checked by a fact at
+///   least as strong as its own, which still holds after it, check or no
+///   check. Starting from "everything" and intersecting at joins never lets a
+///   loop justify its own check: the entry edge brings only what was checked
+///   before the loop.
+/// - Kill: an instruction dominance may not cross (SYNC_BLOCKS_DOM) kills
+///   everything. A base defined in a loop names a new instance each time its
+///   block runs, and no kill is needed for that: some path reaches the
+///   definition for the first time, before any check of the base, and the meet
+///   intersects over every path, so no fact about a base reaches the block that
+///   defines it. The fixed point is asserted to say so; a kill there would hide
+///   a meet that drops an edge (audit A41, L2).
+/// - Cover: condition (2) of dominance, with the address taken as an SSA base
+///   and a constant offset (alias analysis answers for values evaluated
+///   together, and a fact carried around a loop is not): the same start, at
+///   least as wide, one granule each; a write only by a write. Volatile
+///   accesses under -tsan-distinguish-volatile and vtable-pointer stores do
+///   not generate, as they cover nothing under dominance either.
+///
+/// Covered accesses are verified or removed as dominance's are. In removal mode
+/// every remaining check of the same address may be the cover on some path, so
+/// each keeps its record on a race (audit A38, F1) and stays out of merging
+/// and loop ranges, which would move it. A function that calls setjmp is left
+/// alone: its second return enters a block by no edge of the CFG.
+void ThreadSanitizer::eliminateInstrByAllPaths(
+    SmallVectorImpl<InstructionInfo> &AllInstr, const TargetLibraryInfo &TLI) {
+  if (AllInstr.empty())
+    return;
+  Function &F = *AllInstr.front().Inst->getFunction();
+  if (functionCallsReturnsTwice(F))
+    return;
+  const DataLayout &DL = F.getParent()->getDataLayout();
+
+  auto isVolatileAccess = [](const Instruction *I) {
+    if (const auto *L = dyn_cast<LoadInst>(I))
+      return L->isVolatile();
+    if (const auto *S = dyn_cast<StoreInst>(I))
+      return S->isVolatile();
+    return false;
+  };
+  struct Addr {
+    const Value *Base;
+    int64_t Off;
+    uint64_t Size;
+  };
+  auto addrOf = [&](Instruction *I) -> std::optional<Addr> {
+    if (ClDistinguishVolatile && isVolatileAccess(I))
+      return std::nullopt;
+    // The size first: checksOneGranule asks for a fixed one, and a scalable
+    // vector has none (dominance's locationCovers checks in the same order).
+    const MemoryLocation Loc = MemoryLocation::get(I);
+    if (!Loc.Size.hasValue() || Loc.Size.isScalable())
+      return std::nullopt;
+    if (!checksOneGranule(I, DL))
+      return std::nullopt;
+    APInt Off(DL.getIndexTypeSizeInBits(Loc.Ptr->getType()), 0);
+    const Value *Base = Loc.Ptr->stripAndAccumulateConstantOffsets(
+        DL, Off, /*AllowNonInbounds=*/true);
+    if (Off.getSignificantBits() > 64)
+      return std::nullopt;
+    return Addr{Base, Off.getSExtValue(), Loc.Size.getValue().getFixedValue()};
+  };
+
+  // The facts: one per address, width and kind some check generates.
+  using FactKey = std::tuple<const Value *, int64_t, uint64_t, unsigned>;
+  DenseMap<FactKey, unsigned> FactIndex;
+  SmallVector<FactKey, 32> Facts;
+  DenseMap<const Instruction *, unsigned> GenAt;
+  auto generate = [&](Instruction *I, bool IsWrite) {
+    if (isa<StoreInst>(I) && isVtableAccess(I))
+      return;
+    if (const std::optional<Addr> A = addrOf(I)) {
+      const FactKey K{A->Base, A->Off, A->Size, unsigned(IsWrite)};
+      auto [It, New] = FactIndex.try_emplace(K, Facts.size());
+      if (New)
+        Facts.push_back(K);
+      GenAt[I] = It->second;
+    }
+  };
+  SmallPtrSet<const Instruction *, 32> Listed;
+  for (const InstructionInfo &II : AllInstr) {
+    Listed.insert(II.Inst);
+    generate(II.Inst, II.isWriteOperation());
+  }
+  for (const auto &[Removed, Root] : DERemovedByDom) {
+    if (Listed.contains(Root))
+      generate(Removed, isa<StoreInst>(Removed));
+    else
+      ++NumAllPathsGateWithheld;
+  }
+  if (Facts.empty())
+    return;
+  const unsigned N = Facts.size();
+
+  // The accesses that may be covered, each with the facts that would cover it.
+  DenseMap<const Instruction *, size_t> Candidate;
+  SmallVector<BitVector, 16> CoveredBy;
+  for (size_t k = 0; k < AllInstr.size(); ++k) {
+    const InstructionInfo &II = AllInstr[k];
+    if (II.Flags & InstructionInfo::kDEVerified)
+      continue; // covered by dominance already
+    const std::optional<Addr> A = addrOf(II.Inst);
+    if (!A)
+      continue;
+    BitVector By(N);
+    for (unsigned f = 0; f < N; ++f) {
+      const auto &[Base, Off, Size, IsWrite] = Facts[f];
+      if (Base == A->Base && Off == A->Off && Size >= A->Size &&
+          (IsWrite || !II.isWriteOperation()))
+        By.set(f);
+    }
+    if (By.none())
+      continue;
+    Candidate[II.Inst] = CoveredBy.size();
+    CoveredBy.push_back(std::move(By));
+  }
+  if (Candidate.empty())
+    return;
+
+  // An instruction dominance may not cross ends every fact.
+  DenseMap<const Instruction *, bool> Barrier;
+  auto isBarrier = [&](const Instruction &I) {
+    auto [It, New] = Barrier.try_emplace(&I, false);
+    if (New)
+      It->second = classifySyncEffect(&I, TLI, SFI) & SYNC_BLOCKS_DOM;
+    return It->second;
+  };
+  // The facts a block leaves, given those it starts with; with Found, the
+  // candidates that every path reaches with a covering fact.
+  auto transfer = [&](const BasicBlock &BB, BitVector Cur,
+                      SmallPtrSetImpl<const Instruction *> *Found) {
+    for (const Instruction &I : BB) {
+      if (isBarrier(I)) {
+        Cur.reset();
+        continue;
+      }
+      if (Found)
+        if (const auto C = Candidate.find(&I); C != Candidate.end())
+          if (Cur.anyCommon(CoveredBy[C->second]))
+            Found->insert(&I);
+      if (const auto G = GenAt.find(&I); G != GenAt.end())
+        Cur.set(G->second);
+    }
+    return Cur;
+  };
+
+  ReversePostOrderTraversal<Function *> RPOT(&F);
+  DenseMap<const BasicBlock *, BitVector> Out;
+  for (const BasicBlock *BB : RPOT)
+    Out[BB] = BitVector(N, true);
+  auto inOf = [&](const BasicBlock *BB) {
+    if (BB->isEntryBlock())
+      return BitVector(N);
+    BitVector In(N, true);
+    for (const BasicBlock *P : predecessors(BB))
+      if (const auto It = Out.find(P); It != Out.end())
+        In &= It->second; // an unreachable predecessor brings nothing
+    return In;
+  };
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (const BasicBlock *BB : RPOT) {
+      BitVector New = transfer(*BB, inOf(BB), nullptr);
+      if (New != Out[BB]) {
+        Out[BB] = std::move(New);
+        Changed = true;
+      }
+    }
+  }
+#ifndef NDEBUG
+  // The facts about bases each block defines: none may reach its entry.
+  DenseMap<const BasicBlock *, BitVector> DefinedHere;
+  for (unsigned f = 0; f < N; ++f)
+    if (const auto *Def = dyn_cast<Instruction>(std::get<0>(Facts[f]))) {
+      BitVector &D = DefinedHere[Def->getParent()];
+      if (D.empty())
+        D.resize(N);
+      D.set(f);
+    }
+#endif
+  SmallPtrSet<const Instruction *, 16> Covered;
+  for (const BasicBlock *BB : RPOT) {
+    BitVector In = inOf(BB);
+#ifndef NDEBUG
+    if (const auto It = DefinedHere.find(BB); It != DefinedHere.end())
+      assert(!In.anyCommon(It->second) &&
+             "a fact about a base reached the block that defines it");
+#endif
+    transfer(*BB, std::move(In), &Covered);
+  }
+  if (Covered.empty())
+    return;
+  NumCoveredByAllPaths += Covered.size();
+  LLVM_DEBUG(for (const Instruction *I : Covered) dbgs()
+             << "TSAN: all paths check the location of " << *I << "\n");
+
+  // Every remaining check of a covered access's address may be its cover on
+  // some path. Like dominance's covers, they stay where they are (no loop
+  // range, no merging into an earlier check); in removal mode they also keep
+  // their record on a race.
+  DenseMap<std::pair<const Value *, int64_t>, SmallVector<Instruction *, 4>>
+      Remaining;
+  for (const InstructionInfo &II : AllInstr)
+    if (!Covered.contains(II.Inst))
+      if (const std::optional<Addr> A = addrOf(II.Inst))
+        Remaining[{A->Base, A->Off}].push_back(II.Inst);
+  for (const Instruction *I : Covered)
+    if (const std::optional<Addr> A = addrOf(const_cast<Instruction *>(I)))
+      for (Instruction *Cover : Remaining.lookup({A->Base, A->Off})) {
+        DECoverUsed.insert(Cover);
+        if (!ClDEVerified)
+          DEKeepCover.insert(Cover);
+      }
+  if (ClDEVerified) {
+    for (InstructionInfo &II : AllInstr)
+      if (Covered.contains(II.Inst))
+        II.Flags |= InstructionInfo::kDEVerified;
+    return;
+  }
+  SmallVector<InstructionInfo, 8> Kept;
+  Kept.reserve(AllInstr.size() - Covered.size());
+  for (const InstructionInfo &II : AllInstr)
+    if (!Covered.contains(II.Inst))
+      Kept.push_back(II);
+  AllInstr.swap(Kept);
 }
 
 void ThreadSanitizer::InsertRuntimeIgnores(Function &F) {
@@ -5526,6 +5817,7 @@ bool ThreadSanitizer::sanitizeFunction(
   Cycles.reset();
   DECoverUsed.clear();
   DEKeepCover.clear();
+  DERemovedByDom.clear();
   NoAssumedFiniteCounts.clear();
   VerifiedHoistedShadow.clear();
   VerifiedHoistedBits.clear();
@@ -5546,6 +5838,7 @@ bool ThreadSanitizer::sanitizeFunction(
   // This is required to prevent instrumenting call to __tsan_init from within
   // the module constructor.
   if (F.getName() == kTsanModuleCtorName ||
+      F.getName() == kTsanLoObjCtorName ||
       F.getName() == kTsanLoObjPrivateCtorName)
     return false;
   // Naked functions can not have prologue/epilogue
@@ -5679,6 +5972,10 @@ bool ThreadSanitizer::sanitizeFunction(
       eliminateInstrByPrePostDominance(AllLoadsAndStores, PDT, AA, TLI, LI, SE,
                                        DT);
   }
+
+  if (ClDEAllPaths && (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom) &&
+      !ClLoopGuard && !ClBatchChecks)
+    eliminateInstrByAllPaths(AllLoadsAndStores, TLI);
 
   // After dominance has marked the accesses it covers, before anything below
   // changes the CFG.
@@ -8153,10 +8450,14 @@ static bool isUnsharedSource(Value *Ptr, const Function &F) {
   if (auto *GV = dyn_cast<GlobalVariable>(Obj))
     return GV->isConstant() && GV->hasDefinitiveInitializer() &&
            GV->hasExactDefinition() && !GV->hasSection();
+  // The use limit scales with LO-OBJ-G's copies, as in the other capture
+  // queries: each copy repeats the alloca's uses (audit A42 L4).
   if (isa<AllocaInst>(Obj))
     return ClOmitNonCaptured && !F.isPresplitCoroutine() &&
-           !PointerMayBeCaptured(Obj, /*ReturnCaptures=*/true,
-                                 /*StoreCaptures=*/true);
+           !PointerMayBeCaptured(
+               Obj, /*ReturnCaptures=*/true, /*StoreCaptures=*/true,
+               F.getFnAttributeAsParsedInteger("tsan-lo-obj-copies", 1) *
+                   getDefaultMaxUsesToExploreForCaptureTracking());
   return false;
 }
 

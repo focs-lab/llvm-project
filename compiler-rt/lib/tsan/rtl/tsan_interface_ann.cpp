@@ -26,6 +26,7 @@
 using namespace __tsan;
 
 namespace __tsan {
+atomic_uint8_t lo_obj_enabled;  // see tsan_rtl.h
 
 class ScopedAnnotation {
  public:
@@ -507,7 +508,7 @@ void __tsan_lo_obj_latch() {
 // "not held", and the checks run.
 INTERFACE_ATTRIBUTE
 int __tsan_lo_obj_held(void *owner, uptr lock_off, int lock_is_ptr) {
-  if (!owner || LoObjLatched())
+  if (!owner || LoObjLatched() || !LoObjEnabled())
     return 0;
   ThreadState *thr = cur_thread();
   if (thr->ignore_sync || thr->mset.Size() == 0)
@@ -770,7 +771,17 @@ static bool LoObjPrivateOwnedBy(ThreadState *thr, uptr owner, uptr root,
 // (layer (iii) only).
 INTERFACE_ATTRIBUTE
 void __tsan_lo_obj_private_enable() {
+  atomic_store(&lo_obj_enabled, 1, memory_order_relaxed);
   atomic_store(&lo_obj_private_enabled, 1, memory_order_relaxed);
+}
+
+// Called from the constructor the pass emits in every module compiled with
+// -tsan-lo-obj-spec. A thread fills a cache only after it has read the flag
+// set (__tsan_lo_obj_held), so its own later unlocks and frees read it set too
+// and clear what they must.
+INTERFACE_ATTRIBUTE
+void __tsan_lo_obj_enable() {
+  atomic_store(&lo_obj_enabled, 1, memory_order_relaxed);
 }
 
 // G-EA (private directives): __tsan_lo_obj_held's answer, or "private": the
@@ -784,7 +795,7 @@ INTERFACE_ATTRIBUTE
 int __tsan_lo_obj_held_or_private(void *owner, uptr lock_off, int lock_is_ptr,
                                   const void *conds, uptr nconds, void *root,
                                   uptr lock_type_size) {
-  if (!owner || LoObjLatched())
+  if (!owner || LoObjLatched() || !LoObjEnabled())
     return 0;
   const uptr o = (uptr)owner;
   const uptr span = lock_is_ptr ? sizeof(uptr) : 1;

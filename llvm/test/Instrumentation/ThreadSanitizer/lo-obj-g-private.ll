@@ -72,11 +72,13 @@ declare void @llvm.dbg.value(metadata, metadata, metadata)
 @pcache1_g = internal global { i32, i32, ptr } zeroinitializer, align 8, !dbg !60
 @g_list = global ptr null, align 8
 
-; CTOR: @llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] {{.*}}@tsan.module_ctor{{.*}}@tsan.loobj.private_ctor
+; Every spec gets tsan.loobj.ctor (__tsan_lo_obj_enable, lo-obj-enable.ll); private mode adds its own.
+; CTOR: @llvm.global_ctors = appending global [3 x { i32, ptr, ptr }] {{.*}}@tsan.module_ctor{{.*}}@tsan.loobj.ctor{{.*}}@tsan.loobj.private_ctor
 ; CTOR: @__tsan_lo_obj_cached_proots = external thread_local(initialexec) global [8 x i64]
 ; CTOR: define internal void @tsan.loobj.private_ctor()
 ; CTOR: call void @__tsan_lo_obj_private_enable()
-; NOCTOR: @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }]
+; NOCTOR: @llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] {{.*}}@tsan.module_ctor{{.*}}@tsan.loobj.ctor
+; NOCTOR-NOT: tsan.loobj.private_ctor
 
 ; BADPRIV: badprivate.spec:3: cannot read 'private maybe pcache1_g separateCache'
 

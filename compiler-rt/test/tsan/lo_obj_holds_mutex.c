@@ -7,6 +7,7 @@
 
 int __tsan_holds_mutex(void *addr);
 int __tsan_lo_obj_held(void *owner, unsigned long lock_off, int lock_is_ptr);
+void __tsan_lo_obj_enable(void);
 void AnnotateIgnoreSyncBegin(const char *f, int l);
 void AnnotateIgnoreSyncEnd(const char *f, int l);
 
@@ -39,6 +40,10 @@ static void *Other(void *x) {
 }
 
 int main() {
+  // A module compiled with -tsan-lo-obj-spec calls this from its constructor;
+  // this test calls the owner test by hand (lo_obj_enable.c: without it, every
+  // answer is "not held").
+  __tsan_lo_obj_enable();
   fprintf(stderr, "unlocked %d\n", __tsan_holds_mutex(&m));
   pthread_mutex_lock(&m);
   fprintf(stderr, "locked %d\n", __tsan_holds_mutex(&m));

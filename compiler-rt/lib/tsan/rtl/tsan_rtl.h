@@ -329,6 +329,13 @@ struct ThreadState {
 #endif
 } ALIGNED(SANITIZER_CACHE_LINE_SIZE);
 
+// Set by __tsan_lo_obj_enable, which a module compiled with -tsan-lo-obj-spec
+// calls from a constructor (and by __tsan_lo_obj_private_enable). Until then
+// no LO-OBJ-G test answers "held", so no cache can be filled, and the lock,
+// unlock and free hooks that keep the caches true are skipped: one load each.
+extern atomic_uint8_t lo_obj_enabled;
+inline bool LoObjEnabled() { return atomic_load_relaxed(&lo_obj_enabled); }
+
 #if !SANITIZER_GO
 // The flag and its copy in the fast state change together, in the thread's
 // own runtime calls: the inline hit test reads either one

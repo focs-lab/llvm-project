@@ -74,6 +74,8 @@ static void ReportMutexMisuse(ThreadState *thr, uptr pc, ReportType typ,
 // down), so no earlier "held" answer may be reused.
 static void NoteMutexSetSize(ThreadState *thr, bool released) {
 #if !SANITIZER_GO && !SANITIZER_APPLE
+  if (!LoObjEnabled())
+    return;  // no LO-OBJ-G module: no cache was ever filled
   if (released)
     __tsan_lo_obj_cached_owner = 0;
   if (thr == cur_thread())

@@ -270,6 +270,9 @@ void OnUserAlloc(ThreadState *thr, uptr pc, uptr p, uptr sz, bool write) {
 // lock).
 static void ForgetFreedLoObjOwner(uptr p, uptr sz) {
 #if !SANITIZER_GO && !SANITIZER_APPLE
+  if (!LoObjEnabled())
+    return;  // no LO-OBJ-G module: no cache and no private record (private
+             // mode sets the flag too)
   if (__tsan_lo_obj_cached_owner - p < sz)
     __tsan_lo_obj_cached_owner = 0;
   if (__tsan_lo_obj_cached_private - p < sz)

@@ -39,6 +39,7 @@ __tsan_lo_obj_cached_pepoch
 __tsan_lo_obj_private_epoch
 __tsan_lo_obj_held_or_private
 __tsan_lo_obj_private_enable
+__tsan_lo_obj_enable
 __tsan_lo_obj_latch
 __tsan_get_current_fiber
 __tsan_create_fiber
