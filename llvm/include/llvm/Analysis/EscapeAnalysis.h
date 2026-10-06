@@ -113,13 +113,20 @@ public:
     VOLATILE         = 1 << 4,
     ESCAPED_CALL     = 1 << 5,
     OTHER            = 1 << 6,
-    INVALID          = 1 << 7
+    INVALID          = 1 << 7,
+    // -tsan-ea-contents-escape: what the object holds has escaped (a value
+    // loaded from it was published), not the object itself. Every rule that
+    // propagates escapes reads it as escaped, so whatever the object holds or
+    // comes to hold escapes; only the questions "may another thread reach
+    // this object" (the TSan query, the top-down verdict for a caller's
+    // object) leave it out.
+    CONTENTS         = 1 << 8
   };
   // Wide enough for every EscReasonBits value. It was bitset<6> with the enum
   // reaching 1 << 7, so OTHER and INVALID truncated to no bits at all: an
   // object recorded as escaped for those reasons read back as not escaped.
-  using EscReasonTy = std::bitset<8>;
-  static_assert(EscReasonBits::INVALID < (1u << 8),
+  using EscReasonTy = std::bitset<9>;
+  static_assert(EscReasonBits::CONTENTS < (1u << 9),
                 "EscReasonTy must hold every EscReasonBits value");
 
   struct IPABottomTopInfoEntry {
@@ -139,7 +146,12 @@ public:
   bool getIsRetEscape() const { return IsRetEscape; }
 
   using IPABottomTopMap = DenseMap<const Function *, IPABottomTopInfoEntry>;
-  using IPAArgEscFromCallsMap = DenseMap<const Function *, SmallVector<bool>>;
+  /// Top-down, per argument of a function: bit 0 (ArgTDEscaped) when some
+  /// caller's object escapes, bit 1 (ArgTDContents) when some caller's object
+  /// carries CONTENTS alone (-tsan-ea-contents-escape): what it holds is
+  /// published, so a pointer the callee stores through the argument escapes.
+  using IPAArgEscFromCallsMap = DenseMap<const Function *, SmallVector<uint8_t>>;
+  static constexpr uint8_t ArgTDEscaped = 1, ArgTDContents = 2;
   using NonEscapingFuncsMap = std::map<std::string, SmallSet<unsigned, 4>>;
 
   static void printEscReason(EscReasonTy EscReason);
@@ -211,6 +223,10 @@ public:
   /// escaped in any block of \p F. The per-object notion of escape.
   bool isEscapedInFuncIPA(const Function *F, const ObjAndPath &OAP,
                           EscReasonTy *EscReason = nullptr) const;
+
+  /// -tsan-ea-contents-escape: whether \p R says the object itself may be
+  /// reached by another thread (CONTENTS alone says only what it holds).
+  static bool reachesObject(const EscReasonTy &R);
 
   /// The object that stands for "anything": recorded when an operand the
   /// object walk cannot resolve is stored, passed or returned. A state that

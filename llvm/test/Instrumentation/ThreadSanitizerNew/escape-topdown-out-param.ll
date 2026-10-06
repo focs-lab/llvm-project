@@ -10,6 +10,9 @@
 ; through t would publish the slot too, under the integer-copy closure.)
 
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -S | FileCheck %s
+; With contents escape on (audit A33c T-c1 item 10): a caller that publishes
+; what its slot holds still publishes what the callee stored there.
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-contents-escape -S | FileCheck %s
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"

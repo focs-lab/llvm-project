@@ -8,8 +8,8 @@
 ; and writes nothing, in a module without lock functions).
 ; The positive twin: the same analyses on the linked program with
 ; -tsan-whole-program write all three files. And a stale summary already in
-; the whole-program pass's directory, under the same id and external-symbols
-; digest (so that the old rule would have loaded it), is replaced rather than
+; the whole-program pass's directory, under the same id, external-symbols
+; digest and rules line (so that the old rule would have loaded it), is replaced rather than
 ; read: the pass sees the program entire, and @helper, which the stale file
 ; omits, is single-threaded in the new one.
 
@@ -73,4 +73,5 @@ define void @helper() {
 ;--- stale/st_summary.txt
 # tsan-summary-id: t1
 # tsan-summary-flags: whole-program=1 external-symbols-md5=d41d8cd98f00b204e9800998ecf8427e
+# tsan-summary-rules: ea=2 unknown-operand-is-top=1 integer-copies-escape=1 flow-insensitive=0 top-escapes-args=1 int-add-constant-only=1
 --- Single-Threaded Functions ---

@@ -1,0 +1,536 @@
+//===- TsanLibFacts.def - Library-function facts for the TSan analyses -*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// TSAN_LIBFN(Name, Arity, PtrMask, WritesArgs, Facts, NoEscArgs, StoresSrc,
+//            StoresDst, RetInto) -- see TsanLibFacts.h. One comment per group
+// gives the documented semantics the group's facts rest on.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef TSAN_LIBFN
+#error "define TSAN_LIBFN before including TsanLibFacts.def"
+#endif
+#define TSAN_WV (-0x7fffffff - 1) // WritesVarArgs as an int
+
+// C11 7.24 / POSIX <string.h>: byte and string routines. They read and write only the buffers their
+// arguments point to (for the lengths the standard gives), keep no pointer after returning, store no pointer, run no
+// program code and take no lock the caller can hold. A pointer they return points into an argument; SWMR treats a
+// used pointer result as an escape.
+TSAN_LIBFN("memcpy", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("memmove", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("mempcpy", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("memccpy", 4, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("memset", 3, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("bzero", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("explicit_bzero", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("bcopy", 3, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("memcmp", 3, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("bcmp", 3, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("memchr", 3, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, 0)
+TSAN_LIBFN("memrchr", 3, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, 0)
+TSAN_LIBFN("rawmemchr", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, 0)
+TSAN_LIBFN("memmem", 4, 0x5, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x5, -1, -1, 0)
+TSAN_LIBFN("strlen", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("strnlen", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("strcmp", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("strncmp", 3, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("strcasecmp", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("strncasecmp", 3, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("strverscmp", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("strchr", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, 0)
+TSAN_LIBFN("strrchr", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, 0)
+TSAN_LIBFN("strchrnul", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, 0)
+TSAN_LIBFN("index", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, 0)
+TSAN_LIBFN("rindex", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, 0)
+TSAN_LIBFN("strstr", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, 0)
+TSAN_LIBFN("strcasestr", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, 0)
+TSAN_LIBFN("strspn", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("strcspn", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("strpbrk", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, 0)
+TSAN_LIBFN("strcpy", 2, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("strncpy", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("stpcpy", 2, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("stpncpy", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("strcat", 2, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("strncat", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, 0)
+TSAN_LIBFN("strlcpy", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("strlcat", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+
+// C11 7.24.4.3/7.24.4.5, POSIX: collation reads the caller's strings and the current locale, which is library
+// state.
+TSAN_LIBFN("strcoll", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("strxfrm", 3, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+
+// C11 7.22.1: numeric conversions that return their result (no end pointer, so no pointer is stored).
+TSAN_LIBFN("atoi", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("atol", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("atoll", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("atof", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+
+// C11 7.22.1.3-4, POSIX: conversions with an end pointer. They store a pointer into the string through endptr,
+// so they are not ArgMemOnly; they start no thread, run no program code and release no lock.
+TSAN_LIBFN("strtol", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("strtoll", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("strtoul", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("strtoull", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("strtod", 2, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("strtof", 2, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("strtold", 2, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("__isoc23_strtol", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("__isoc23_strtoll", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("__isoc23_strtoul", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("__isoc23_strtoull", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+
+// C11 7.21.6.5-6/7.21.6.12-13: formatting into a caller buffer. The result goes to the first argument; %n writes
+// through a variadic (or va_list-carried) pointer; the va_list object itself is advanced. The locale is library
+// state.
+TSAN_LIBFN("snprintf", 3, 0x5, TSAN_WV | 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync | VarArg, 0x5, -1, -1, -1)
+TSAN_LIBFN("sprintf", 2, 0x3, TSAN_WV | 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync | VarArg, 0x3, -1, -1, -1)
+TSAN_LIBFN("vsnprintf", 4, 0xd, 0x9, NoThread | NoLockRel | ArgMemOnly | NoSync, 0xd, -1, -1, -1)
+TSAN_LIBFN("vsprintf", 3, 0x7, 0x5, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x7, -1, -1, -1)
+
+// C11 7.4, POSIX <ctype.h>: character classification and case mapping read only the locale's tables (library
+// state).
+TSAN_LIBFN("isalnum", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isalpha", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isblank", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("iscntrl", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isdigit", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isgraph", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("islower", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isprint", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("ispunct", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isspace", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isupper", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isxdigit", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("tolower", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("toupper", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+
+// POSIX file-descriptor and socket calls: a system call on the caller's buffers (per the POSIX page of each), no
+// program code, no lock of the caller's. Excluded here: ioctl and fcntl (the argument's meaning depends on the request, and
+// some requests make the kernel keep a user pointer), epoll_ctl (the kernel keeps event.data, a user pointer, and returns
+// it from epoll_wait), kill/raise/pthread_kill (a signal to the calling thread runs its handler before the call returns).
+TSAN_LIBFN("accept", 3, 0x6, 0x6, NoThread | NoLockRel | ArgMemOnly, 0x6, -1, -1, -1)
+TSAN_LIBFN("accept4", 4, 0x6, 0x6, NoThread | NoLockRel | ArgMemOnly, 0x6, -1, -1, -1)
+TSAN_LIBFN("bind", 3, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("connect", 3, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("listen", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("socket", 3, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("getpeername", 3, 0x6, 0x6, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x6, -1, -1, -1)
+TSAN_LIBFN("getsockname", 3, 0x6, 0x6, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x6, -1, -1, -1)
+TSAN_LIBFN("getsockopt", 5, 0x18, 0x18, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x18, -1, -1, -1)
+TSAN_LIBFN("setsockopt", 5, 0x8, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x8, -1, -1, -1)
+TSAN_LIBFN("recvfrom", 6, 0x32, 0x32, NoThread | NoLockRel | ArgMemOnly, 0x32, -1, -1, -1)
+TSAN_LIBFN("sendmsg", 3, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("writev", 3, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("close", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("dup", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("dup2", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("pipe", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("pipe2", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("poll", 3, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("epoll_create", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("epoll_wait", 4, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("eventfd", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("flock", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("fsync", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("fdatasync", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("ftruncate64", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("lseek64", 3, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("preadv", 4, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("sync_file_range", 4, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("fchmod", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("isatty", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("chdir", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("truncate64", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("mkostemp64", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("getcwd", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("umask", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("waitpid", 3, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+
+// POSIX memory-mapping calls: they change the mapping of the range they are given (munmap, MAP_FIXED and
+// MADV_DONTNEED replace its contents), which counts as a write of that range; no program code.
+TSAN_LIBFN("mmap64", 6, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("munmap", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("madvise", 3, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("msync", 3, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("mlockall", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+
+// POSIX time, clock, resource and identity calls: results through the pointer arguments only; the time-zone
+// state they read is the library's.
+TSAN_LIBFN("clock_gettime", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("time", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("nanosleep", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("usleep", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("sleep", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("localtime_r", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x3, -1, -1, 1)
+TSAN_LIBFN("ctime_r", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x3, -1, -1, 1)
+TSAN_LIBFN("strftime", 4, 0xd, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0xd, -1, -1, -1)
+TSAN_LIBFN("tzset", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getrusage", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("getrlimit", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("getrlimit64", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("setrlimit", 2, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("setrlimit64", 2, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("sysconf", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getpid", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getuid", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("geteuid", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("setuid", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("setgid", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("setgroups", 2, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("setsid", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("sched_setaffinity", 3, 0x4, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x4, -1, -1, -1)
+TSAN_LIBFN("setitimer", 3, 0x6, 0x4, NoThread | NoLockRel | ArgMemOnly, 0x6, -1, -1, -1)
+TSAN_LIBFN("uname", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("rand", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("random", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("srand", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("srandom", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+
+// POSIX threads calls that neither start a thread, nor release a lock, nor run program code (creation, keys with
+// destructors, once, cond_wait and unlock are elsewhere or excluded). Attributes and masks are written through their
+// pointer arguments.
+TSAN_LIBFN("pthread_self", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("pthread_attr_init", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_attr_getstacksize", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x3, -1, -1, -1)
+TSAN_LIBFN("pthread_attr_setstacksize", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_sigmask", 3, 0x6, 0x4, NoThread | NoLockRel | ArgMemOnly, 0x6, -1, -1, -1)
+TSAN_LIBFN("sigaddset", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("sigemptyset", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_setcancelstate", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("pthread_setcanceltype", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("pthread_cond_init", 2, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x3, -1, -1, -1)
+TSAN_LIBFN("pthread_cond_signal", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_cond_broadcast", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_mutex_init", 2, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x3, -1, -1, -1)
+TSAN_LIBFN("pthread_mutex_destroy", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_setname_np", 2, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+
+// POSIX threads calls with no program code and no release of a lock the caller holds, but not ArgMemOnly:
+// pthread_setspecific keeps the pointer it is given, pthread_join and pthread_cancel act on another thread.
+TSAN_LIBFN("pthread_getspecific", 1, 0x0, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("pthread_setspecific", 2, 0x2, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("pthread_join", 2, 0x2, -1, NoThread | NoLockRel, 0x2, -1, -1, -1)
+TSAN_LIBFN("pthread_cancel", 1, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+
+// glibc internals the C headers expand to: thread-local locations (errno, the ctype tables), no arguments.
+TSAN_LIBFN("__errno_location", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__ctype_b_loc", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__ctype_tolower_loc", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__ctype_toupper_loc", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+
+// C and POSIX library calls with no program code and no lock of the caller's, whose memory use is the library's
+// own or whose pointer arguments are only read.
+TSAN_LIBFN("getenv", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("strdup", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("strndup", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("perror", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("access", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("mkdir", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("rmdir", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("unlink", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("rename", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x3, -1, -1, -1)
+TSAN_LIBFN("chmod", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("execve", 3, 0x7, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x7, -1, -1, -1)
+TSAN_LIBFN("malloc_usable_size", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("backtrace_symbols_fd", 3, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("backtrace", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("dirname", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("inet_pton", 3, 0x6, 0x4, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x6, -1, -1, -1)
+TSAN_LIBFN("inet_ntop", 4, 0x6, 0x4, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x6, -1, -1, 2)
+TSAN_LIBFN("freeaddrinfo", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("gai_strerror", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("sd_notify", 2, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("__isoc23_sscanf", 2, 0x3, TSAN_WV, NoThread | NoLockRel | ArgMemOnly | NoSync | VarArg, 0x3, -1, -1, -1)
+TSAN_LIBFN("sscanf", 2, 0x3, TSAN_WV, NoThread | NoLockRel | ArgMemOnly | NoSync | VarArg, 0x3, -1, -1, -1)
+TSAN_LIBFN("_exit", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("llrint", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("llroundl", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+
+// C and POSIX library calls with no program code and no release of a lock the caller holds, but not ArgMemOnly:
+// they keep or return pointers into memory the program did not pass in (setenv/unsetenv/clearenv edit environ; openlog keeps
+// its ident; getaddrinfo and dladdr store library pointers; __getdelim stores a reallocated buffer; strtok_r and getsubopt
+// store a pointer into their string), or their pointer argument's meaning is request-dependent (ioctl, fcntl, prctl).
+TSAN_LIBFN("setenv", 3, 0x3, -1, NoThread | NoLockRel | NoSync, 0x3, -1, -1, -1)
+TSAN_LIBFN("unsetenv", 1, 0x1, -1, NoThread | NoLockRel | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("clearenv", 0, 0x0, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("setlocale", 2, 0x2, -1, NoThread | NoLockRel, 0x2, -1, -1, -1)
+TSAN_LIBFN("strerror", 1, 0x0, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("openlog", 3, 0x1, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("syslog", 2, 0x2, -1, NoThread | NoLockRel | VarArg, 0x2, -1, -1, -1)
+TSAN_LIBFN("getaddrinfo", 4, 0xf, -1, NoThread | NoLockRel, 0xf, -1, -1, -1)
+TSAN_LIBFN("dladdr", 2, 0x3, -1, NoThread | NoLockRel | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("dlerror", 0, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("dlsym", 2, 0x3, -1, NoThread | NoLockRel | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("__getdelim", 4, 0xb, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("strtok_r", 3, 0x7, -1, NoThread | NoLockRel | NoSync, 0x7, 0, 2, 0)
+TSAN_LIBFN("getsubopt", 3, 0x7, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getopt_long", 5, 0x1e, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("ioctl", 2, 0x0, -1, NoThread | NoLockRel | VarArg, -1, -1, -1, -1)
+TSAN_LIBFN("fcntl", 2, 0x0, -1, NoThread | NoLockRel | VarArg, -1, -1, -1, -1)
+TSAN_LIBFN("fcntl64", 2, 0x0, -1, NoThread | NoLockRel | VarArg, -1, -1, -1, -1)
+TSAN_LIBFN("prctl", 1, 0x0, -1, NoThread | NoLockRel | VarArg, -1, -1, -1, -1)
+TSAN_LIBFN("epoll_ctl", 4, 0x8, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("readdir64", 1, 0x1, -1, NoThread | NoLockRel | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("globfree64", 1, 0x1, -1, NoThread | NoLockRel | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("getpwnam", 1, 0x1, -1, NoThread | NoLockRel | PureReader, 0x1, -1, -1, -1)
+
+// libevent 2.1 (its reference manual, event2/event.h): configuration and event bookkeeping. None of these runs a
+// callback (event_base_loop, event_base_loopexit and event_base_free, which may run callbacks or finalizers, are left
+// out); libevent starts no thread of its own. event_set stores the callback and its argument for a later loop. They may
+// take libevent's own locks (evthread), which is why they are not NoSync.
+TSAN_LIBFN("event_get_version", 0, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("event_config_new", 0, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("event_config_free", 1, 0x1, -1, NoThread | NoLockRel | PureReader, -1, -1, -1, -1)
+TSAN_LIBFN("event_config_set_flag", 2, 0x1, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("event_base_new_with_config", 1, 0x1, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("event_set", 5, 0x19, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("event_base_set", 2, 0x3, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("event_add", 2, 0x3, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("event_del", 1, 0x1, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+
+// More POSIX and C calls of the kinds above: system calls on the caller's buffers, clock and scheduling queries,
+// math, and numeric formatting of a single value; no program code, no lock of the caller's. mremap may move a mapping to a
+// variadic new address (MREMAP_FIXED), which it overwrites.
+TSAN_LIBFN("_Exit", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("alarm", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("arc4random", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("arc4random_buf", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("chroot", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("fchown", 3, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("ftruncate", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getegid", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getgid", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("gethostname", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("getnameinfo", 7, 0x15, 0x14, NoThread | NoLockRel | ArgMemOnly, 0x15, -1, -1, -1)
+TSAN_LIBFN("getpagesize", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getpgrp", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getppid", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("getpriority", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("gmtime_r", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x3, -1, -1, 1)
+TSAN_LIBFN("inet_addr", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("mmap", 6, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("mprotect", 3, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("mremap", 4, 0x1, TSAN_WV | 0x1, NoThread | NoLockRel | ArgMemOnly | VarArg, 0x1, -1, -1, -1)
+TSAN_LIBFN("ppoll", 4, 0xd, 0x1, NoThread | NoLockRel | ArgMemOnly, 0xd, -1, -1, -1)
+TSAN_LIBFN("pread64", 4, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("pwrite64", 4, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("recv", 4, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("recvmsg", 3, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("send", 4, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("sendto", 6, 0x12, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x12, -1, -1, -1)
+TSAN_LIBFN("select", 5, 0x1e, 0x1e, NoThread | NoLockRel | ArgMemOnly, 0x1e, -1, -1, -1)
+TSAN_LIBFN("shutdown", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("socketpair", 4, 0x8, 0x8, NoThread | NoLockRel | ArgMemOnly, 0x8, -1, -1, -1)
+TSAN_LIBFN("__xpg_strerror_r", 3, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("strerror_r", 3, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("symlink", 2, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x3, -1, -1, -1)
+TSAN_LIBFN("sched_get_priority_max", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("sched_get_priority_min", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("sched_getaffinity", 3, 0x4, 0x4, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x4, -1, -1, -1)
+TSAN_LIBFN("sched_getcpu", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("sched_setscheduler", 3, 0x4, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x4, -1, -1, -1)
+TSAN_LIBFN("sched_yield", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("sigdelset", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("sigfillset", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("sigwaitinfo", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x3, -1, -1, -1)
+TSAN_LIBFN("setpriority", 3, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("setregid", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("setreuid", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("setlogmask", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("closelog", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("clock", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("difftime", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("epoll_create1", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("fnmatch", 3, 0x3, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("tcgetattr", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("tcsetattr", 3, 0x4, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x4, -1, -1, -1)
+TSAN_LIBFN("timerfd_create", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("timerfd_settime", 4, 0xc, 0x8, NoThread | NoLockRel | ArgMemOnly | NoSync, 0xc, -1, -1, -1)
+TSAN_LIBFN("sbrk", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("__isoc23_fscanf", 2, 0x3, TSAN_WV | 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync | VarArg, 0x3, -1, -1, -1)
+TSAN_LIBFN("__isoc99_fscanf", 2, 0x3, TSAN_WV | 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync | VarArg, 0x3, -1, -1, -1)
+TSAN_LIBFN("posix_fadvise64", 4, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("posix_fallocate64", 3, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("fallocate64", 4, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("sendfile64", 4, 0x4, 0x4, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x4, -1, -1, -1)
+TSAN_LIBFN("mkstemp64", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("__sched_cpucount", 2, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x2, -1, -1, -1)
+TSAN_LIBFN("__sysconf", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("fedisableexcept", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("fesetround", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("hypot", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("hypotf", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("nan", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("nextafter", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("scalbn", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("lrint", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("lrintf", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("llround", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("gmtime", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("localtime", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+
+// POSIX threads object set-up and tear-down, identity and affinity (the same criteria as the pthread group above):
+// none waits, releases a lock or runs program code.
+TSAN_LIBFN("pthread_attr_destroy", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_attr_getguardsize", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x3, -1, -1, -1)
+TSAN_LIBFN("pthread_attr_setdetachstate", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_attr_setscope", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_cond_destroy", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_condattr_destroy", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_condattr_init", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_condattr_setclock", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_equal", 2, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("pthread_getaffinity_np", 3, 0x4, 0x4, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x4, -1, -1, -1)
+TSAN_LIBFN("pthread_setaffinity_np", 3, 0x4, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x4, -1, -1, -1)
+TSAN_LIBFN("pthread_setschedparam", 3, 0x4, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x4, -1, -1, -1)
+TSAN_LIBFN("pthread_mutexattr_destroy", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_mutexattr_init", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_mutexattr_setpshared", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_mutexattr_settype", 2, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("pthread_rwlock_init", 2, 0x3, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x3, -1, -1, -1)
+TSAN_LIBFN("pthread_rwlock_destroy", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("sem_init", 3, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+TSAN_LIBFN("sem_destroy", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+
+// POSIX waits that release and reacquire the caller's mutex, and semaphore operations: they start no thread and
+// run no program code, but they are not NoLockRel.
+TSAN_LIBFN("pthread_cond_wait", 2, 0x3, -1, NoThread, -1, -1, -1, -1)
+TSAN_LIBFN("pthread_cond_timedwait", 3, 0x7, -1, NoThread, -1, -1, -1, -1)
+TSAN_LIBFN("pthread_cond_clockwait", 4, 0xb, -1, NoThread, -1, -1, -1, -1)
+TSAN_LIBFN("sem_post", 1, 0x1, -1, NoThread, -1, -1, -1, -1)
+TSAN_LIBFN("sem_wait", 1, 0x1, -1, NoThread, -1, -1, -1, -1)
+
+// The Itanium C++ ABI runtime (libstdc++'s libsupc++): exception allocation, throw and rethrow, catch entry, RTTI
+// casts and demangling. None starts a thread; none runs program code on the path that returns (a throw unwinds into the
+// caller's own landing pads, which are in the caller's IR). __cxa_end_catch (runs the exception's destructor),
+// __cxa_atexit and __cxa_thread_atexit (callback carriers) are left out.
+TSAN_LIBFN("__cxa_allocate_exception", 1, 0x0, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__cxa_begin_catch", 1, 0x1, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, 0)
+TSAN_LIBFN("__cxa_throw", 3, 0x7, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__cxa_rethrow", 0, 0x0, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__cxa_bad_cast", 0, 0x0, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__cxa_pure_virtual", 0, 0x0, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__cxa_demangle", 4, 0xf, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__cxa_init_primary_exception", 3, 0x7, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("__cxa_free_exception", 1, 0x1, -1, NoThread | NoLockRel | NoSync | PureReader, 0x1, -1, -1, -1)
+
+// The Itanium C++ ABI's __dynamic_cast reads the object's vtable and RTTI only.
+TSAN_LIBFN("__dynamic_cast", 4, 0x7, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x7, -1, -1, 0)
+TSAN_LIBFN("backtrace_symbols", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x1, -1, -1, -1)
+
+// C and POSIX calls with no program code and no release of a lock the caller holds, not ArgMemOnly: static or
+// library-owned results, stored pointers (getpwnam_r/getpwuid_r into the caller's struct, iconv's advanced buffer pointers,
+// vasprintf's new string, strtoumax's end pointer, getifaddrs' list), or kernel-held buffers (io_submit's, which the
+// kernel fills later; shmat's segment). Timers here are SIGEV_SIGNAL-agnostic operations on an existing timer (timer_create,
+// which may start a SIGEV_THREAD thread, is left out).
+TSAN_LIBFN("getpwnam_r", 5, 0x17, -1, NoThread | NoLockRel, 0x17, 2, 1, -1)
+TSAN_LIBFN("getpwnam_r", 5, 0x17, -1, 0, -1, 1, 4, -1)
+TSAN_LIBFN("getpwuid_r", 5, 0x16, -1, NoThread | NoLockRel, 0x16, 2, 1, -1)
+TSAN_LIBFN("getpwuid_r", 5, 0x16, -1, 0, -1, 1, 4, -1)
+TSAN_LIBFN("iconv", 5, 0x1f, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("iconv_open", 2, 0x3, -1, NoThread | NoLockRel | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("iconv_close", 1, 0x1, -1, NoThread | NoLockRel | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("initgroups", 2, 0x1, -1, NoThread | NoLockRel | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("nl_langinfo", 1, 0x0, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("freopen64", 3, 0x7, -1, NoThread | NoLockRel, 0x3, -1, -1, -1)
+TSAN_LIBFN("vasprintf", 3, 0x7, -1, NoThread | NoLockRel | NoSync, -1, -1, -1, -1)
+TSAN_LIBFN("strtoumax", 3, 0x3, -1, NoThread | NoLockRel | NoSync | PureReader, 0x3, 0, 1, -1)
+TSAN_LIBFN("getifaddrs", 1, 0x1, -1, NoThread | NoLockRel | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("freeifaddrs", 1, 0x1, -1, NoThread | NoLockRel | NoSync | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("getpass", 1, 0x1, -1, NoThread | NoLockRel, 0x1, -1, -1, -1)
+TSAN_LIBFN("getprotobynumber", 1, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("getservbyname", 2, 0x3, -1, NoThread | NoLockRel | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("timer_settime", 4, 0xd, -1, NoThread | NoLockRel, 0xc, -1, -1, -1)
+TSAN_LIBFN("timer_delete", 1, 0x1, -1, NoThread | NoLockRel | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("shmat", 3, 0x2, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("shmdt", 1, 0x1, -1, NoThread | NoLockRel | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("shmctl", 3, 0x4, -1, NoThread | NoLockRel, 0x4, -1, -1, -1)
+TSAN_LIBFN("shmget", 3, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("io_setup", 2, 0x2, -1, NoThread | NoLockRel, 0x2, -1, -1, -1)
+TSAN_LIBFN("io_submit", 3, 0x5, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("io_getevents", 5, 0x19, -1, NoThread | NoLockRel, 0x19, -1, -1, -1)
+TSAN_LIBFN("numa_available", 0, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("numa_alloc_local", 1, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("numa_free", 2, 0x1, -1, NoThread | NoLockRel | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("numa_bitmask_free", 1, 0x1, -1, NoThread | NoLockRel | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("numa_get_mems_allowed", 0, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+TSAN_LIBFN("mbind", 6, 0x9, -1, NoThread | NoLockRel, 0x9, -1, -1, -1)
+TSAN_LIBFN("set_mempolicy", 3, 0x2, -1, NoThread | NoLockRel, 0x2, -1, -1, -1)
+TSAN_LIBFN("setns", 2, 0x0, -1, NoThread | NoLockRel, -1, -1, -1, -1)
+
+// zlib (zlib.h, its manual): the one-shot routines use zlib's own allocator (no z_stream, so no zalloc callback) and
+// read and write only their buffers. The streaming calls (deflate, inflate and their Init/Reset/End) are left out: they
+// call the stream's zalloc/zfree, which the program may set.
+TSAN_LIBFN("compress", 4, 0x7, 0x3, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x7, -1, -1, -1)
+TSAN_LIBFN("compress2", 5, 0x7, 0x3, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x7, -1, -1, -1)
+TSAN_LIBFN("uncompress", 4, 0x7, 0x3, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x7, -1, -1, -1)
+TSAN_LIBFN("deflateBound", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x1, -1, -1, -1)
+TSAN_LIBFN("zlibCompileFlags", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly | NoSync, -1, -1, -1, -1)
+
+// Pure lookups of third-party libraries (their reference manuals): a message or name for a number, a method
+// table for a fixed algorithm (OpenSSL 3 returns static legacy tables), a version string. OpenSSL's may take its own
+// locks on first use, so they are not NoSync. The rest of OpenSSL is left out
+// because CRYPTO_set_mem_functions routes its allocations to the program; the rest of GnuTLS, ALSA, VA-API and XCB because
+// they call program-registered callbacks (push/pull/verify functions) or may start library threads (ALSA plugins, VA
+// drivers).
+TSAN_LIBFN("snd_strerror", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("vaErrorStr", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("vaProfileStr", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("vaEntrypointStr", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("gnutls_strerror", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("gnutls_error_is_fatal", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("OpenSSL_version", 1, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_md5", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_sha1", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_sha224", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_sha256", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_sha384", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_sha512", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_128_cbc", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_128_cfb1", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_128_cfb128", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_128_cfb8", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_128_ecb", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_128_ofb", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_192_cbc", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_192_cfb1", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_192_cfb128", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_192_cfb8", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_192_ecb", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_192_ofb", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_256_cbc", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_256_cfb1", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_256_cfb128", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_256_cfb8", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_256_ctr", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_256_ecb", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+TSAN_LIBFN("EVP_aes_256_ofb", 0, 0x0, 0x0, NoThread | NoLockRel | ArgMemOnly, -1, -1, -1, -1)
+
+// POSIX descriptor I/O and file status on the caller's buffers (TLI knows most of these for STC and LO; the rows add
+// what SWMR needs). The <stdio.h> FILE calls get no ArgMemOnly: a stream made by fopencookie runs the program's read and
+// write functions with the caller's buffer, and nothing in the call says which kind of stream it is.
+TSAN_LIBFN("read", 3, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("write", 3, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("pread", 4, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("pwrite", 4, 0x2, 0x0, NoThread | NoLockRel | ArgMemOnly, 0x2, -1, -1, -1)
+TSAN_LIBFN("open", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | VarArg, 0x1, -1, -1, -1)
+TSAN_LIBFN("open64", 2, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | VarArg, 0x1, -1, -1, -1)
+TSAN_LIBFN("stat", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("stat64", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("lstat", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("lstat64", 2, 0x3, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync | PureReader, 0x3, -1, -1, -1)
+TSAN_LIBFN("fstat", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("fstat64", 2, 0x2, 0x2, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x2, -1, -1, -1)
+TSAN_LIBFN("gettimeofday", 2, 0x3, 0x3, NoThread | NoLockRel | ArgMemOnly | NoSync, 0x3, -1, -1, -1)
+TSAN_LIBFN("opendir", 1, 0x1, 0x0, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+TSAN_LIBFN("closedir", 1, 0x1, 0x1, NoThread | NoLockRel | ArgMemOnly | PureReader, 0x1, -1, -1, -1)
+
+#undef TSAN_WV
+#undef TSAN_LIBFN

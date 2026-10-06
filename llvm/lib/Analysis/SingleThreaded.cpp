@@ -17,6 +17,7 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TsanLibFacts.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -118,7 +119,8 @@ std::string llvm::summaryHeader() {
   return SummaryIdPrefix + TsanSummaryId + "\n" + SummaryFlagsPrefix +
          "whole-program=" + (TsanWholeProgram ? "1" : "0") +
          " external-symbols=" + ClExternalSymbols.getValue() +
-         " external-symbols-md5=" + externalSymbolsDigest() + "\n";
+         " external-symbols-md5=" + externalSymbolsDigest() + "\n" +
+         SummaryRulesPrefix + eaSummaryRules() + "\n";
 }
 
 /// The names in -tsan-external-symbols, read once; only -tsan-whole-program
@@ -235,15 +237,26 @@ bool llvm::openSummary(std::ifstream &In, const std::string &FileName) {
   // without a list, a per-unit build reading the summaries, takes them as they
   // are.
   std::string Digest = "none";
+  std::string Rules;
   while (In.peek() == '#') {
     std::string Line;
     std::getline(In, Line);
+    if (Line.rfind(SummaryRulesPrefix, 0) == 0)
+      Rules = Line.substr(SummaryRulesPrefix.size());
     if (Line.rfind(SummaryFlagsPrefix, 0) != 0)
       continue;
     const StringRef Key = "external-symbols-md5=";
     const size_t P = Line.find(Key.str());
     if (P != std::string::npos)
       Digest = StringRef(Line).substr(P + Key.size()).split(' ').first.str();
+  }
+  // Results computed under another analysis rule, or other verdict-changing
+  // flags, are not this compile's: ignore them (a missing line included).
+  if (Rules != eaSummaryRules()) {
+    errs() << "warning: ignoring " << FileName << ": written under rules '"
+           << Rules << "', this compile uses '" << eaSummaryRules() << "'\n";
+    In.close();
+    return false;
   }
   if (!ClExternalSymbols.empty() && Digest != externalSymbolsDigest()) {
     errs() << "warning: ignoring " << FileName
@@ -309,6 +322,53 @@ static bool constantMentions(const Value *V, const GlobalValue &GV) {
 
 bool llvm::storesAddressOf(const StoreInst &SI, const GlobalValue &GV) {
   return constantMentions(SI.getValueOperand(), GV);
+}
+
+/// Whether \p V is \p GV, an alias of it, or a constant built from either.
+static bool mentionsThroughAliases(const Value *V, const GlobalValue &GV) {
+  if (const auto *GA = dyn_cast<GlobalAlias>(V))
+    return GA->getAliasee() &&
+           mentionsThroughAliases(GA->getAliasee()->stripPointerCasts(), GV);
+  if (constantMentions(V, GV))
+    return true;
+  const auto *C = dyn_cast<Constant>(V);
+  return C && !isa<GlobalValue>(C) &&
+         any_of(C->operands(), [&](const Use &Op) {
+           return mentionsThroughAliases(Op.get(), GV);
+         });
+}
+
+/// How a direct call to a library function uses global \p GV, when the
+/// global's address reaches the call only as arguments (TsanLibFacts.def,
+/// ArgMemOnly): LibCallUse::Read if the callee writes through none of those
+/// arguments, LibCallUse::Write if it may, LibCallUse::Escape otherwise --
+/// any other callee, the address as the callee or in a bundle, or a pointer
+/// result the program uses (it may point into the global, and the accesses
+/// through it are not uses of the global this analysis lists).
+enum class LibCallUse { Escape, Read, Write };
+static LibCallUse libCallUse(const CallBase &CB, const GlobalValue &GV) {
+  const Function *F = CB.getCalledFunction();
+  if (!F || CB.getFunctionType() != F->getFunctionType() ||
+      !tsanlib::has(*F, tsanlib::ArgMemOnly))
+    return LibCallUse::Escape;
+  if (F->getReturnType()->isPointerTy() && !CB.use_empty())
+    return LibCallUse::Escape;
+  const unsigned Writes = tsanlib::writesArgsOf(*F);
+  const unsigned NumFixed = F->getFunctionType()->getNumParams();
+  bool Written = false, Seen = false;
+  for (const Use &U : CB.operands()) {
+    if (!mentionsThroughAliases(U.get(), GV))
+      continue;
+    if (!CB.isArgOperand(&U))
+      return LibCallUse::Escape;
+    Seen = true;
+    const unsigned I = CB.getArgOperandNo(&U);
+    Written |= I < NumFixed ? bool((Writes >> I) & 1)
+                            : bool(Writes & tsanlib::WritesVarArgs);
+  }
+  if (!Seen)
+    return LibCallUse::Escape;
+  return Written ? LibCallUse::Write : LibCallUse::Read;
 }
 
 std::string llvm::collectModuleAsm(const Module &M) {
@@ -514,7 +574,10 @@ static const StringSet<> ThreadFreeNames = {
     "sched_setparam", "sched_getparam", "sched_get_priority_max",
     "sched_get_priority_min", "chroot", "wait", "waitpid", "wait3", "wait4",
     "waitid", "vfork", "posix_spawn", "posix_spawnp", "personality", "capget",
-    "capset", "syscall",
+    "capset",
+    // Judged per call: SYS_clone and SYS_clone3 start a thread
+    // (syscallMayCreateThread).
+    "syscall",
     // Time and sleeping (gettimeofday, mktime, times and the itimers are
     // TargetLibraryInfo names; timer_create is not listed).
     "time", "clock_gettime", "clock_getres", "clock_settime", "settimeofday",
@@ -703,6 +766,9 @@ bool llvm::isKnownThreadFree(const Function &F, const TargetLibraryInfo &TLI) {
     return true;
   if (ThreadFreeNames.contains(Name))
     return true;
+  // The shared library-facts table (TsanLibFacts.def), prototype checked.
+  if (tsanlib::has(F, tsanlib::NoThread))
+    return true;
   if (llvm::is_contained(ClThreadFreeNames, Name))
     return true;
   if (llvm::any_of(ThreadFreePrefixes,
@@ -729,6 +795,23 @@ bool SingleThreadedInfo::isSingleThreaded(const Function *F) const {
   return It != FuncType.end() && It->second == FuncContext::SingleThreaded;
 }
 
+/// syscall(2) runs whatever system call its first argument names, and
+/// SYS_clone and SYS_clone3 start a thread. ThreadFreeNames lists syscall for
+/// the other numbers, so each call is judged here: thread-free only with a
+/// constant number that is neither (x86-64: 56 and 435; on any other target
+/// every call may start a thread).
+static bool syscallMayCreateThread(const CallBase &CB, const Function &Callee) {
+  if (Callee.getName() != "syscall" || !Callee.isDeclaration())
+    return false;
+  const auto *N =
+      CB.arg_size() ? dyn_cast<ConstantInt>(CB.getArgOperand(0)) : nullptr;
+  if (!N || Triple(Callee.getParent()->getTargetTriple()).getArch() !=
+                Triple::x86_64)
+    return true;
+  const uint64_t Nr = N->getZExtValue();
+  return Nr == 56 || Nr == 435;
+}
+
 bool SingleThreadedInfo::mayCreateThread(const CallBase &CB,
                                          const FuncTypeMap &Map) const {
   const Function *Callee = CB.getCalledFunction();
@@ -738,6 +821,8 @@ bool SingleThreadedInfo::mayCreateThread(const CallBase &CB,
   if (!Callee)
     return true;
   if (isKnownThreadCreator(*Callee))
+    return true;
+  if (syscallMayCreateThread(CB, *Callee))
     return true;
 
   // Only ThreadCreator means "may start a thread": runSTMTAnalysis propagates
@@ -1205,6 +1290,23 @@ void SingleThreadedInfo::findSWMRGlobals() {
             continue;
           IsWrittenInMT = true;
           LLVM_DEBUG(dbgs() << "  written in MT context: " << *I << "\n");
+          break;
+        }
+      }
+
+      // A library call that reads or writes only the memory its arguments
+      // reach and keeps no pointer (TsanLibFacts.def): a read, or a write
+      // judged like a store.
+      if (const auto *CB = dyn_cast<CallBase>(I)) {
+        const LibCallUse LU = libCallUse(*CB, GV);
+        if (LU == LibCallUse::Read)
+          continue;
+        if (LU == LibCallUse::Write) {
+          if (isSingleThreaded(I))
+            continue;
+          IsWrittenInMT = true;
+          LLVM_DEBUG(dbgs() << "  written by a library call in MT context: "
+                            << *I << "\n");
           break;
         }
       }

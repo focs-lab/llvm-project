@@ -17,6 +17,7 @@
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TsanLibFacts.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/TargetParser/Triple.h"
@@ -406,6 +407,11 @@ void LockOwnershipInfo::computeReleaseSummaries() {
     LibFunc LF;
     if (TLI.getLibFunc(F, LF) && TLI.has(LF) &&
         !CallbackLibFuncs.contains(F.getName()))
+      TransparentDecls.insert(&F);
+    // The shared library-facts table (TsanLibFacts.def): releases no lock
+    // and runs no program code, prototype checked.
+    else if (tsanlib::has(F, tsanlib::NoLockRel) &&
+             !CallbackLibFuncs.contains(F.getName()))
       TransparentDecls.insert(&F);
   }
 

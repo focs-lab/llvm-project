@@ -36,6 +36,7 @@
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/SingleThreaded.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TsanLibFacts.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -3122,6 +3123,12 @@ unsigned ThreadSanitizer::classifySyncEffect(const Instruction *Inst,
   LibFunc Func;
   if (Callee->isDeclaration() && TLI.getLibFunc(*Callee, Func))
     return Termination | (TLI.isSyncFree(Func) ? SYNC_NONE : SYNC_UNKNOWN);
+  // A declaration TLI does not know but the library-facts table does
+  // (TsanLibFacts.def): its NoSync rests on the library's documented semantics
+  // and on what TSan's interceptor for it records, and the table vouches only
+  // for a declaration whose name and prototype match its row.
+  if (Callee->isDeclaration() && tsanlib::has(*Callee, tsanlib::NoSync))
+    return Termination;
 
   if (Callee->isIntrinsic())
     return Termination | (Intrinsic::isIntrinsicSyncFree(*Callee)

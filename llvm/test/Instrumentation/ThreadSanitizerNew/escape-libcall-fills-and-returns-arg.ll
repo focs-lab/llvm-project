@@ -89,11 +89,14 @@ entry:
   ret void
 }
 
-; Positive control three: realpath's *first* argument is still read-only, so a
-; local passed there and not published stays local.
+; realpath's *first* argument is only read, and was the third control: a local
+; passed there and not published stayed local. But realpath builds its result
+; from that path, in the second argument, which escapes: what it reads is
+; sent on, and such an argument escapes too (escape-libcall-publishes-contents.ll,
+; shape 60). @never_passed_anywhere remains the control for elision.
 define void @realpath_first_arg_local() nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @realpath_first_arg_local
-; CHECK-NOT: call void @__tsan_write1
+; CHECK: call void @__tsan_write1(ptr %path)
 entry:
   %path = alloca [64 x i8], align 16
   %out = alloca [64 x i8], align 16

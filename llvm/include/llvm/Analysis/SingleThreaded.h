@@ -56,6 +56,14 @@ const std::string SummaryIdPrefix = "# tsan-summary-id: ";
 /// id is the check; a linked-IR hash cannot be verified by a unit that has
 /// only itself.
 const std::string SummaryFlagsPrefix = "# tsan-summary-flags: ";
+/// Third line: the escape analysis' rule version and the flags that change
+/// its verdicts (eaSummaryRules). A reader requires it to equal its own: a
+/// summary written under another rule -- before a call that sends what it
+/// reads published it, say -- would vouch for arguments the current rule
+/// escapes (A29 finding 3). A missing line is a mismatch.
+const std::string SummaryRulesPrefix = "# tsan-summary-rules: ";
+/// Defined in EscapeAnalysis.cpp.
+std::string eaSummaryRules();
 /// The header lines every summary starts with.
 std::string summaryHeader();
 /// Open a summary for reading and check its stamp; false when the file is

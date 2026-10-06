@@ -21,7 +21,9 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TsanLibFacts.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/CFG.h"
@@ -53,6 +55,15 @@ using namespace llvm;
 // an object that escapes anywhere in the function is escaped everywhere in it.
 // Measurement switches for two fail-closed rules, so their cost can be
 // attributed. Both default on; turning either off is unsound.
+static cl::opt<bool> ClEAContentsEscape(
+    "tsan-ea-contents-escape", cl::init(true), cl::Hidden,
+    cl::desc("A value loaded from an object and then published publishes "
+             "what the object holds -- its recorded pointees escape, and the "
+             "object is marked CONTENTS -- not the object itself, which "
+             "stays local unless its own address escapes. A callee's argument "
+             "marked CONTENTS alone makes the caller mark its object so, "
+             "rather than escape it"));
+
 static cl::opt<bool> ClEAUnknownTop(
     "tsan-ea-unknown-operand-is-top", cl::init(true), cl::Hidden,
     cl::desc("An operand the object walk cannot resolve, once stored, passed "
@@ -177,6 +188,15 @@ static cl::opt<bool> ClEAClosureCuts(
 
 #define DEBUG_TYPE "ea"
 
+STATISTIC(NumEAContentsMarks,
+          "Objects marked CONTENTS (-tsan-ea-contents-escape): what they "
+          "held escaped, not they");
+STATISTIC(NumEAContentsBesideFields,
+          "CONTENTS-only whole-object entries kept beside field entries");
+STATISTIC(NumEATopDownContentsFallback,
+          "Parameters whose top-down CONTENTS was overridden by a reaching "
+          "bottom-up summary (the A33c M-c1 premise failing, fail closed)");
+
 STATISTIC(NumEAAbandoned,
           "Escape analysis: functions given up on (budget exceeded; every "
           "object treated as escaped)");
@@ -251,6 +271,37 @@ STATISTIC(NumEAEscWalkPruned,
 // For debug
 //===----------------------------------------------------------------------===//
 
+bool EscapeAnalysisInfo::reachesObject(const EscReasonTy &R) {
+  if (!ClEAContentsEscape)
+    return R.any();
+  return (R & ~EscReasonTy(EscReasonBits::CONTENTS)).any();
+}
+
+/// -tsan-ea-contents-escape: CONTENTS belongs to the slot contentsEscape marks
+/// and to nothing else. Anything that escapes because of such a slot -- stored
+/// into it, reached from it -- escapes as it would have with the slot escaped
+/// in full, so the reason it carries is a full one.
+static EscapeAnalysisInfo::EscReasonTy
+fullReason(EscapeAnalysisInfo::EscReasonTy R) {
+  const EscapeAnalysisInfo::EscReasonTy Contents(
+      EscapeAnalysisInfo::EscReasonBits::CONTENTS);
+  if ((R & Contents).any()) {
+    R &= ~Contents;
+    R |= EscapeAnalysisInfo::EscReasonTy(EscapeAnalysisInfo::OTHER);
+  }
+  return R;
+}
+
+/// -tsan-ea-contents-escape: CONTENTS on the object that stands for "anything"
+/// would turn "everything escaped" into "nothing escaped" (A33 H1).
+static bool isContentsOnTop(const ObjAndPath &OAP,
+                            const EscapeAnalysisInfo::EscReasonTy &R) {
+  return isa<UndefValue>(OAP.Obj) &&
+         (R & EscapeAnalysisInfo::EscReasonTy(
+                  EscapeAnalysisInfo::EscReasonBits::CONTENTS))
+             .any();
+}
+
 void EscapeAnalysisInfo::printEscReason(EscReasonTy EscReason) {
   if (EscReason[0]) dbgs() << "GPTR_ALIASING ";
   if (EscReason[1]) dbgs() << "PTR_ARG_ALIASING ";
@@ -260,6 +311,7 @@ void EscapeAnalysisInfo::printEscReason(EscReasonTy EscReason) {
   if (EscReason[5]) dbgs() << "ESCAPED_CALL ";
   if (EscReason[6]) dbgs() << "OTHER ";
   if (EscReason[7]) dbgs() << "INVALID ";
+  if (EscReason[8]) dbgs() << "CONTENTS ";
   dbgs() << "\n";
 }
 
@@ -335,11 +387,14 @@ void EscapeAnalysisGlobalInfo::printArgEscStatus() const {
   dbgs() << "\nIsArgEscapedFromCalls:\n";
   for (const auto &Entry : *IPATopDownArgEscInfo) {
     const Function *F = Entry.first;
-    const SmallVector<bool> &EscapedArgs = Entry.second;
+    const SmallVector<uint8_t> &EscapedArgs = Entry.second;
     dbgs() << "\tFunction: " << F->getName() << "\n";
     for (unsigned ArgIdx = 0; ArgIdx < EscapedArgs.size(); ++ArgIdx) {
       dbgs() << "\t\tArg " << ArgIdx << ": "
-             << (EscapedArgs[ArgIdx] ? "YES" : "NO") << "\n";
+             << ((EscapedArgs[ArgIdx] & EscapeAnalysisInfo::ArgTDEscaped)    ? "YES"
+                 : (EscapedArgs[ArgIdx] & EscapeAnalysisInfo::ArgTDContents) ? "CONTENTS"
+                                                         : "NO")
+             << "\n";
     }
   }
   dbgs() << "\n";
@@ -351,6 +406,203 @@ void EscapeAnalysisGlobalInfo::printArgEscStatus() const {
 
 static bool isLocalAndExactFunc(const Function *F) {
   return F && !F->isDeclaration() && F->isDefinitionExact();
+}
+
+/// For a library routine the analysis models as a copy, the argument that
+/// receives the bytes read from argument \p Src. Only a declaration is the
+/// routine its name says. The generic __atomic_* libcalls, which the
+/// compiler emits for atomics too large for an instruction, copy the same
+/// way: __atomic_load copied a slot a callee had filled into another local,
+/// whose publication then published nothing (shape 62).
+static std::optional<unsigned> getLibCopyDest(const CallBase &Call,
+                                              unsigned Src,
+                                              const TargetLibraryInfo &TLI) {
+  const Function *F = Call.getCalledFunction();
+  if (!F || !F->isDeclaration())
+    return std::nullopt;
+  std::optional<unsigned> Dst;
+  LibFunc Func;
+  if (TLI.getLibFunc(*F, Func) && TLI.has(Func)) {
+    switch (Func) {
+    case LibFunc_memcpy:
+    case LibFunc_memmove:
+    case LibFunc_mempcpy:
+    case LibFunc_memccpy:
+    case LibFunc_memcpy_chk:
+    case LibFunc_memmove_chk:
+    case LibFunc_mempcpy_chk:
+    case LibFunc_memccpy_chk:
+      if (Src == 1)
+        Dst = 0;
+      break;
+    // The string copies put the source's bytes at the destination as well.
+    case LibFunc_strcpy:
+    case LibFunc_strncpy:
+    case LibFunc_stpcpy:
+    case LibFunc_stpncpy:
+    case LibFunc_strcat:
+    case LibFunc_strncat:
+    case LibFunc_strlcpy:
+    case LibFunc_strlcat:
+    case LibFunc_strcpy_chk:
+    case LibFunc_strncpy_chk:
+    case LibFunc_stpcpy_chk:
+    case LibFunc_stpncpy_chk:
+    case LibFunc_strcat_chk:
+    case LibFunc_strncat_chk:
+    case LibFunc_strlcpy_chk:
+    case LibFunc_strlcat_chk:
+      if (Src == 1)
+        Dst = 0;
+      break;
+    case LibFunc_bcopy:
+      if (Src == 0)
+        Dst = 1;
+      break;
+    // void __atomic_load(size_t, void *mptr, void *vptr, int): *mptr to *vptr.
+    case LibFunc_atomic_load:
+      if (Src == 1)
+        Dst = 2;
+      break;
+    // void __atomic_store(size_t, void *mptr, void *vptr, int): *vptr to *mptr.
+    case LibFunc_atomic_store:
+      if (Src == 2)
+        Dst = 1;
+      break;
+    default:
+      break;
+    }
+  } else {
+    // Not in the TLI table; the names are reserved to the implementation.
+    // A prototype that does not match is not the libcall.
+    const FunctionType *FT = F->getFunctionType();
+    const auto PtrParams = [&](std::initializer_list<unsigned> Ps) {
+      for (unsigned P : Ps)
+        if (P >= FT->getNumParams() || !FT->getParamType(P)->isPointerTy())
+          return false;
+      return true;
+    };
+    // void __atomic_exchange(size_t, void *mptr, void *val, void *ret, int):
+    // *mptr to *ret, then *val to *mptr.
+    if (F->getName() == "__atomic_exchange" && !FT->isVarArg() &&
+        FT->getNumParams() == 5 && PtrParams({1, 2, 3})) {
+      if (Src == 1)
+        Dst = 3;
+      else if (Src == 2)
+        Dst = 1;
+    }
+    // bool __atomic_compare_exchange(size_t, void *obj, void *expected,
+    //                                void *desired, int, int): *desired to
+    // *obj on success, *obj to *expected on failure.
+    if (F->getName() == "__atomic_compare_exchange" && !FT->isVarArg() &&
+        FT->getNumParams() == 6 && PtrParams({1, 2, 3})) {
+      if (Src == 3)
+        Dst = 1;
+      else if (Src == 1)
+        Dst = 2;
+    }
+  }
+  if (Dst && *Dst >= Call.arg_size())
+    return std::nullopt;
+  return Dst;
+}
+
+/// Whether a library routine reads caller memory without sending any of its
+/// bytes anywhere: a count, a comparison, a parsed number or a pointer into
+/// the argument (returnsPointerIntoArg) is its only result.
+static bool isPureReaderLibFunc(LibFunc Func) {
+  switch (Func) {
+  case LibFunc_strlen: case LibFunc_strnlen: case LibFunc_wcslen:
+  case LibFunc_strlen_chk:
+  case LibFunc_strcmp: case LibFunc_strncmp: case LibFunc_strcasecmp:
+  case LibFunc_strncasecmp: case LibFunc_strcoll:
+  case LibFunc_memcmp: case LibFunc_bcmp:
+  case LibFunc_memchr: case LibFunc_memrchr: case LibFunc_strchr:
+  case LibFunc_strrchr: case LibFunc_strstr: case LibFunc_strpbrk:
+  case LibFunc_strspn: case LibFunc_strcspn:
+  case LibFunc_atoi: case LibFunc_atol: case LibFunc_atoll: case LibFunc_atof:
+  case LibFunc_strtol: case LibFunc_strtoll: case LibFunc_strtoul:
+  case LibFunc_strtoull: case LibFunc_strtod: case LibFunc_strtof:
+  case LibFunc_strtold:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Whether operand \p ArgNo of \p Call may be sent somewhere this function
+/// does not see: the bytes the callee reads through it, or, for a variadic
+/// operand, its value. write(fd, &p, 8) hands p's contents to whoever reads
+/// the pipe, and a thread that reads &l there writes l (shape 60); a %p
+/// operand is sent as text and parsed back by another thread (shape 61). The
+/// library tables speak of retention only -- write's buffer "does not escape"
+/// and is readonly, printf's operands "do not escape" -- so nothing escaped.
+/// Sending an object's contents is publishing what a load from it yields,
+/// which escapes the object (see the MAY_ESCAPE case of compBBEscapeState),
+/// so such an operand escapes. Fail-closed: every call may send what it reads
+/// except
+///   - a body in the module, which answers through its summary;
+///   - an intrinsic (the memory intrinsics are modelled as copies);
+///   - a call that can neither write memory, nor return a value, nor unwind;
+///   - a pure reader (isPureReaderLibFunc);
+/// and every operand may be read except one the callee cannot read, the
+/// source or destination of a routine modelled as a copy (getLibCopyDest:
+/// the source's bytes reach the destination only, and the pair is recorded
+/// as aliasing), the object a library call hands back as its result
+/// (getLibCallArgReturnedInto), a block being freed, and a scanf-family
+/// variadic operand, which is written. The caller (getEscInfoCall) also
+/// defers to a whole-program summary that lists the operand as not escaping:
+/// it was computed from the callee's body under this rule.
+/// A freed block is exempt on the library's contract. operator delete may be
+/// replaced by the program (its name is not reserved, so A4 does not cover
+/// it); a replacement that reads the block and sends its contents elsewhere
+/// is outside the model, as it was before this rule: a block is not read
+/// after it is freed (the no-use-after-free premise), and a deallocator that
+/// publishes a dying block's pointees is taken as not to occur.
+static bool mayPublishOperand(const CallBase &Call, unsigned ArgNo,
+                              const TargetLibraryInfo &TLI) {
+  if (isa<IntrinsicInst>(Call))
+    return false;
+  const Function *F = Call.getCalledFunction();
+  if (isLocalAndExactFunc(F))
+    return false;
+  if (Call.onlyReadsMemory() && Call.doesNotThrow() &&
+      Call.getType()->isVoidTy())
+    return false;
+  LibFunc Func;
+  const bool IsLib =
+      F && F->isDeclaration() && TLI.getLibFunc(*F, Func) && TLI.has(Func);
+  if (IsLib && isPureReaderLibFunc(Func))
+    return false;
+  // A name TLI does not know that the library-facts table calls a pure reader
+  // (TsanLibFacts.def): it reads caller buffers and sends none of their bytes.
+  if (LibFunc Unknown; F && F->isDeclaration() &&
+                      !TLI.getLibFunc(*F, Unknown) &&
+                      tsanlib::has(*F, tsanlib::PureReader))
+    return false;
+  const Value *Arg = Call.getArgOperand(ArgNo);
+  if (F && F->isVarArg() && ArgNo >= F->getFunctionType()->getNumParams()) {
+    if (IsLib && (Func == LibFunc_scanf || Func == LibFunc_fscanf ||
+                  Func == LibFunc_sscanf || Func == LibFunc_dunder_isoc99_scanf ||
+                  Func == LibFunc_dunder_isoc99_sscanf))
+      return false;
+    return true;
+  }
+  if (Call.doesNotAccessMemory(ArgNo) || Call.onlyWritesMemory(ArgNo))
+    return false;
+  for (unsigned Src = 0, E = Call.arg_size(); Src != E; ++Src)
+    if (const auto Dst = getLibCopyDest(Call, Src, TLI);
+        Dst && (Src == ArgNo || *Dst == ArgNo))
+      return false;
+  if (EscapeAnalysisInfo::getLibCallArgReturnedInto(&Call, TLI) == Arg)
+    return false;
+  // getFreedOperand knows plain free only by its allockind attribute, which a
+  // declaration need not carry.
+  if (getFreedOperand(&Call, &TLI) == Arg ||
+      (IsLib && ArgNo == 0 &&
+       (Func == LibFunc_free || Func == LibFunc_vec_free)))
+    return false;
+  return true;
 }
 
 static bool isPointerArgument(const Value *V) {
@@ -460,7 +712,7 @@ void EscapeAnalysisInfo::checkAndUpdEscStatusImpl(
   if (const auto *Alloca = dyn_cast<AllocaInst>(Pointer.Obj);
       Alloca && Alloca->getAllocatedType()->isStructTy()) {
     if (const auto Reason = S.getEscReason(Pointee); Reason.any())
-      S.addEscObjOrReason(Pointer, Reason, I);
+      S.addEscObjOrReason(Pointer, fullReason(Reason), I);
 
     if (const auto EscReason = EAI->getExtObjStatusIPA(Pointee.Obj);
         EscReason.any())
@@ -483,6 +735,37 @@ void EscapeAnalysisInfo::EscapeState::forEachPointeeDo(
                           [&](const ObjAndPath &Pointee) { Action(Pointee); });
 }
 
+/// -tsan-ea-contents-escape: what \p Slot holds has escaped for \p Reason.
+/// Everything recorded as held there escapes, with all it reaches, as a full
+/// escape of the slot would have it; the slot itself is only marked
+/// CONTENTS, which every propagation rule reads as escaped (a pointer stored
+/// into it later escapes too) and the object-reach questions do not. A slot
+/// that holds its own address has the pair recorded (addPointsToImpl), so it
+/// is among what it holds and escapes in full.
+template <class StateT>
+static void contentsEscape(StateT &S, const ObjAndPath &Slot,
+                           EscapeAnalysisInfo::EscReasonTy Reason,
+                           const Instruction *I) {
+  // An operand the walk could not resolve stands for anything, so what it
+  // holds is anything too: a full escape, never CONTENTS (A33 H1).
+  if (isa<UndefValue>(Slot.Obj)) {
+    S.addEscObj(Slot, fullReason(Reason | EscapeAnalysisInfo::EscReasonTy(
+                                              EscapeAnalysisInfo::OTHER)),
+                I);
+    return;
+  }
+  ++NumEAContentsMarks;
+  S.addEscObjOrReason(
+      Slot,
+      EscapeAnalysisInfo::EscReasonTy(EscapeAnalysisInfo::EscReasonBits::CONTENTS),
+      I);
+  SmallVector<ObjAndPath, 4> Held;
+  S.forEachPointee(Slot, [&](const ObjAndPath &P) { Held.push_back(P); });
+  for (const ObjAndPath &P : Held)
+    if (P.Obj)
+      S.addEscObj(P, Reason, I);
+}
+
 /// Add the alias: Alias --> PointeeValue
 template <class StateT>
 void EscapeAnalysisInfo::addPointsToImpl(StateT &S, const UnderlObjTy &Pointer,
@@ -490,6 +773,31 @@ void EscapeAnalysisInfo::addPointsToImpl(StateT &S, const UnderlObjTy &Pointer,
                                          const EscapeAnalysisInfo *EAI,
                                          const Instruction *I) {
   assert(Pointer.Obj->getType()->isPointerTy() && "Alias must be a pointer\n");
+
+  if (ClEAContentsEscape && Pointee.Obj) {
+    // An object holding its own address (`n->self = n`, or an interior
+    // pointer into itself): record the pair, so that publishing what it holds
+    // publishes the object (contentsEscape).
+    if (Pointer.Obj == Pointee.Obj && !Pointee.Loaded)
+      S.addPointsToPair(Pointer, Pointee);
+    // A loaded value stored through a pointer to shared memory -- external,
+    // already escaped, or itself loaded (a store through a loaded pointer
+    // writes wherever it points) -- publishes what its slot holds, not the
+    // slot. Into memory not (yet) shared, the pair is recorded as before: the
+    // slot escapes in full if that memory is published later.
+    if (Pointee.Loaded) {
+      EscReasonTy PointerReason = EAI->getExtObjStatusIPA(Pointer.Obj);
+      PointerReason |= S.getEscReason(Pointer);
+      if (Pointer.Loaded)
+        PointerReason |= EscReasonTy(EscReasonBits::GPTR_ALIASING);
+      if (PointerReason.any()) {
+        if (PointerReason.test(1)) // PTR_ARG_ALIASING, as checkAndUpdEscStatus
+          PointerReason |= EscReasonTy(EscReasonBits::GPTR_ALIASING);
+        contentsEscape(S, Pointee, PointerReason, I);
+        return;
+      }
+    }
+  }
 
   if ((Pointer.Obj == Pointee.Obj) || (Pointee.Obj == nullptr) ||
       S.containsPointsToPair(Pointer, Pointee)) {
@@ -800,22 +1108,32 @@ void EscapeAnalysisInfo::EscapeState::addEscObjOrReason(const ObjAndPath &OAP,
                     << dbgPathToStr(OAP.Path) << "\n\t\t\t\tNew EscReason: ";
              printEscReason(EscReason););
 
+  assert(!isContentsOnTop(OAP, EscReason) && "CONTENTS recorded on Top");
   if (const auto EscObjIt = EscapedObjs.find(OAP);
       EscObjIt != EscapedObjs.end()) {
     // Object is already escaped - add the escape reason
     EscObjIt->second |= EscReason;
   } else {
     // If object escapes by empty path, then it escapes by all paths
-    // 1. If the object has already escaped by EmptyFieldPath, do nothing
-    if (EscapedObjs.find({OAP.Obj, EmptyFieldPath}) != EscapedObjs.end())
+    // 1. If the object has already escaped by EmptyFieldPath, do nothing --
+    // unless that entry is CONTENTS alone, which reaches no field, and this
+    // one does (A33 H2).
+    if (const auto W = EscapedObjs.find({OAP.Obj, EmptyFieldPath});
+        W != EscapedObjs.end() &&
+        (reachesObject(W->second) || !reachesObject(EscReason)))
       return;
 
     // 2. If EmptyFieldPath is the new (current) path, then leave only it.
     // The map is ordered by (object, path) and the empty path is the least
     // path, so an object's entries are contiguous from lower_bound of its
     // empty path; the whole-map scan this used to be was quadratic on a
-    // function with thousands of objects.
-    if (OAP.Path == EmptyFieldPath) {
+    // function with thousands of objects. A CONTENTS-only whole entry erases
+    // nothing: it goes beside the field entries, which getEscReason ORs.
+    if (OAP.Path == EmptyFieldPath && !reachesObject(EscReason) &&
+        EscapedObjs.lower_bound({OAP.Obj, EmptyFieldPath}) != EscapedObjs.end() &&
+        EscapedObjs.lower_bound({OAP.Obj, EmptyFieldPath})->first.Obj == OAP.Obj)
+      ++NumEAContentsBesideFields;
+    if (OAP.Path == EmptyFieldPath && reachesObject(EscReason)) {
       auto It = EscapedObjs.lower_bound({OAP.Obj, EmptyFieldPath});
       while (It != EscapedObjs.end() && It->first.Obj == OAP.Obj)
         It = EscapedObjs.erase(It);
@@ -828,9 +1146,11 @@ void EscapeAnalysisInfo::EscapeState::addEscObjOrReason(const ObjAndPath &OAP,
 
 template <class StateT>
 void EscapeAnalysisInfo::addEscObjImpl(StateT &S, const ObjAndPath &EscObj,
-                                       const EscReasonTy EscReason,
+                                       const EscReasonTy EscReasonIn,
                                        const Instruction *I) {
   LLVM_DEBUG(dbgs() << "\t\taddEscObj: " << dbgObjToStr(EscObj.Obj) << "\n");
+  // A full escape: everything it marks escapes itself (see fullReason).
+  const EscReasonTy EscReason = fullReason(EscReasonIn);
   SmallVector<ObjAndPath> WorkList;
 
   // The walk marks everything reachable from EscObj with EscReason. Once a
@@ -1250,6 +1570,7 @@ public:
 void EscapeAnalysisInfo::StateView::addEscObjOrReason(const ObjAndPath &OAP,
                                                       EscReasonTy EscReason,
                                                       const Instruction *I) {
+  assert(!isContentsOnTop(OAP, EscReason) && "CONTENTS recorded on Top");
   LLVM_DEBUG(dbgs() << "\t\t\t\taddEscapeObjOrReason: " << dbgObjToStr(OAP.Obj)
                     << dbgPathToStr(OAP.Path) << "\n\t\t\t\tNew EscReason: ";
              printEscReason(EscReason););
@@ -1276,14 +1597,16 @@ void EscapeAnalysisInfo::StateView::addEscObjOrReason(const ObjAndPath &OAP,
     }
 
   // If object escapes by empty path, then it escapes by all paths
-  // 1. If the object has already escaped by EmptyFieldPath, do nothing
-  if (J.find(Base, {OAP.Obj, EmptyFieldPath}))
+  // 1. If the object has already escaped by EmptyFieldPath, do nothing --
+  // unless that entry is CONTENTS alone and this one reaches (A33 H2).
+  if (const auto W = J.find(Base, {OAP.Obj, EmptyFieldPath});
+      W && (reachesObject(*W) || !reachesObject(EscReason)))
     return;
 
   // 2. If EmptyFieldPath is the new (current) path, then leave only it: the
   // base's entries of the object are recorded erased, the journal's own are
-  // dropped.
-  if (OAP.Path == EmptyFieldPath) {
+  // dropped. A CONTENTS-only whole entry erases nothing (see EscapeState).
+  if (OAP.Path == EmptyFieldPath && reachesObject(EscReason)) {
     for (auto It = BaseObjs.lower_bound({OAP.Obj, EmptyFieldPath});
          It != BaseObjs.end() && It->first.Obj == OAP.Obj; ++It)
       J.Erased.insert(It->first);
@@ -1322,8 +1645,28 @@ EscapeAnalysisInfo::EscReasonTy
 EscapeAnalysisInfo::getArgEscTopDownIPA(unsigned ArgNo,
                                         const Function *Func) const {
   if (const auto It = IPATopDownInfo->find(Func); It != IPATopDownInfo->end()) {
-    if (It->second[ArgNo])
+    if (It->second[ArgNo] & ArgTDEscaped)
       return EscReasonBits::PTR_ARG_ALIASING;
+    // A caller publishes what its object holds: the argument is CONTENTS
+    // here too, so a pointer stored through it escapes (EA-P1 under
+    // -tsan-ea-contents-escape: make(&slot); g = slot).
+    //
+    // Premise (audit A33c M-c1): the queries short-circuit on this external
+    // status (isEscapedForBBImpl, isEscapedInFuncIPA) and never look at the
+    // state, so a full escape of the parameter inside this function would be
+    // hidden. That is sound because the bottom-up summary, which treats the
+    // parameter as external, reports every such escape with a reaching bit,
+    // and a caller that sees one gets ArgTDEscaped, not ArgTDContents. Checked
+    // here rather than assumed: a summary that reaches makes the parameter
+    // escaped (and counts it), so a future top-down-only rule fails closed.
+    if (It->second[ArgNo] & ArgTDContents) {
+      if (!IPABottomTopInfo || !IPABottomTopInfo->count(Func) ||
+          reachesObject(getArgEscBottomTopIPA(ArgNo, Func))) {
+        NumEATopDownContentsFallback++;
+        return EscReasonBits::PTR_ARG_ALIASING;
+      }
+      return EscReasonBits::CONTENTS;
+    }
     return 0;
   }
   return EscReasonBits::PTR_ARG_ALIASING;
@@ -1378,17 +1721,27 @@ const Value *
 EscapeAnalysisInfo::getLibCallArgReturnedInto(const CallBase *Call,
                                               const TargetLibraryInfo &TLI) {
   const Function *Callee = Call->getCalledFunction();
-  LibFunc Func;
-  unsigned ArgNo;
   // A name vouches only for a declaration: a program's own definition under a
   // library name -- a static strchr returning a global buffer, legal without
   // <string.h> -- is judged by its body (EA's twin of shape 40).
-  if (!Callee || !Callee->isDeclaration() || !TLI.getLibFunc(*Callee, Func) ||
-      !TLI.has(Func) ||
-      !TargetLibraryInfo::returnsPointerIntoArg(Func, ArgNo) ||
-      ArgNo >= Call->arg_size())
+  if (!Callee || !Callee->isDeclaration())
     return nullptr;
-  const Value *Arg = Call->getArgOperand(ArgNo);
+  std::optional<unsigned> ArgNo;
+  LibFunc Func;
+  if (TLI.getLibFunc(*Callee, Func)) {
+    if (unsigned A; TLI.has(Func) &&
+                    TargetLibraryInfo::returnsPointerIntoArg(Func, A))
+      ArgNo = A;
+  } else {
+    // A name TLI does not know: the library-facts table's RetInto, for a
+    // declaration whose prototype matches its row (TsanLibFacts.def).
+    for (const tsanlib::Entry *E : tsanlib::lookup(*Callee))
+      if (E->RetInto >= 0)
+        ArgNo = unsigned(E->RetInto);
+  }
+  if (!ArgNo || *ArgNo >= Call->arg_size())
+    return nullptr;
+  const Value *Arg = Call->getArgOperand(*ArgNo);
   // realloc(NULL, n) is an allocation: there is no object to continue from,
   // and null is not one (the walk drops it, and an access whose address
   // reaches no object is judged local). The call stays an object of its own.
@@ -1739,7 +2092,7 @@ void EscapeAnalysisInfo::compBBEscapeState(const BasicBlock *BB, StateT &ES) {
     if (const auto *CB = dyn_cast<CallBase>(&I);
         CB && !isa<DbgInfoIntrinsic>(CB) &&
         !CB->isLifetimeStartOrEnd() && !CB->onlyReadsMemory())
-      for (unsigned A = 0, E = isa<MemIntrinsic>(CB) ? 1 : CB->arg_size();
+      for (unsigned A = 0, E = isa<AnyMemIntrinsic>(CB) ? 1 : CB->arg_size();
            A < E; ++A) {
         const Value *Arg = CB->getArgOperand(A);
         if (!Arg->getType()->isPointerTy() || CB->onlyReadsMemory(A))
@@ -1752,7 +2105,10 @@ void EscapeAnalysisInfo::compBBEscapeState(const BasicBlock *BB, StateT &ES) {
                        EscReasonTy(EscReasonBits::OTHER), &I);
           continue;
         }
-        for (const auto &UO : ArgObjs) {
+        for (UnderlObjTy UO : ArgObjs) {
+          // The whole object: the callee writes past the operand's field too
+          // (see the operand loop below).
+          UO.Path = EmptyFieldPath;
           // The objects the callee can write through the argument.
           SmallVector<ObjAndPath, 4> Written;
           if (UO.Loaded)
@@ -1838,6 +2194,18 @@ void EscapeAnalysisInfo::compBBEscapeState(const BasicBlock *BB, StateT &ES) {
         }
       }
 
+      // A call reads or writes the whole object behind an operand, not the
+      // field the operand's path names: write(fd, &s.q, sizeof s) sends s.p
+      // as well. At -O0 a struct GEP keeps the path [0], and the escape of
+      // {s,[0]} did not reach the pointee recorded under [1] (A29 finding 1;
+      // the container_of residual of 24 Sep on the send path). A copy's source
+      // and destination are whole objects for the same reason. At -O1 and
+      // above paths are byte offsets folded away already, so this changes
+      // nothing there.
+      if (isa<CallBase>(I))
+        for (UnderlObjTy &UO : UnderlObjs)
+          UO.Path = EmptyFieldPath;
+
       if (!IsComplete)
         ++NumEAUnknownOperands;
       if (!IsComplete && ClEAUnknownTop) {
@@ -1876,8 +2244,25 @@ void EscapeAnalysisInfo::compBBEscapeState(const BasicBlock *BB, StateT &ES) {
         if ((I.getOpcode() == Instruction::Ret) && (!IsRetEscape))
           updRetEscStatus(ES, BB, UnderlObjs);
 
+        // A callee's summary that marks the argument CONTENTS alone: the
+        // callee published what the argument points to, not the argument.
+        const bool ContentsOnly =
+            ClEAContentsEscape &&
+            EscReason == EscReasonTy(EscReasonBits::CONTENTS);
         for (const auto &UO : UnderlObjs) {
-          ES.addEscObj(UO, EscReason, &I);
+          if (ContentsOnly) {
+            contentsEscape(ES, UO, EscReasonTy(EscReasonBits::PASSING_TO_CALL),
+                           &I);
+            continue;
+          }
+          // A published loaded value is what its slot held: the slot's
+          // pointees escape below, the slot is marked CONTENTS.
+          if (ClEAContentsEscape && UO.Loaded && !isa<UndefValue>(UO.Obj)) {
+            ++NumEAContentsMarks;
+            ES.addEscObjOrReason(UO, EscReasonTy(EscReasonBits::CONTENTS), &I);
+          } else {
+            ES.addEscObj(UO, EscReason, &I);
+          }
           if (UO.Loaded) {
             LLVM_DEBUG(dbgs() << "\t\tLoaded\n");
             ES.forEachPointeeDo(UO, [&](const ObjAndPath &Pointee) {
@@ -1895,8 +2280,11 @@ void EscapeAnalysisInfo::compBBEscapeState(const BasicBlock *BB, StateT &ES) {
         }
       } else {
         assert(EscKind == EscKindTy::MAY_ALIASING);
-        const auto AliasList =
+        auto AliasList =
             std::get<SmallVector<UnderlObjTy>>(EscDetails.value());
+        if (isa<CallBase>(I))
+          for (UnderlObjTy &Alias : AliasList)
+            Alias.Path = EmptyFieldPath; // see above: whole objects
 
         LLVM_DEBUG(dbgs() << "\t-- ALIASING --\n";
                    dbgPrintAliasCand(AliasList););
@@ -2355,6 +2743,21 @@ EscapeAnalysisInfo::getEscInfoCall(const Use &U, const Instruction *I) const {
   if (isIntrinsicReturningPointerAliasingArgumentWithoutCapturing(Call, true))
     return {EscKindTy::MAY_ALIASING, getUnderlyingMayEscObjs(I, TLI)};
 
+  // The element-wise unordered-atomic memcpy and memmove copy like memcpy:
+  // they are no MemIntrinsic, and as intrinsics they were exempt from the
+  // publication rule, so their nocapture source was not escaping at all
+  // (A29 finding 6).
+  if (const auto *AMT = dyn_cast<AnyMemTransferInst>(Call);
+      AMT && !isa<MemIntrinsic>(Call) && AMT->getRawSource() == U.get()) {
+    bool DstComplete = true;
+    const auto DstObjs =
+        getUnderlyingMayEscObjs(AMT->getRawDest(), TLI, MaxUnderlObjLookup,
+                                nullptr, &DstComplete);
+    if (!DstComplete || DstObjs.empty())
+      return {EscKindTy::MAY_ESCAPE, EscReasonBits::OTHER};
+    return {EscKindTy::MAY_ALIASING, DstObjs};
+  }
+
   if (const auto *MI = dyn_cast<MemIntrinsic>(Call)) {
     // Volatile operations effectively capture the memory location that they
     // load and store to.
@@ -2397,6 +2800,39 @@ EscapeAnalysisInfo::getEscInfoCall(const Use &U, const Instruction *I) const {
   if (Call->isCallee(&U) || (!Call->isDataOperand(&U)))
     return {EscKindTy::NO_ESCAPE, std::nullopt};
 
+  if (Call->isArgOperand(&U)) {
+    const unsigned ArgIndex = Call->getArgOperandNo(&U);
+    // A copy routine puts its source's bytes at its destination: the memcpy
+    // intrinsic's rule for its library forms, which the table otherwise
+    // answers "does not escape" -- the fortified __memcpy_chk that
+    // _FORTIFY_SOURCE leaves when the size is not known, mempcpy, memccpy,
+    // bcopy (source first), the string copies and the generic __atomic_*
+    // libcalls (getLibCopyDest).
+    if (const auto CopyDst = getLibCopyDest(*Call, ArgIndex, TLI)) {
+      bool DstComplete = true;
+      const auto DstObjs =
+          getUnderlyingMayEscObjs(Call->getArgOperand(*CopyDst), TLI,
+                                  MaxUnderlObjLookup, nullptr, &DstComplete);
+      if (!DstComplete || DstObjs.empty())
+        return {EscKindTy::MAY_ESCAPE, EscReasonBits::OTHER};
+      return {EscKindTy::MAY_ALIASING, DstObjs};
+    }
+    // A callee that may send what it reads through the operand, or the
+    // operand's value, publishes the object (mayPublishOperand; shapes 60
+    // and 61), whatever the tables below say about retention.
+    // A whole-program summary of the callee's body answers for what the body
+    // does with the argument's contents too, as a body in the module does.
+    // It speaks for fixed parameters only: a variadic operand is judged by
+    // the rule whatever a (hand-written, say) summary lists for its index.
+    const Function *Callee = Call->getCalledFunction();
+    const bool SummaryVouches =
+        Callee && ArgIndex < Callee->getFunctionType()->getNumParams() &&
+        isSafeExternalCall(Callee->getName(), TLI, ArgIndex, NonEscapingFuncs);
+    if (U->getType()->isPointerTy() && !SummaryVouches &&
+        mayPublishOperand(*Call, ArgIndex, TLI))
+      return {EscKindTy::MAY_ESCAPE, EscReasonBits::PASSING_TO_CALL};
+  }
+
   if (const Function *CalledFunc = Call->getCalledFunction();
       CalledFunc && Call->isArgOperand(&U)) {
     const unsigned ArgIndex = Call->getArgOperandNo(&U);
@@ -2405,38 +2841,6 @@ EscapeAnalysisInfo::getEscInfoCall(const Use &U, const Instruction *I) const {
     LibFunc Func;
     if (CalledFunc->isDeclaration() && TLI.getLibFunc(*CalledFunc, Func) &&
         TLI.has(Func)) {
-      // A copy function puts its source's bytes at its destination: the
-      // memcpy intrinsic's rule for its library forms, which the table
-      // otherwise answers "does not escape" -- the fortified __memcpy_chk
-      // that _FORTIFY_SOURCE leaves when the size is not known, mempcpy,
-      // memccpy, bcopy (source first).
-      unsigned CopySrc = ~0u, CopyDst = ~0u;
-      switch (Func) {
-      case LibFunc_memcpy:
-      case LibFunc_memmove:
-      case LibFunc_mempcpy:
-      case LibFunc_memccpy:
-      case LibFunc_memcpy_chk:
-      case LibFunc_memmove_chk:
-      case LibFunc_mempcpy_chk:
-      case LibFunc_memccpy_chk:
-        CopySrc = 1, CopyDst = 0;
-        break;
-      case LibFunc_bcopy:
-        CopySrc = 0, CopyDst = 1;
-        break;
-      default:
-        break;
-      }
-      if (ArgIndex == CopySrc && CopyDst < Call->arg_size()) {
-        bool DstComplete = true;
-        const auto DstObjs =
-            getUnderlyingMayEscObjs(Call->getArgOperand(CopyDst), TLI,
-                                    MaxUnderlObjLookup, nullptr, &DstComplete);
-        if (!DstComplete || DstObjs.empty())
-          return {EscKindTy::MAY_ESCAPE, EscReasonBits::OTHER};
-        return {EscKindTy::MAY_ALIASING, DstObjs};
-      }
       // strtol(s, &end, base) stores a pointer into s through end. That is
       // the store `*end = s` as far as escaping goes: the slot now points
       // into s's object, and publishing what the slot holds publishes the
@@ -2457,6 +2861,34 @@ EscapeAnalysisInfo::getEscInfoCall(const Use &U, const Instruction *I) const {
         return {EscKindTy::MAY_ALIASING, DstObjs};
       }
       if (!TLI.doesArgEscape(Func, ArgIndex))
+        return {EscKindTy::NO_ESCAPE, std::nullopt};
+    } else if (CalledFunc->isDeclaration() &&
+               !TLI.getLibFunc(*CalledFunc, Func)) {
+      // A name TLI does not know: the library-facts table (TsanLibFacts.def),
+      // for a declaration whose prototype matches its row. A store of this
+      // argument's pointer through another is the store it is, as for strtol
+      // above; the table's NoEscArgs answers retention, for fixed parameters
+      // only, after the publication rule above has found nothing sent.
+      const auto Rows = tsanlib::lookup(*CalledFunc);
+      for (const tsanlib::Entry *E : Rows) {
+        if (E->StoresSrc < 0 || unsigned(E->StoresSrc) != ArgIndex ||
+            E->StoresDst < 0 || unsigned(E->StoresDst) >= Call->arg_size() ||
+            isa<ConstantPointerNull>(
+                Call->getArgOperand(E->StoresDst)->stripPointerCasts()))
+          continue;
+        bool DstComplete = true;
+        const auto DstObjs = getUnderlyingMayEscObjs(
+            Call->getArgOperand(E->StoresDst), TLI, MaxUnderlObjLookup,
+            nullptr, &DstComplete);
+        if (!DstComplete || DstObjs.empty())
+          return {EscKindTy::MAY_ESCAPE, EscReasonBits::OTHER};
+        return {EscKindTy::MAY_ALIASING, DstObjs};
+      }
+      if (ArgIndex < CalledFunc->getFunctionType()->getNumParams() &&
+          ArgIndex < 31 &&
+          llvm::any_of(Rows, [&](const tsanlib::Entry *E) {
+            return E->NoEscArgs >= 0 && ((E->NoEscArgs >> ArgIndex) & 1);
+          }))
         return {EscKindTy::NO_ESCAPE, std::nullopt};
     }
 
@@ -2510,6 +2942,9 @@ EscapeAnalysisInfo::getEscInfoCall(const Use &U, const Instruction *I) const {
     // If called function is local, find argument information in ArgsEscapes
     // provided by IPA callgraph traversal
     const auto ArgEscReason = getArgEscBottomTopIPA(ArgNo, Callee);
+    if (ClEAContentsEscape &&
+        ArgEscReason == EscReasonTy(EscReasonBits::CONTENTS))
+      return {EscKindTy::MAY_ESCAPE, EscReasonBits::CONTENTS};
     if (ArgEscReason.any() && (ArgEscReason != EscReasonBits::PTR_ARG_ALIASING))
       return {EscKindTy::MAY_ESCAPE, EscReasonBits::PASSING_TO_CALL};
   }
@@ -2799,11 +3234,12 @@ bool EscapeAnalysisInfo::isEscapedForBBImpl(const BasicBlock *BB,
     return true;
   }
 
-  // A state holding UnknownObj escaped is "everything escaped".
+  // A state holding UnknownObj escaped is "everything escaped", whatever
+  // reason it holds (never CONTENTS: see contentsEscape).
   const ObjAndPath Top{UnknownObj, EmptyFieldPath};
-  auto FoundStatus = ClEAFlowInsensitive
-                         ? findObjInFuncEscState(BB->getParent(), Top)
-                         : findObjInBBEscState(BB, Top);
+  auto FoundStatus = fullReason(ClEAFlowInsensitive
+                                    ? findObjInFuncEscState(BB->getParent(), Top)
+                                    : findObjInBBEscState(BB, Top));
   if (!FoundStatus.any())
     FoundStatus = ClEAFlowInsensitive
                       ? findObjInFuncEscState(BB->getParent(), OAP)
@@ -2842,7 +3278,8 @@ bool EscapeAnalysisInfo::isEscapedInFuncIPA(const Function *F,
       *EscReason = ExtStatus;
     return true;
   }
-  auto FoundStatus = findObjInFuncEscState(F, {UnknownObj, EmptyFieldPath});
+  auto FoundStatus =
+      fullReason(findObjInFuncEscState(F, {UnknownObj, EmptyFieldPath}));
   if (!FoundStatus.any())
     FoundStatus = findObjInFuncEscState(F, OAP);
   if (FoundStatus.any()) {
@@ -3074,7 +3511,7 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
   if ((*IPABottomTopEscInfo)[F].IsPassedAsPtr) {
     LLVM_DEBUG(dbgs() << "Function " << F->getName()
                       << " is passed as a pointer.\n");
-    IPATopDownArgEscInfo->try_emplace(F, F->arg_size(), true);
+    IPATopDownArgEscInfo->try_emplace(F, F->arg_size(), EscapeAnalysisInfo::ArgTDEscaped);
     return;
   }
   // The direct call sites are the whole story only for a function nobody
@@ -3089,17 +3526,17 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
       isReachableOutsideIR(*F, ModuleAsm)) {
     LLVM_DEBUG(dbgs() << "Function " << F->getName()
                       << " is reachable through its address.\n");
-    IPATopDownArgEscInfo->try_emplace(F, F->arg_size(), true);
+    IPATopDownArgEscInfo->try_emplace(F, F->arg_size(), EscapeAnalysisInfo::ArgTDEscaped);
     return;
   }
 
-  const auto It = IPATopDownArgEscInfo->try_emplace(F, F->arg_size(), false);
+  const auto It = IPATopDownArgEscInfo->try_emplace(F, F->arg_size(), 0);
   auto &IsArgEscaped = It.first->second;
 
   LLVM_DEBUG({
     dbgs() << "\nIsArgEscaped for function " << F->getName() << ": [";
     for (size_t i = 0; i < IsArgEscaped.size(); ++i) {
-      dbgs() << (IsArgEscaped[i] ? "true" : "false");
+      dbgs() << int(IsArgEscaped[i]);
       if (i != IsArgEscaped.size() - 1)
         dbgs() << ", ";
     }
@@ -3126,7 +3563,7 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
       if (!isPointerArgument(F->getArg(ArgIdx)))
         continue;
 
-      if (IsArgEscaped[ArgIdx])
+      if (IsArgEscaped[ArgIdx] & EscapeAnalysisInfo::ArgTDEscaped)
         // Go to the next argument: this one is escaped in at least one
         // call, that's enough
         continue;
@@ -3162,7 +3599,7 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
       // (An empty but complete list is a null or undef argument, which names
       // nothing.)
       if (!Complete) {
-        IsArgEscaped[ArgIdx] = true;
+        IsArgEscaped[ArgIdx] |= EscapeAnalysisInfo::ArgTDEscaped;
         continue;
       }
       // The bottom-up pass builds escape info only for the functions the call
@@ -3172,7 +3609,7 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
       // no evidence, the argument escapes.
       const auto EAIIt = FuncEscapeInfo.find(CB->getFunction());
       if (EAIIt == FuncEscapeInfo.end()) {
-        IsArgEscaped[ArgIdx] = true;
+        IsArgEscaped[ArgIdx] |= EscapeAnalysisInfo::ArgTDEscaped;
         continue;
       }
       const EscapeAnalysisInfo &CallEAI = EAIIt->second;
@@ -3187,23 +3624,34 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
         // this used to, missed it, and no later-escape rule covers accesses
         // made in another function (shape 33).
         auto checkEscapeStatus = [&](const ObjAndPath &OAP) {
-          IsArgEscaped[ArgIdx] |= CallEAI.isEscapedInFuncIPA(Caller, OAP);
+          // The object itself: CONTENTS alone says only that what it held was
+          // published, and a pointer the callee loads out of it counts as
+          // escaped in the callee's own queries (isEscapedForBBTSan). But
+          // what the callee stores there is published too: the argument
+          // carries CONTENTS into the callee (getArgEscTopDownIPA), where a
+          // pointer stored through it escapes.
+          EscapeAnalysisInfo::EscReasonTy R;
+          CallEAI.isEscapedInFuncIPA(Caller, OAP, &R);
+          if (EscapeAnalysisInfo::reachesObject(R))
+            IsArgEscaped[ArgIdx] |= EscapeAnalysisInfo::ArgTDEscaped;
+          else if (R.any())
+            IsArgEscaped[ArgIdx] |= EscapeAnalysisInfo::ArgTDContents;
           LLVM_DEBUG(dbgs() << "\t\tArg " << ArgIdx
                             << " (underl obj: " << *OAP.Obj << ") is escaped: "
-                            << (IsArgEscaped[ArgIdx] ? "YES" : "NO") << "\n");
-          return IsArgEscaped[ArgIdx];
+                            << int(IsArgEscaped[ArgIdx]) << "\n");
+          return bool(IsArgEscaped[ArgIdx] & EscapeAnalysisInfo::ArgTDEscaped);
         };
 
         if (UnderlObj.Loaded) {
           // A pointer the caller loaded from memory reaches what that memory
           // held, which the caller's recorded pointees do not bound (see
           // isEscapedForBBTSan): the argument escapes.
-          IsArgEscaped[ArgIdx] = true;
+          IsArgEscaped[ArgIdx] |= EscapeAnalysisInfo::ArgTDEscaped;
         } else {
           checkEscapeStatus(UnderlObj);
         }
 
-        if (IsArgEscaped[ArgIdx])
+        if (IsArgEscaped[ArgIdx] & EscapeAnalysisInfo::ArgTDEscaped)
           break;
       }
     }
@@ -3328,7 +3776,7 @@ void EscapeAnalysisGlobalInfo::traverseCGTopDown(
 
         // Unless, check convergence
         const auto PrevIPAFuncInfoIt = IPATopDownArgEscInfo->find(F);
-        SmallVector<bool> PrevIPAFuncInfo;
+        SmallVector<uint8_t> PrevIPAFuncInfo;
         if (PrevIPAFuncInfoIt != IPATopDownArgEscInfo->end())
           PrevIPAFuncInfo = PrevIPAFuncInfoIt->second;
         else
@@ -3550,7 +3998,8 @@ bool EscapeAnalysisGlobalInfo::isEscapedForBBTSan(
     ++NumEAUnseenPointeeLoads;
     EscReason |= EscapeAnalysisInfo::EscReasonTy(EscapeAnalysisInfo::OTHER);
   }
-  return EscReason.any();
+  // CONTENTS alone: what the object holds escaped, the object did not.
+  return EscapeAnalysisInfo::reachesObject(EscReason);
 }
 
 bool EscapeAnalysisGlobalInfo::isEscapedUndrlObjOrPointeeAnywhere(
@@ -3579,7 +4028,7 @@ bool EscapeAnalysisGlobalInfo::isEscapedUndrlObjOrPointeeAnywhere(
     // As in isEscapedForBBTSan: a loaded pointer counts as escaped.
     if (UnderlObj.Loaded)
       EscReason |= EscapeAnalysisInfo::EscReasonTy(EscapeAnalysisInfo::OTHER);
-    if (EscReason.any())
+    if (EscapeAnalysisInfo::reachesObject(EscReason))
       return true;
   }
   return false;
@@ -3875,6 +4324,21 @@ static cl::opt<bool> ClEAIntAddConstantOnly(
              "only past a constant addend. Off only to measure what this "
              "costs: off, it also follows past a multiplied value or a phi, "
              "and can miss a pointer the addend carries"));
+
+/// The escape analysis' part of a summary header (SummaryRulesPrefix): the
+/// rule version, bumped whenever a verdict a summary records can change, and
+/// the flags that change verdicts. ea=2: a call that may send what it reads
+/// through an operand publishes it (EA-P5..P7).
+std::string llvm::eaSummaryRules() {
+  auto B = [](bool V) { return V ? "1" : "0"; };
+  return std::string("ea=2") +
+         " unknown-operand-is-top=" + B(ClEAUnknownTop) +
+         " integer-copies-escape=" + B(ClEAIntegerCopiesEscape) +
+         " flow-insensitive=" + B(ClEAFlowInsensitive) +
+         " top-escapes-args=" + B(ClEATopEscapesArgs) +
+         " int-add-constant-only=" + B(ClEAIntAddConstantOnly) +
+         (ClEAContentsEscape ? " contents-escape=1" : "");
+}
 
 /// This is the function that does the work of looking through basic
 /// ptrtoint+arithmetic+inttoptr sequences.
