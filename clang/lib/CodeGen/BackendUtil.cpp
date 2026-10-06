@@ -900,6 +900,14 @@ void EmitAssemblyHelper::RunOptimizationPipeline(
     break;
   }
 
+  // -tsan-evconf-spec: the lend functions' latch goes in before inlining.
+  // The pass does nothing without the spec.
+  if (LangOpts.Sanitize.has(SanitizerKind::Thread))
+    PB.registerPipelineStartEPCallback(
+        [](ModulePassManager &MPM, OptimizationLevel) {
+          MPM.addPass(EvConfLatchPass());
+        });
+
   // Enable verify-debuginfo-preserve-each for new PM.
   DebugifyEachInstrumentation Debugify;
   DebugInfoPerPass DebugInfoBeforePass;

@@ -16,6 +16,7 @@
 
 #include "llvm/Analysis/CallGraph.h"
 #include <fstream>
+#include <memory>
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/CommandLine.h"
 
@@ -26,6 +27,7 @@ class StoreInst;
 
 class CallBase;
 class TargetLibraryInfo;
+class SWMRThreadRootModel;
 
 /// Whether an analysis may seed itself from a summary written while compiling
 /// an earlier translation unit.
@@ -243,6 +245,13 @@ private:
   /// single-threaded; the per-unit analysis treats them like local ones.
   SmallPtrSet<const Function *, 8> SummaryST;
   SmallPtrSet<const GlobalVariable *, 8> SummarySWMR;
+  /// The statics among SummarySWMR (-tsan-summary-local-globals): taken only
+  /// if this unit's own scan does not contradict them (audit A37d, D2).
+  SmallPtrSet<const GlobalVariable *, 8> SummarySWMRLocal;
+  /// Whether this unit's own scan forbids taking \p GV's summary verdict: its
+  /// address escapes, a library call writes it, or code outside the IR can.
+  bool unitScanRefuses(const GlobalVariable &GV,
+                       const std::string &ModuleAsm) const;
   bool SummaryLoaded = false;
   /// Load SummaryST/SummarySWMR from the summary file, if any and if its
   /// stamp matches. Returns whether one was loaded.
@@ -327,6 +336,15 @@ private:
   /// can be safely accessed concurrently without synchronization in
   /// multithreaded contexts, since they are never modified.
   void findSWMRGlobals();
+
+  /// SWMR's thread-root rule (-tsan-swmr-thread-roots): whether every write in
+  /// \p Stores runs before the creation of each thread that can reach one of
+  /// \p Accesses, with no such thread already alive.
+  bool storesPrecedeReaders(ArrayRef<const Instruction *> Stores,
+                            ArrayRef<const Instruction *> Accesses,
+                            StringRef ModuleAsm);
+  /// Built on the first query of the rule above.
+  std::shared_ptr<SWMRThreadRootModel> RootModel;
 
   /// Writes analysis results to a summary file. The summary includes lists of
   /// single-threaded functions and read-only global variables that are safe

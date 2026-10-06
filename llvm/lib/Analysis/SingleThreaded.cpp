@@ -33,6 +33,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <vector>
 
 using namespace llvm;
@@ -54,6 +55,15 @@ cl::opt<bool> llvm::TsanWholeProgram(
              "elsewhere, or a mutex releasable elsewhere. For the linked IR "
              "the summaries are produced from; unsound for a per-unit "
              "compile."));
+
+static cl::opt<bool> ClSummaryLocalGlobals(
+    "tsan-summary-local-globals", cl::init(false), cl::Hidden,
+    cl::desc("Carry read-only globals with local linkage (C statics) in the "
+             "whole-program summary, keyed by their compile unit's file and "
+             "source name from the debug info, and let a per-unit compile "
+             "that also has this flag take them. Without it only externally "
+             "visible globals are carried. A key two globals share is left "
+             "out on both sides."));
 
 static cl::opt<std::string> ClExternalSymbols(
     "tsan-external-symbols", cl::init(""), cl::Hidden,
@@ -91,6 +101,16 @@ static cl::list<std::string> ClThreadFreeNames(
     cl::desc("Additional exact names of functions known not to start a "
              "thread, for the single-threaded-context analysis"));
 
+/// SWMR's thread-root rule: a global written while other threads already run
+/// is still read-only for the threads that read it if every write happens
+/// before each of them is created and no thread alive at a write can reach
+/// the global. Indirect calls reach only the address-taken functions of their
+/// own function type (A2).
+static cl::opt<bool> ClSWMRThreadRoots(
+    "tsan-swmr-thread-roots", cl::init(false), cl::Hidden,
+    cl::desc("SWMR: also accept a global whose every write precedes the "
+             "creation of each thread that can reach it (A2)"));
+
 std::string llvm::tsanSummaryDir() { return ClSummaryDir; }
 
 static const StringSet<> &externalSymbols();
@@ -115,12 +135,38 @@ static std::string externalSymbolsDigest() {
   return std::string(Result.digest().str());
 }
 
+/// The rules line of every summary: EA's terms, and the thread-root rule when
+/// it is on. Its verdicts reach st_summary.txt, so a compile without the rule
+/// must not take a summary written with it (audit A37, L3).
+/// The term's value is the rule's version: 2 since audit A37b's changes (N1,
+/// N4), so a summary an earlier rule wrote is not taken.
+static std::string summaryRules() {
+  return eaSummaryRules() + (ClSWMRThreadRoots ? " swmr-thread-roots=2" : "");
+}
+
+/// A summary this compile cannot use is ignored with a warning; under this flag
+/// the compile fails instead. A timed build passes it: an ignored summary drops
+/// every verdict it carries (EA and LO as well), and with a warning only, an
+/// arm would silently lose them (audit A37b).
+static cl::opt<bool> ClSummaryMismatchFatal(
+    "tsan-summary-mismatch-fatal", cl::init(false), cl::Hidden,
+    cl::desc("Fail the compile when a summary cannot be used (another id, "
+             "rules or external-symbols list) instead of ignoring it"));
+
+static bool summaryMismatch(const Twine &Msg) {
+  if (ClSummaryMismatchFatal)
+    report_fatal_error("tsan summary: " + Msg, /*gen_crash_diag=*/false);
+  errs() << "warning: ignoring " << Msg << "\n";
+  return false;
+}
+
 std::string llvm::summaryHeader() {
   return SummaryIdPrefix + TsanSummaryId + "\n" + SummaryFlagsPrefix +
          "whole-program=" + (TsanWholeProgram ? "1" : "0") +
          " external-symbols=" + ClExternalSymbols.getValue() +
-         " external-symbols-md5=" + externalSymbolsDigest() + "\n" +
-         SummaryRulesPrefix + eaSummaryRules() + "\n";
+         " external-symbols-md5=" + externalSymbolsDigest() +
+         (ClSummaryLocalGlobals ? " summary-local-globals=1" : "") + "\n" +
+         SummaryRulesPrefix + summaryRules() + "\n";
 }
 
 /// The names in -tsan-external-symbols, read once; only -tsan-whole-program
@@ -214,21 +260,32 @@ bool llvm::openSummary(std::ifstream &In, const std::string &FileName) {
   // default: without an id, a summary some other build left there (another
   // program, another compiler) would pass the check below as easily as the
   // one this build made.
-  if (TsanSummaryId.empty())
+  //
+  // Under -tsan-summary-mismatch-fatal a compile that reads summaries must
+  // find this one: a wrong directory or a missing id would drop every verdict
+  // silently (audit A37c, C4). The whole-program run that writes it is the
+  // one compile that may find none.
+  const bool MustFind = ClSummaryMismatchFatal && !TsanWholeProgram;
+  if (TsanSummaryId.empty()) {
+    if (MustFind)
+      summaryMismatch("no -tsan-summary-id to read " + FileName + " under");
     return false;
+  }
   In.open(tsanSummaryDir() + "/" + FileName);
-  if (!In.is_open())
+  if (!In.is_open()) {
+    if (MustFind)
+      summaryMismatch(FileName + ": not found in " + tsanSummaryDir());
     return false;
+  }
   std::string First;
   std::getline(In, First);
   const std::string Id = First.rfind(SummaryIdPrefix, 0) == 0
                              ? First.substr(SummaryIdPrefix.size())
                              : std::string();
   if (Id != TsanSummaryId.getValue()) {
-    errs() << "warning: ignoring " << FileName << ": written with summary id '"
-           << Id << "', this compile uses '" << TsanSummaryId << "'\n";
     In.close();
-    return false;
+    return summaryMismatch(FileName + ": written with summary id '" + Id +
+                           "', this compile uses '" + TsanSummaryId + "'");
   }
   // The flags line records the external-symbols list the summary was made
   // with, by its contents. A compile that has a list must not load results
@@ -252,17 +309,15 @@ bool llvm::openSummary(std::ifstream &In, const std::string &FileName) {
   }
   // Results computed under another analysis rule, or other verdict-changing
   // flags, are not this compile's: ignore them (a missing line included).
-  if (Rules != eaSummaryRules()) {
-    errs() << "warning: ignoring " << FileName << ": written under rules '"
-           << Rules << "', this compile uses '" << eaSummaryRules() << "'\n";
+  if (Rules != summaryRules()) {
     In.close();
-    return false;
+    return summaryMismatch(FileName + ": written under rules '" + Rules +
+                           "', this compile uses '" + summaryRules() + "'");
   }
   if (!ClExternalSymbols.empty() && Digest != externalSymbolsDigest()) {
-    errs() << "warning: ignoring " << FileName
-           << ": written with another -tsan-external-symbols list\n";
     In.close();
-    return false;
+    return summaryMismatch(FileName +
+                           ": written with another -tsan-external-symbols list");
   }
   return true;
 }
@@ -753,6 +808,71 @@ static bool isStdNamespaceName(StringRef Name) {
   }
 }
 
+/// Bodiless functions that run no program code on the thread that calls them,
+/// for the thread-root rule's reach (-tsan-swmr-thread-roots). Starting no
+/// thread (isKnownThreadFree) is not enough there: a std:: member calls a
+/// derived class's virtual functions, an event loop named in
+/// -tsan-thread-free-names dispatches callbacks, and the __kmpc_, __cxa_ and
+/// _Unwind_ families run outlined regions, destructors and cleanups (audit
+/// A37, H2). Besides intrinsics and the library-facts table's NoThread
+/// ("starts no thread and runs no program code"), these exact names, by
+/// group. Code they run only through something a carrier registered -- a
+/// signal handler, a cleanup handler, a key destructor -- is that carrier's
+/// root already.
+static const StringSet<> NoProgramCodeNames = {
+    // Allocation: bound to libc (A4), and intercepted by the runtime.
+    "malloc", "calloc", "realloc", "reallocarray", "free", "posix_memalign",
+    "aligned_alloc", "memalign", "valloc", "pvalloc", "malloc_usable_size",
+    // Synchronisation, identity and attributes. A cancellation point acting
+    // on a cancel runs cleanup handlers, which a carrier registered.
+    "pthread_mutex_init", "pthread_mutex_destroy", "pthread_mutex_lock",
+    "pthread_mutex_trylock", "pthread_mutex_timedlock", "pthread_mutex_unlock",
+    "pthread_cond_init", "pthread_cond_destroy", "pthread_cond_wait",
+    "pthread_cond_timedwait", "pthread_cond_signal", "pthread_cond_broadcast",
+    "pthread_rwlock_init", "pthread_rwlock_destroy", "pthread_rwlock_rdlock",
+    "pthread_rwlock_wrlock", "pthread_rwlock_tryrdlock",
+    "pthread_rwlock_trywrlock", "pthread_rwlock_unlock", "pthread_spin_init",
+    "pthread_spin_destroy", "pthread_spin_lock", "pthread_spin_trylock",
+    "pthread_spin_unlock", "pthread_barrier_init", "pthread_barrier_destroy",
+    "pthread_barrier_wait", "pthread_attr_init", "pthread_attr_destroy",
+    "pthread_attr_setstacksize", "pthread_attr_setdetachstate",
+    "pthread_self", "pthread_equal", "pthread_join", "pthread_detach",
+    "pthread_setname_np", "pthread_getspecific", "pthread_setspecific",
+    "pthread_sigmask", "mtx_lock", "mtx_trylock", "mtx_timedlock",
+    "mtx_unlock", "cnd_wait", "cnd_timedwait", "cnd_signal", "cnd_broadcast",
+    "sem_wait", "sem_trywait", "sem_timedwait", "sem_post",
+    // Standard I/O. Program code runs here only through a stream fopencookie
+    // made or a conversion register_printf_* added; a module that names
+    // either gets no thread-root verdict (SWMRThreadRootModel).
+    "printf", "fprintf", "vprintf", "vfprintf", "dprintf", "vdprintf",
+    "sprintf", "vsprintf", "snprintf", "vsnprintf", "puts", "fputs", "fputc",
+    "putc", "putchar", "fwrite", "fflush", "fread", "fgets", "fgetc", "getc",
+    "getchar", "fopen", "fdopen", "fclose", "setvbuf", "setbuf", "fileno",
+    // Time and sleeping.
+    "time", "clock_gettime", "gettimeofday", "nanosleep", "sleep", "usleep",
+    // Process exit and signals. What they run of the program -- atexit and
+    // on_exit functions, destructors in llvm.global_dtors, signal handlers --
+    // a carrier registered (or sigaction installed), and is a root already.
+    // fork's child is another process; its atfork handlers are a carrier's.
+    "exit", "_exit", "_Exit", "quick_exit", "abort", "raise", "kill",
+    "pthread_kill", "fork"};
+
+static bool runsNoProgramCode(const Function &F) {
+  StringRef Name = F.getName();
+  if (F.isIntrinsic())
+    return !intrinsicWrapsCall(Name);
+  if (tsanlib::has(F, tsanlib::NoThread))
+    return true;
+  // The TSan runtime's own entry points (__tsan_init, __tsan_func_entry, ...).
+  // The program hooks it calls leave no verdict at all (SWMRThreadRootModel).
+  if (Name.starts_with("__tsan_"))
+    return true;
+  // glibc's _FORTIFY_SOURCE wrappers: __fprintf_chk is fprintf.
+  if (Name.starts_with("__") && Name.ends_with("_chk"))
+    Name = Name.drop_front(2).drop_back(4);
+  return NoProgramCodeNames.contains(Name);
+}
+
 bool llvm::isKnownThreadFree(const Function &F, const TargetLibraryInfo &TLI) {
   if (isKnownThreadCreator(F))
     return false;
@@ -1199,8 +1319,16 @@ SingleThreadedInfo::SingleThreadedInfo(CallGraph &CG_, Module &MM_)
   for (const Function *F : SummaryST)
     if (!FuncType.count(F))
       FuncType[F] = FuncContext::SingleThreaded;
-  for (const GlobalVariable *GV : SummarySWMR)
+  const std::string ModuleAsm =
+      SummarySWMRLocal.empty() ? std::string() : collectModuleAsm(M);
+  for (const GlobalVariable *GV : SummarySWMR) {
+    if (SummarySWMRLocal.contains(GV) && unitScanRefuses(*GV, ModuleAsm)) {
+      LLVM_DEBUG(dbgs() << "summary: refusing " << GV->getName()
+                        << ": this unit's scan contradicts it\n");
+      continue;
+    }
     SWMRGlobals.insert(GV);
+  }
   // A thread created inside an ignore-sync region is not ordered after its
   // creator's prefix, and one joined there is not ordered before what
   // follows: stock reports races the verdicts above would hide, the prefix's
@@ -1229,6 +1357,643 @@ SingleThreadedInfo::SingleThreadedInfo(CallGraph &CG_, Module &MM_)
 // SWMR analysis
 //===----------------------------------------------------------------------===//
 
+namespace {
+/// The functions threads start in, as far as they are known. Top stands for a
+/// thread whose code is not known.
+struct RootSet {
+  SmallPtrSet<const Function *, 4> Fns;
+  bool Top = false;
+  bool merge(const RootSet &O) {
+    bool Changed = O.Top && !Top;
+    Top |= O.Top;
+    for (const Function *F : O.Fns)
+      Changed |= Fns.insert(F).second;
+    return Changed;
+  }
+};
+} // namespace
+
+/// Inline asm made only of instructions that neither enter the kernel nor
+/// transfer control (cpuid, rdtsc, pause, fences, nop, crc32): it starts no
+/// thread and runs no function. Anything else may do both.
+static bool isInertAsm(const CallBase &CB) {
+  const auto *IA = dyn_cast<InlineAsm>(CB.getCalledOperand());
+  if (!IA)
+    return false;
+  static const StringSet<> Inert = {
+      "cpuid",  "rdtsc",  "rdtscp", "pause",  "lfence", "mfence",
+      "sfence", "nop",    "crc32b", "crc32w", "crc32l", "crc32q"};
+  SmallVector<StringRef, 4> Insns;
+  SplitString(IA->getAsmString(), Insns, "\n;");
+  for (StringRef Insn : Insns) {
+    const StringRef Op = Insn.trim().split(' ').first.split('\t').first;
+    if (!Op.empty() && !Inert.contains(Op.lower()))
+      return false;
+  }
+  return true;
+}
+
+/// Whether a function's address is used only as pthread_create's start routine
+/// (and in direct calls): its arguments then come from the program's own call
+/// to pthread_create, not from a library.
+static bool onlyStartRoutine(const Function &F) {
+  for (const Use &U : F.uses()) {
+    const auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (!CB)
+      return false;
+    if (CB->isCallee(&U))
+      continue;
+    const auto *Callee = dyn_cast<Function>(
+        CB->getCalledOperand()->stripPointerCastsAndAliases());
+    if (!Callee || Callee->getName() != "pthread_create" ||
+        U.getOperandNo() != 2)
+      return false;
+  }
+  return true;
+}
+
+/// Whether a called pointer may be a function the program's IR does not show:
+/// a library function, or one a library computed (audit A37 M1, A37b N4). A2
+/// resolves an indirect call to the address-taken functions of its type, and
+/// says nothing of a library's own functions, which may start threads or call
+/// back into the program. Seen here: a bodiless function itself (through a phi
+/// or a select); a pointer a bodiless or unknown function returned; one loaded
+/// from a library's data (a declared global), or through a pointer that is
+/// itself such a value (lib_ops->start); a phi or select with such an operand;
+/// an argument of a function code outside the IR may call, since a callback
+/// receives what its library passes. Not seen, and stated as a premise next to
+/// A2: a pointer only a library produced that reaches the call through the
+/// program's own memory.
+static bool mayBeForeignPtr(const Value *V, SmallPtrSetImpl<const Value *> &Seen,
+                            unsigned Depth) {
+  V = V->stripPointerCastsAndAliases();
+  if (Depth > 8)
+    return true; // conservative at the depth limit
+  if (!Seen.insert(V).second)
+    return false; // a cycle adds no new source
+  if (const auto *F = dyn_cast<Function>(V))
+    return F->isDeclaration();
+  if (const auto *C = dyn_cast<CallBase>(V)) {
+    const auto *Callee = dyn_cast<Function>(
+        C->getCalledOperand()->stripPointerCastsAndAliases());
+    return !Callee || Callee->isDeclaration();
+  }
+  if (const auto *L = dyn_cast<LoadInst>(V)) {
+    const Value *Obj = getUnderlyingObject(L->getPointerOperand());
+    if (const auto *G = dyn_cast<GlobalVariable>(Obj))
+      return G->isDeclaration();
+    if (isa<LoadInst>(Obj) || isa<CallBase>(Obj) || isa<Argument>(Obj) ||
+        isa<PHINode>(Obj) || isa<SelectInst>(Obj))
+      return mayBeForeignPtr(Obj, Seen, Depth + 1);
+    return false;
+  }
+  if (const auto *P = dyn_cast<PHINode>(V)) {
+    for (const Value *In : P->incoming_values())
+      if (mayBeForeignPtr(In, Seen, Depth + 1))
+        return true;
+    return false;
+  }
+  if (const auto *Sel = dyn_cast<SelectInst>(V))
+    return mayBeForeignPtr(Sel->getTrueValue(), Seen, Depth + 1) ||
+           mayBeForeignPtr(Sel->getFalseValue(), Seen, Depth + 1);
+  if (const auto *A = dyn_cast<Argument>(V)) {
+    const Function &F = *A->getParent();
+    return (F.hasAddressTaken() && !onlyStartRoutine(F)) ||
+           isNamedOutsideProgram(F, /*CountEntry=*/false);
+  }
+  return false;
+}
+
+static bool mayCallForeign(const CallBase &CB) {
+  SmallPtrSet<const Value *, 16> Seen;
+  return mayBeForeignPtr(CB.getCalledOperand(), Seen, 0);
+}
+
+/// SWMR's thread-root rule (-tsan-swmr-thread-roots). Which threads may
+/// already run at a write, and what code each of them can reach.
+///
+/// A thread is named by its start routine: pthread_create's third argument
+/// when it is a constant function; any other creation (a computed start
+/// routine, another creator, an unknown external, inline asm) is Top. A
+/// callback handed to a library carrier (a signal handler, an atexit or
+/// pthread_once function) counts as a thread alive from the start: it may run
+/// asynchronously, on any thread. Indirect calls reach the address-taken
+/// functions of their own function type (A2). Code outside the IR -- an
+/// unknown external, inline asm -- may enter any function it can name: an
+/// address-taken one, or one named outside the program.
+class llvm::SWMRThreadRootModel {
+  TargetLibraryInfoImpl TLII;
+  TargetLibraryInfo TLI;
+  const SmallPtrSetImpl<const Function *> &SummaryST;
+  DenseMap<const FunctionType *, SmallVector<const Function *, 4>> ByType;
+  SmallVector<const Function *, 16> Enterable;
+  DenseMap<const Function *, RootSet> Creates;
+  /// The threads any enterable function may start: what a bodiless callee
+  /// that runs program code may start through that code (audit A37b, N1).
+  RootSet EnterableCreates;
+  DenseMap<const Function *, SmallPtrSet<const Function *, 32>> Reach;
+
+  bool threadFree(const Function &F) const {
+    return SummaryST.contains(&F) || isKnownThreadFree(F, TLI);
+  }
+
+  /// The threads one call may start, transitively.
+  RootSet callCreates(const CallBase &CB) const {
+    RootSet R;
+    if (CB.isInlineAsm()) {
+      R.Top = !isInertAsm(CB);
+      return R;
+    }
+    auto Of = [&](const Function &F) {
+      if (!F.isDeclaration()) {
+        if (auto It = Creates.find(&F); It != Creates.end())
+          R.merge(It->second);
+        return;
+      }
+      if (F.getName() == "pthread_create") {
+        const Value *Start =
+            CB.arg_size() > 2 ? CB.getArgOperand(2)->stripPointerCasts()
+                              : nullptr;
+        if (const auto *S = dyn_cast_or_null<Function>(Start))
+          R.Fns.insert(S);
+        else
+          R.Top = true;
+        return;
+      }
+      if (isKnownThreadCreator(F) || syscallMayCreateThread(CB, F) ||
+          !threadFree(F)) {
+        R.Top = true;
+        return;
+      }
+      // A bodiless callee that may run program code -- a std:: member's
+      // virtual calls, an event loop's callbacks -- starts what that code
+      // starts: any thread an enterable function may start (audit A37b, N1).
+      if (callbackParams(F).empty() && !runsNoProgramCode(F)) {
+        R.merge(EnterableCreates);
+        return;
+      }
+      // A carrier's callback may itself start threads.
+      for (const unsigned Idx : callbackParams(F)) {
+        const Value *Arg =
+            Idx < CB.arg_size()
+                ? CB.getArgOperand(Idx)->stripPointerCastsAndAliases()
+                : nullptr;
+        if (const auto *Fn = dyn_cast_or_null<Function>(Arg)) {
+          if (Fn->isDeclaration())
+            R.Top |= !threadFree(*Fn);
+          else if (auto It = Creates.find(Fn); It != Creates.end())
+            R.merge(It->second);
+        } else if (!Arg || !isa<Constant>(Arg) || isa<GlobalValue>(Arg)) {
+          R.Top = true;
+        }
+      }
+    };
+    if (const Function *Callee = dyn_cast<Function>(
+            CB.getCalledOperand()->stripPointerCastsAndAliases()))
+      Of(*Callee);
+    else if (mayCallForeign(CB))
+      R.Top = true;
+    else
+      for (const Function *T : ByType.lookup(CB.getFunctionType()))
+        Of(*T);
+    return R;
+  }
+
+public:
+  /// Callbacks handed to library carriers anywhere in the module.
+  RootSet Async;
+
+  SWMRThreadRootModel(const Module &M, StringRef ModuleAsm,
+                  const SmallPtrSetImpl<const Function *> &SummaryST)
+      : TLII(Triple(M.getTargetTriple())), TLI(TLII),
+        SummaryST(SummaryST) {
+    for (const Function &F : M) {
+      // Code outside the program may hold a pointer to a function it can
+      // name, and pass it back to an indirect call (audit A37, M1).
+      // Not main by name alone: the C runtime calls it once, at the start
+      // (audit A37b).
+      if (F.hasAddressTaken() ||
+          (!F.isDeclaration() && isNamedOutsideProgram(F, /*CountEntry=*/false)))
+        ByType[F.getFunctionType()].push_back(&F);
+      if (!F.isDeclaration() &&
+          (F.hasAddressTaken() || isNamedOutsideProgram(F, /*CountEntry=*/false) ||
+           isReachableOutsideIR(F, ModuleAsm)))
+        Enterable.push_back(&F);
+    }
+    // Every thread a function may start, wherever in it: a fixed point over
+    // the calls, since a callee's set grows as the iteration proceeds.
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (const Function &F : M) {
+        if (F.isDeclaration())
+          continue;
+        RootSet R;
+        for (const Instruction &I : instructions(F))
+          if (const auto *CB = dyn_cast<CallBase>(&I))
+            R.merge(callCreates(*CB));
+        Changed |= Creates[&F].merge(R);
+      }
+      RootSet U;
+      for (const Function *E : Enterable)
+        if (auto It = Creates.find(E); It != Creates.end())
+          U.merge(It->second);
+      Changed |= EnterableCreates.merge(U);
+    }
+    // A carrier's callback, however the carrier is called: directly, through
+    // a cast, or indirectly (audit A37, L2).
+    for (const Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      for (const Instruction &I : instructions(F)) {
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || CB->isInlineAsm())
+          continue;
+        SmallVector<const Function *, 4> Targets;
+        if (const auto *Callee = dyn_cast<Function>(
+                CB->getCalledOperand()->stripPointerCastsAndAliases()))
+          Targets.push_back(Callee);
+        else
+          for (const Function *T : ByType.lookup(CB->getFunctionType()))
+            Targets.push_back(T);
+        for (const Function *T : Targets)
+          for (const unsigned Idx : callbackParams(*T)) {
+            const Value *Arg =
+                Idx < CB->arg_size()
+                    ? CB->getArgOperand(Idx)->stripPointerCastsAndAliases()
+                    : nullptr;
+            if (const auto *Fn = dyn_cast_or_null<Function>(Arg))
+              Async.Fns.insert(Fn);
+            else if (!Arg || !isa<Constant>(Arg) || isa<GlobalValue>(Arg))
+              Async.Top = true;
+          }
+      }
+    }
+    // A handler sigaction installs runs on any thread, at any time, as one
+    // signal() installs does; it arrives in a struct, so every function of a
+    // handler's type counts (A2; audit A37, M2).
+    LLVMContext &Ctx = M.getContext();
+    Type *I32 = Type::getInt32Ty(Ctx), *Ptr = PointerType::getUnqual(Ctx);
+    for (StringRef Name : {"sigaction", "__sigaction", "sigvec"})
+      if (const Function *SA = M.getFunction(Name); SA && !SA->use_empty()) {
+        for (FunctionType *HT :
+             {FunctionType::get(Type::getVoidTy(Ctx), {I32}, false),
+              FunctionType::get(Type::getVoidTy(Ctx), {I32, Ptr, Ptr}, false)})
+          for (const Function *H : ByType.lookup(HT))
+            Async.Fns.insert(H);
+      }
+    // A destructor in llvm.global_dtors runs on whichever thread calls exit
+    // (audit A37, L1).
+    if (const GlobalVariable *D = M.getNamedGlobal("llvm.global_dtors");
+        D && D->hasInitializer()) {
+      if (const auto *CA = dyn_cast<ConstantArray>(D->getInitializer())) {
+        for (const Use &Op : CA->operands()) {
+          const auto *CS = dyn_cast<ConstantStruct>(Op.get());
+          const Value *Fn = CS && CS->getNumOperands() > 1
+                                ? CS->getOperand(1)->stripPointerCastsAndAliases()
+                                : nullptr;
+          if (const auto *DF = dyn_cast_or_null<Function>(Fn))
+            Async.Fns.insert(DF);
+          else
+            Async.Top = true;
+        }
+      } else if (!isa<ConstantAggregateZero>(D->getInitializer())) {
+        Async.Top = true;
+      }
+    }
+    // Code this model cannot see at all: a function pointer dlsym returns, a
+    // stream whose functions fopencookie takes, a printf conversion
+    // register_printf_* adds (audit A37, M1; see NoProgramCodeNames). A
+    // module that names any of them gets no thread-root verdict.
+    for (StringRef Name :
+         {"dlsym", "dlvsym", "fopencookie", "funopen", "fropen", "fwopen",
+          "open_obstack_stream", "register_printf_function",
+          "register_printf_specifier", "register_printf_modifier",
+          "register_printf_type", "__sanitizer_install_malloc_and_free_hooks"})
+      if (const Function *X = M.getFunction(Name); X && !X->use_empty())
+        Async.Top = true;
+    // The runtime calls program hooks back from inside names this model takes
+    // for running no program code: __sanitizer_malloc_hook and the weak hooks
+    // from allocation and the string interceptors, on any thread (audit A37b,
+    // N2); __tsan_on_report from every report and __tsan_on_finalize from
+    // exit (audit A37c, C1). Any definition in the sanitizers' namespaces
+    // gives no verdict.
+    for (const Function &F : M)
+      if (!F.isDeclaration() && (F.getName().starts_with("__tsan_") ||
+                                 F.getName().starts_with("__sanitizer_")))
+        Async.Top = true;
+    // Code a section attribute places in the loader's start or exit arrays,
+    // rather than llvm.global_ctors or llvm.global_dtors: it runs on whichever
+    // thread loads or exits, unseen here (audit A37c, C2).
+    for (const GlobalVariable &GV : M.globals()) {
+      const StringRef Sec = GV.getSection();
+      if (Sec.starts_with(".init_array") || Sec.starts_with(".fini_array") ||
+          Sec.starts_with(".preinit_array") || Sec.starts_with(".ctors") ||
+          Sec.starts_with(".dtors"))
+        Async.Top = true;
+    }
+  }
+
+  /// The calls in \p F that may start a thread of unknown code (debugging).
+  void printTopCalls(const Function &F, raw_ostream &OS) const {
+    for (const Instruction &I : instructions(F))
+      if (const auto *CB = dyn_cast<CallBase>(&I); CB && callCreates(*CB).Top)
+        OS << "    unknown thread at " << *CB << "\n";
+  }
+
+  /// One chain of calls from \p F to a call that starts a thread of unknown
+  /// code, through callees whose own set is Top (debugging).
+  void explainTop(const Function &F, raw_ostream &OS) const {
+    SmallPtrSet<const Function *, 16> Seen;
+    const Function *Cur = &F;
+    while (Cur && Seen.insert(Cur).second) {
+      const Function *Next = nullptr;
+      for (const Instruction &I : instructions(*Cur)) {
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || !callCreates(*CB).Top)
+          continue;
+        const Function *Callee = dyn_cast<Function>(
+            CB->getCalledOperand()->stripPointerCastsAndAliases());
+        if (Callee && !Callee->isDeclaration()) {
+          OS << "    " << Cur->getName() << " -> " << Callee->getName() << "\n";
+          Next = Callee;
+        } else if (!Callee) {
+          for (const Function *T : ByType.lookup(CB->getFunctionType()))
+            if (T->isDeclaration() ? !threadFree(*T)
+                                   : Creates.lookup(T).Top) {
+              OS << "    " << Cur->getName() << " -icall-> " << T->getName()
+                 << "\n";
+              Next = T->isDeclaration() ? nullptr : T;
+              break;
+            }
+          if (!Next)
+            OS << "    " << Cur->getName() << ": " << *CB << "\n";
+        } else {
+          OS << "    " << Cur->getName() << ": " << *CB << "\n";
+        }
+        break;
+      }
+      Cur = Next;
+    }
+  }
+
+  /// Add every thread the threads in \p R may start in turn.
+  void close(RootSet &R) const {
+    SmallVector<const Function *, 8> Work(R.Fns.begin(), R.Fns.end());
+    while (!Work.empty()) {
+      const Function *F = Work.pop_back_val();
+      if (F->isDeclaration()) {
+        R.Top |= !threadFree(*F);
+        continue;
+      }
+      if (auto It = Creates.find(F); It != Creates.end()) {
+        R.Top |= It->second.Top;
+        for (const Function *G : It->second.Fns)
+          if (R.Fns.insert(G).second)
+            Work.push_back(G);
+      }
+    }
+  }
+
+  /// The threads that may exist when \p I runs, given \p Init at the entry
+  /// of its function: those started on some path from the entry to \p I.
+  RootSet aliveAt(const Instruction &I, const RootSet &Init) const {
+    const Function &F = *I.getFunction();
+    DenseMap<const BasicBlock *, RootSet> In, Out;
+    In[&F.getEntryBlock()].merge(Init);
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (const BasicBlock &BB : F) {
+        RootSet &BI = In[&BB];
+        for (const BasicBlock *P : predecessors(&BB))
+          Changed |= BI.merge(Out[P]);
+        RootSet O = BI;
+        for (const Instruction &J : BB)
+          if (const auto *CB = dyn_cast<CallBase>(&J))
+            O.merge(callCreates(*CB));
+        Changed |= Out[&BB].merge(O);
+      }
+    }
+    RootSet R = In[I.getParent()];
+    for (const Instruction &J : *I.getParent()) {
+      if (&J == &I)
+        break;
+      if (const auto *CB = dyn_cast<CallBase>(&J))
+        R.merge(callCreates(*CB));
+    }
+    return R;
+  }
+
+  /// Every function a thread started in \p Root can run.
+  const SmallPtrSetImpl<const Function *> &reach(const Function *Root) {
+    if (auto It = Reach.find(Root); It != Reach.end())
+      return It->second;
+    SmallPtrSet<const Function *, 32> Seen;
+    SmallVector<const Function *, 32> Work;
+    auto Add = [&](const Function *F) {
+      if (Seen.insert(F).second)
+        Work.push_back(F);
+    };
+    auto AddEnterable = [&]() {
+      for (const Function *F : Enterable)
+        Add(F);
+    };
+    if (Root->isDeclaration())
+      AddEnterable();
+    else
+      Add(Root);
+    while (!Work.empty()) {
+      const Function *F = Work.pop_back_val();
+      if (F->isDeclaration())
+        continue;
+      for (const Instruction &I : instructions(*F)) {
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        if (CB->isInlineAsm()) {
+          if (!isInertAsm(*CB))
+            AddEnterable();
+          continue;
+        }
+        auto Visit = [&](const Function &C) {
+          if (!C.isDeclaration()) {
+            Add(&C);
+            return;
+          }
+          // A new thread's start routine runs on that thread, a root of its
+          // own; pthread_create itself enters nothing on this one.
+          if (C.getName() == "pthread_create")
+            return;
+          // A bodiless callee that may run program code may run any function
+          // code outside the IR can enter; a carrier runs only its callbacks
+          // (audit A37, H2).
+          if (!threadFree(C) ||
+              (callbackParams(C).empty() && !runsNoProgramCode(C))) {
+            AddEnterable();
+            return;
+          }
+          for (const unsigned Idx : callbackParams(C)) {
+            const Value *Arg =
+                Idx < CB->arg_size()
+                    ? CB->getArgOperand(Idx)->stripPointerCastsAndAliases()
+                    : nullptr;
+            if (const auto *Fn = dyn_cast_or_null<Function>(Arg))
+              Add(Fn);
+            else if (!Arg || !isa<Constant>(Arg) || isa<GlobalValue>(Arg))
+              AddEnterable();
+          }
+        };
+        if (const Function *Callee = dyn_cast<Function>(
+                CB->getCalledOperand()->stripPointerCastsAndAliases()))
+          Visit(*Callee);
+        else if (mayCallForeign(*CB))
+          AddEnterable();
+        else
+          for (const Function *T : ByType.lookup(CB->getFunctionType()))
+            Visit(*T);
+      }
+    }
+    return Reach[Root] = std::move(Seen);
+  }
+};
+
+/// Whether \p F returns twice somewhere: a longjmp back into it can resume
+/// after any later thread creation (shapes 30, 43).
+static bool hasReturnsTwice(const Function &F) {
+  for (const Instruction &I : instructions(F)) {
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB)
+      continue;
+    if (const auto *II = dyn_cast<IntrinsicInst>(CB);
+        II && II->getIntrinsicID() == Intrinsic::eh_sjlj_setjmp)
+      return true;
+    if (CB->hasFnAttr(Attribute::ReturnsTwice))
+      return true;
+  }
+  return false;
+}
+
+bool SingleThreadedInfo::storesPrecedeReaders(
+    ArrayRef<const Instruction *> Stores,
+    ArrayRef<const Instruction *> Accesses, StringRef ModuleAsm) {
+  // Whole-program compiles only (A12). In one unit an indirect call may reach
+  // another unit's function, which may start a thread or call back into this
+  // one, and the callbacks other units hand to carriers are unseen: the model
+  // would take threads for absent (audit A37, H1). A per-unit compile takes
+  // the whole-program verdicts from the summary instead.
+  if (!TsanWholeProgram) {
+    LLVM_DEBUG(dbgs() << "  thread roots: not a whole-program compile\n");
+    return false;
+  }
+  if (!MainFunc || MainFunc->isDeclaration() || !MainFunc->use_empty() ||
+      hasReturnsTwice(*MainFunc)) {
+    LLVM_DEBUG(dbgs() << "  thread roots: no main with one activation\n");
+    return false;
+  }
+  if (!RootModel)
+    RootModel = std::make_shared<SWMRThreadRootModel>(M, ModuleAsm, SummaryST);
+  SWMRThreadRootModel &RM = *RootModel;
+  if (RM.Async.Top) {
+    LLVM_DEBUG(dbgs() << "  thread roots: the module registers code the "
+                         "model cannot see\n");
+    return false;
+  }
+  SmallPtrSet<const Function *, 8> Touch;
+  for (const Instruction *I : Accesses)
+    Touch.insert(I->getFunction());
+  RootSet AtMainEntry;
+  AtMainEntry.Top = ctorMayCreateThread();
+
+  for (const Instruction *S : Stores) {
+    const Function *F = S->getFunction();
+    RootSet Alive;
+    if (F == MainFunc) {
+      Alive = RM.aliveAt(*S, AtMainEntry);
+    } else {
+      // A function only main calls, directly: then the threads alive in it
+      // are those alive at its call sites plus those it starts itself.
+      if (F->hasAddressTaken() || isNamedOutsideProgram(*F) ||
+          isReachableOutsideIR(*F, ModuleAsm) || hasReturnsTwice(*F)) {
+        LLVM_DEBUG(dbgs() << "  thread roots: the writer " << F->getName()
+                          << " may run outside a call from main\n");
+        return false;
+      }
+      RootSet AtEntry;
+      for (const User *U : F->users()) {
+        const auto *CB = dyn_cast<CallBase>(U);
+        if (!CB || CB->getCalledOperand() != F || CB->getFunction() != MainFunc) {
+          LLVM_DEBUG(dbgs() << "  thread roots: the writer " << F->getName()
+                            << " is not called only from main\n");
+          return false;
+        }
+        AtEntry.merge(RM.aliveAt(*CB, AtMainEntry));
+      }
+      Alive = RM.aliveAt(*S, AtEntry);
+    }
+    const bool TopBeforeClosure = Alive.Top;
+    Alive.merge(RM.Async);
+    RM.close(Alive);
+    if (Alive.Top) {
+      LLVM_DEBUG({
+        dbgs() << "  thread roots: an unknown thread may run at " << *S
+               << (TopBeforeClosure ? " (started on the way to it)"
+                                    : " (started by a thread alive there)")
+               << "; known roots:";
+        for (const Function *R : Alive.Fns)
+          dbgs() << " " << R->getName();
+        dbgs() << "\n";
+        if (TopBeforeClosure) {
+          RM.printTopCalls(*MainFunc, dbgs());
+          if (F != MainFunc)
+            RM.printTopCalls(*F, dbgs());
+        } else {
+          for (const Function *R : Alive.Fns)
+            if (!R->isDeclaration())
+              RM.explainTop(*R, dbgs());
+        }
+      });
+      return false;
+    }
+    for (const Function *Root : Alive.Fns)
+      for (const Function *T : Touch)
+        if (RM.reach(Root).contains(T)) {
+          LLVM_DEBUG(dbgs() << "  thread roots: " << Root->getName()
+                            << " may run at " << *S << " and reaches "
+                            << T->getName() << "\n");
+          return false;
+        }
+  }
+  return true;
+}
+
+bool SingleThreadedInfo::unitScanRefuses(const GlobalVariable &GV,
+                                         const std::string &ModuleAsm) const {
+  // A summary's static was judged on the linked program, where every write
+  // shows. This unit's own scan still rejects what it can see makes the
+  // verdict wrong whatever the other units do: its address leaving the
+  // unit's sight, or a library call writing it (audit A37d, D2). Plain
+  // stores are not judged here: the whole program placed them.
+  if (isReachableOutsideIR(GV, ModuleAsm))
+    return true;
+  SmallVector<const Instruction *, 8> Accesses;
+  SmallPtrSet<const Value *, 8> VisitedUsers;
+  if (!collectAccessingInstrs(&GV, Accesses, VisitedUsers))
+    return true;
+  for (const Instruction *I : Accesses) {
+    if (const auto *LI = dyn_cast<LoadInst>(I))
+      if (getUnderlyingObject(LI->getPointerOperand()) == &GV)
+        continue;
+    if (const auto *SI = dyn_cast<StoreInst>(I))
+      if (getUnderlyingObject(SI->getPointerOperand()) == &GV &&
+          !storesAddressOf(*SI, GV))
+        continue;
+    if (const auto *CB = dyn_cast<CallBase>(I))
+      if (libCallUse(*CB, GV) == LibCallUse::Read)
+        continue;
+    return true;
+  }
+  return false;
+}
+
 void SingleThreadedInfo::findSWMRGlobals() {
   LLVM_DEBUG(dbgs() << "\n=== SWMR Analysis ===\n");
 
@@ -1254,6 +2019,9 @@ void SingleThreadedInfo::findSWMRGlobals() {
 
     LLVM_DEBUG(dbgs() << "Checking global: " << GV.getName() << "\n");
     bool IsWrittenInMT = false;
+    // Plain writes made while threads already run: they leave the global
+    // read-only for its readers if each precedes their creation.
+    SmallVector<const Instruction *, 4> MTStores;
 
     SmallVector<const Instruction *, 8> Accesses;
     SmallPtrSet<const Value *, 8> VisitedUsers;
@@ -1288,6 +2056,10 @@ void SingleThreadedInfo::findSWMRGlobals() {
           // unsafe to read concurrently.
           if (isSingleThreaded(I))
             continue;
+          if (ClSWMRThreadRoots) {
+            MTStores.push_back(I);
+            continue;
+          }
           IsWrittenInMT = true;
           LLVM_DEBUG(dbgs() << "  written in MT context: " << *I << "\n");
           break;
@@ -1321,6 +2093,12 @@ void SingleThreadedInfo::findSWMRGlobals() {
       break;
     }
 
+    if (!IsWrittenInMT && !MTStores.empty() &&
+        !storesPrecedeReaders(MTStores, Accesses, ModuleAsm)) {
+      IsWrittenInMT = true;
+      LLVM_DEBUG(dbgs() << "  written in MT context: " << *MTStores.front()
+                        << "\n");
+    }
     if (!IsWrittenInMT)
       SWMRGlobals.insert(&GV);
   }
@@ -1383,6 +2161,67 @@ static void createLogDir() {
              << "\n";
 }
 
+/// A compile unit's identity for the summary: its file name as the compiler
+/// was given it and the MD5 of that file's contents, which clang records in
+/// the debug info. The directory does not enter: the summary's generator and
+/// the timed build compile the same sources in different directories. None
+/// without a name or an MD5 (audit A37d, D1).
+static std::optional<std::string> unitIdentity(const DICompileUnit &CU) {
+  const DIFile *F = CU.getFile();
+  if (!F || F->getFilename().empty())
+    return std::nullopt;
+  const auto CS = F->getChecksum();
+  if (!CS || CS->Kind != DIFile::CSK_MD5 || CS->Value.empty())
+    return std::nullopt;
+  return F->getFilename().str() + " " + CS->Value.str();
+}
+
+/// The unit-independent names of \p M's local globals, for the summary: the
+/// identity of the compile unit that lists the global (unitIdentity), and its
+/// source name, qualified by the function a static inside one belongs to,
+/// however deep its block. The linked program and a unit compiled alone name
+/// the same static alike; llvm-link's renaming (storage.674) does not enter.
+/// A global without exactly one debug entry, or whose unit has no identity,
+/// has no key, and a key that two globals share maps to null.
+static StringMap<const GlobalVariable *> localGlobalKeys(const Module &M) {
+  DenseMap<const DIGlobalVariable *, const DICompileUnit *> CUOf;
+  for (const DICompileUnit *CU : M.debug_compile_units())
+    for (const DIGlobalVariableExpression *GVE : CU->getGlobalVariables())
+      if (GVE && GVE->getVariable())
+        CUOf[GVE->getVariable()] = CU;
+  StringMap<const GlobalVariable *> Keys;
+  for (const GlobalVariable &GV : M.globals()) {
+    if (!GV.hasLocalLinkage())
+      continue;
+    SmallVector<DIGlobalVariableExpression *, 1> GVEs;
+    GV.getDebugInfo(GVEs);
+    if (GVEs.size() != 1 || !GVEs[0]->getVariable())
+      continue;
+    const DIGlobalVariable *DV = GVEs[0]->getVariable();
+    const auto It = CUOf.find(DV);
+    if (It == CUOf.end() || DV->getName().empty())
+      continue;
+    const std::optional<std::string> Unit = unitIdentity(*It->second);
+    if (!Unit)
+      continue;
+    std::string Key = *Unit + " ";
+    const DIScope *Sc = DV->getScope();
+    while (Sc && isa<DILexicalBlockBase>(Sc))
+      Sc = cast<DILexicalBlockBase>(Sc)->getScope();
+    if (const auto *SP = dyn_cast_or_null<DISubprogram>(Sc))
+      Key += SP->getName().str() + "::";
+    Key += DV->getName().str();
+    auto [Ins, New] = Keys.try_emplace(Key, &GV);
+    if (!New)
+      Ins->second = nullptr;
+  }
+  return Keys;
+}
+
+static constexpr StringLiteral SummaryLocalPrefix = "local ";
+static constexpr StringLiteral SummaryHeaderUnits =
+    "--- Linked Units (file MD5) ---";
+
 void SingleThreadedInfo::writeSummary() const {
   createLogDir();
 
@@ -1400,6 +2239,10 @@ void SingleThreadedInfo::writeSummary() const {
   // and llvm-link renames the clashing ones, so a name would be ambiguous.
   // Sorted, so the file is a function of the analysis alone.
   Summary << summaryHeader();
+  // The linked module this summary was made from: the program whose compiles
+  // may read it (audit A37d, D1). A comment line; readers skip it.
+  if (ClSummaryLocalGlobals)
+    Summary << "# tsan-summary-link: " << M.getModuleIdentifier() << "\n";
   std::vector<std::string> Lines;
   for (const auto &[Func, Context] : FuncType)
     if (!Func->isDeclaration() && Func->hasName() && Func != MainFunc &&
@@ -1414,10 +2257,30 @@ void SingleThreadedInfo::writeSummary() const {
   for (const GlobalVariable *GV : SWMRGlobals)
     if (GV->hasName() && !GV->hasLocalLinkage())
       Lines.push_back(GV->getName().str());
+  // Statics, by their unit-independent key (-tsan-summary-local-globals).
+  if (ClSummaryLocalGlobals)
+    for (const auto &E : localGlobalKeys(M))
+      if (E.second && SWMRGlobals.contains(E.second))
+        Lines.push_back(SummaryLocalPrefix.str() + E.first().str());
   llvm::sort(Lines);
   Summary << SummaryHeaderSWMR << "\n";
   for (const auto &L : Lines)
     Summary << L << "\n";
+  // The units linked into this program, by identity, once per unit: a reader
+  // takes statics only if its own identity is here exactly once (audit A37d,
+  // D1). A unit compiled from the same source for another program is not told
+  // apart here; the build passes the summary only to the program's own
+  // compiles (the link line names the module it was made from).
+  if (ClSummaryLocalGlobals) {
+    Lines.clear();
+    for (const DICompileUnit *CU : M.debug_compile_units())
+      if (const std::optional<std::string> Unit = unitIdentity(*CU))
+        Lines.push_back(*Unit);
+    llvm::sort(Lines);
+    Summary << "\n" << SummaryHeaderUnits.str() << "\n";
+    for (const auto &L : Lines)
+      Summary << L << "\n";
+  }
   Summary.close();
 }
 
@@ -1425,10 +2288,31 @@ bool SingleThreadedInfo::loadSummary() {
   std::ifstream Summary;
   if (!openSummary(Summary, SingleThreadedSummaryFileName))
     return false;
-  std::string Line;
+  std::vector<std::string> All;
+  for (std::string Line; std::getline(Summary, Line);)
+    All.push_back(Line);
+  // Statics are taken only by a unit the summary lists exactly once: one
+  // compile unit here, with an identity (file name and MD5), named once in
+  // the linked units (audit A37d, D1).
+  bool TakeLocal = false;
+  const DICompileUnit *OnlyCU = nullptr;
+  unsigned NumCUs = 0;
+  for (const DICompileUnit *CU : M.debug_compile_units()) {
+    OnlyCU = CU;
+    ++NumCUs;
+  }
+  if (ClSummaryLocalGlobals && NumCUs == 1)
+    if (const std::optional<std::string> Own = unitIdentity(*OnlyCU)) {
+      unsigned Listed = 0;
+      for (auto L = llvm::find(All, SummaryHeaderUnits.str());
+           L != All.end() && ++L != All.end() && !L->empty();)
+        Listed += *L == *Own;
+      TakeLocal = Listed == 1;
+    }
+  std::optional<StringMap<const GlobalVariable *>> LocalKeys;
   bool ReadingST = false;
   bool ReadingSWMR = false;
-  while (std::getline(Summary, Line)) {
+  for (const std::string &Line : All) {
     if (Line == SummaryHeaderST) {
       ReadingST = true;
       ReadingSWMR = false;
@@ -1439,13 +2323,15 @@ bool SingleThreadedInfo::loadSummary() {
       ReadingSWMR = true;
       continue;
     }
-    if (Line.empty()) {
+    if (Line.empty() || StringRef(Line) == SummaryHeaderUnits) {
       ReadingST = false;
       ReadingSWMR = false;
       continue;
     }
     // A summary speaks only for externally visible entities; a local one of
-    // the same name in this unit is a different thing.
+    // the same name in this unit is a different thing. Statics come keyed by
+    // their unit ("local <file> <MD5> [<function>::]<name>",
+    // -tsan-summary-local-globals).
     if (ReadingST) {
       if (Line == "main")
         continue; // classified per instruction, never wholesale
@@ -1453,6 +2339,21 @@ bool SingleThreadedInfo::loadSummary() {
         if (!F->hasLocalLinkage())
           SummaryST.insert(F);
     } else if (ReadingSWMR) {
+      if (StringRef(Line).starts_with(SummaryLocalPrefix)) {
+        // A static of this unit, if this compile takes them, the summary
+        // lists this unit once, and the key names exactly one static here.
+        if (!TakeLocal)
+          continue;
+        if (!LocalKeys)
+          LocalKeys.emplace(localGlobalKeys(M));
+        const auto It = LocalKeys->find(
+            StringRef(Line).drop_front(SummaryLocalPrefix.size()));
+        if (It != LocalKeys->end() && It->second) {
+          SummarySWMR.insert(It->second);
+          SummarySWMRLocal.insert(It->second);
+        }
+        continue;
+      }
       if (const GlobalVariable *GV = M.getGlobalVariable(Line, true))
         if (!GV->hasLocalLinkage())
           SummarySWMR.insert(GV);

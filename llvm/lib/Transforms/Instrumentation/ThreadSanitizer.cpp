@@ -78,6 +78,8 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Support/xxhash.h"
+#include <fstream>
 #include <array>
 #include <bitset>
 #include "llvm/ADT/PostOrderIterator.h"
@@ -450,6 +452,14 @@ static cl::opt<bool> ClTsanUseActiveThreadCountFastPath(
     cl::desc("TSan: guard load/store instrumentation with a runtime check of "
              "__tsan_active_thread_count > 1"),
     cl::Hidden);
+static cl::opt<std::string> ClEvConfSpec(
+    "tsan-evconf-spec", cl::init(""),
+    cl::desc("Event-loop confinement: a spec naming an owner-buffer field of a "
+             "connection struct (by TBAA base name and byte offset), the "
+             "run-time guard's terms and the lend functions. A plain access "
+             "whose address comes only from such a field is checked only while "
+             "the guard fails; see the spec format at parseEvConfSpec"),
+    cl::Hidden);
 static cl::opt<bool> ClBatchChecks(
     "tsan-batch-checks", cl::init(false),
     cl::desc("Check a call-free run of plain accesses in one basic block with "
@@ -575,6 +585,13 @@ STATISTIC(NumMergedNotInlined,
           "would take, kept as calls");
 STATISTIC(NumGuardedByThreadCount,
           "Number of accesses guarded by the active-thread-count check");
+STATISTIC(NumEvConfGuarded,
+          "Number of accesses checked only while the event-loop confinement "
+          "guard fails (-tsan-evconf-spec)");
+STATISTIC(NumEvConfHoisted,
+          "Number of those whose guard is read in a call-free loop's preheader");
+STATISTIC(NumEvConfLatches, "Number of lend-function entries that set the "
+                            "event-loop confinement latch");
 STATISTIC(NumBatches, "Number of batch calls (-tsan-batch-checks)");
 STATISTIC(NumBatchedChecks, "Number of accesses checked by a batch call");
 STATISTIC(NumBatchExcludedMerged,
@@ -945,6 +962,14 @@ private:
   /// after the accesses skipped while it was the only one, and stock reports
   /// those races (A10). A region opened in another unit is a stated premise.
   bool ThreadCountGuard = false;
+
+  /// -tsan-evconf-spec, for the current function: per covered access, the
+  /// instruction before which its guard is computed (the access itself, or
+  /// the terminator of a call-free loop's preheader), and the guard's value
+  /// once computed there ("check now").
+  DenseMap<const Instruction *, Instruction *> EvConfPoint;
+  DenseMap<const Instruction *, Value *> EvConfValue;
+  Value *evconfCheckNow(IRBuilderBase &IRB, Module &M);
 
   /// -tsan-loop-guard: per guarded access, the token of its last check (0:
   /// none yet in this run of the loop) and its loop's count of instructions
@@ -3620,6 +3645,488 @@ static void unifyReturns(Function &F) {
   NumUnifiedReturns += Rets.size();
 }
 
+// ---------------------------------------------------------------------------
+// Event-loop confinement (-tsan-evconf-spec).
+//
+// A program whose connections are each driven by one event loop, with the
+// connection's read buffer taken from and returned to a per-thread pool, has
+// read-buffer bytes that only the connection's owner touches -- except through
+// paths that hand a connection to another thread. The spec names the buffer
+// fields and those paths; the pass checks a covered access only while a guard
+// read at run time says such a path may be active. The argument for one
+// program (memcached) is in libevent-confinement.md; nothing here is generic
+// beyond the mechanism.
+//
+// Spec format, one directive per line ('#' starts a comment):
+//   struct <name>             a struct, by its TBAA base-type name; the field
+//                             lines that follow belong to it
+//   struct-anon               an anonymous struct (empty TBAA name), named by
+//                             the member lines that follow: all of its
+//                             members, in order
+//   member <offset> <type>    a member of the anonymous struct above: its byte
+//                             offset and its TBAA type name (the rest of the
+//                             line, which may contain spaces)
+//   field <offset>            byte offset of an owner-memory pointer field of
+//                             the struct above: what it points to is touched
+//                             only by the connection's owner thread
+//   ptr-into-arg0 <function>  a library function whose result points into its
+//                             first argument (memchr)
+//   guard-zero <global> <offset> <bytes>   check while this integer is nonzero
+//   guard-null <global>       check while this pointer is non-null
+//   latch <function>          a lend function: its entry sets the latch, and
+//                             accesses are checked once it is set
+// ---------------------------------------------------------------------------
+namespace {
+struct EvConfSpec {
+  bool Valid = false;
+  struct StructFields {
+    std::string Name;               // empty for an anonymous struct
+    SmallVector<uint64_t, 0> Shape; // an anonymous struct's member offsets
+    SmallVector<std::string, 0> Types; // and their TBAA type names
+    SmallVector<uint64_t, 4> Fields;
+  };
+  SmallVector<StructFields, 4> Structs;
+  SmallVector<std::string, 2> PtrIntoArg0;
+  struct ZeroTerm { std::string Global; uint64_t Offset; unsigned Bytes; };
+  SmallVector<ZeroTerm, 2> Zero;
+  SmallVector<std::string, 2> Null;
+  SmallVector<std::string, 4> Latch;
+};
+} // namespace
+
+static const EvConfSpec &evconfSpec() {
+  static EvConfSpec Spec;
+  static bool Parsed = false;
+  if (Parsed || ClEvConfSpec.empty())
+    return Spec;
+  Parsed = true;
+  auto Buf = MemoryBuffer::getFile(ClEvConfSpec);
+  if (!Buf)
+    report_fatal_error(Twine("-tsan-evconf-spec: cannot read ") + ClEvConfSpec,
+                       /*gen_crash_diag=*/false);
+  SmallVector<StringRef, 32> Lines;
+  (*Buf)->getBuffer().split(Lines, '\n');
+  for (StringRef L : Lines) {
+    L = L.split('#').first.trim();
+    if (L.empty())
+      continue;
+    SmallVector<StringRef, 4> W;
+    L.split(W, ' ', -1, /*KeepEmpty=*/false);
+    auto Bad = [&]() {
+      report_fatal_error(Twine("-tsan-evconf-spec: bad line: ") + L,
+                         /*gen_crash_diag=*/false);
+    };
+    uint64_t N = 0, B = 0;
+    if (W[0] == "struct" && W.size() == 2)
+      Spec.Structs.push_back({W[1].str(), {}, {}, {}});
+    else if (W[0] == "struct-anon" && W.size() == 1)
+      Spec.Structs.push_back({});
+    else if (W[0] == "member" && W.size() >= 3 && !W[1].getAsInteger(10, N) &&
+             !Spec.Structs.empty() && Spec.Structs.back().Name.empty() &&
+             Spec.Structs.back().Fields.empty()) {
+      // The type name is the rest of the line: "any pointer", "long long".
+      StringRef Type = L.drop_front(W[0].size()).ltrim();
+      Type = Type.drop_front(W[1].size()).ltrim();
+      Spec.Structs.back().Shape.push_back(N);
+      Spec.Structs.back().Types.push_back(Type.str());
+    } else if (W[0] == "field" && W.size() == 2 && !W[1].getAsInteger(10, N) &&
+               !Spec.Structs.empty())
+      Spec.Structs.back().Fields.push_back(N);
+    else if (W[0] == "ptr-into-arg0" && W.size() == 2)
+      Spec.PtrIntoArg0.push_back(W[1].str());
+    else if (W[0] == "guard-zero" && W.size() == 4 &&
+             !W[2].getAsInteger(10, N) && !W[3].getAsInteger(10, B) &&
+             (B == 1 || B == 2 || B == 4 || B == 8))
+      Spec.Zero.push_back({W[1].str(), N, unsigned(B)});
+    else if (W[0] == "guard-null" && W.size() == 2)
+      Spec.Null.push_back(W[1].str());
+    else if (W[0] == "latch" && W.size() == 2)
+      Spec.Latch.push_back(W[1].str());
+    else
+      Bad();
+  }
+  // Fail closed: without a struct, a field and a latch the spec covers
+  // nothing safely, so it covers nothing; an anonymous struct needs its
+  // members.
+  Spec.Valid = !Spec.Structs.empty() && !Spec.Latch.empty() &&
+               llvm::all_of(Spec.Structs, [](const auto &St) {
+                 return !St.Fields.empty() &&
+                        (!St.Name.empty() || !St.Shape.empty());
+               });
+  if (!Spec.Valid)
+    report_fatal_error("-tsan-evconf-spec: needs struct, field and latch, and "
+                       "an anonymous struct its member lines",
+                       /*gen_crash_diag=*/false);
+  return Spec;
+}
+
+static constexpr const char *EvConfLatchName = "__tsan_evconf_latch";
+
+/// The latch: one word per program, defined weak in every unit that reads or
+/// sets it, so the link keeps one.
+static GlobalVariable *evconfLatch(Module &M) {
+  Type *I32 = Type::getInt32Ty(M.getContext());
+  if (GlobalVariable *G = M.getGlobalVariable(EvConfLatchName))
+    return G;
+  auto *G = new GlobalVariable(M, I32, /*isConstant=*/false,
+                               GlobalValue::WeakAnyLinkage,
+                               ConstantInt::get(I32, 0), EvConfLatchName);
+  G->setAlignment(Align(4));
+  return G;
+}
+
+static std::string evconfSiteName(StringRef LendFn) {
+  return ("__tsan_evconf_site." + LendFn).str();
+}
+
+/// A store to the latch, recognised by its target rather than by its metadata:
+/// a pass that merges or clones instructions may drop custom metadata (A35c).
+static bool isEvConfLatchStore(const Instruction &I) {
+  const auto *SI = dyn_cast<StoreInst>(&I);
+  if (!SI)
+    return false;
+  const auto *G = dyn_cast<GlobalVariable>(
+      SI->getPointerOperand()->stripPointerCasts());
+  return G && G->getName() == EvConfLatchName;
+}
+
+/// Whether \p F's entry already sets the latch (inserted at pipeline start).
+static bool hasEvConfLatch(const Function &F) {
+  for (const Instruction &I : F.getEntryBlock())
+    if (isEvConfLatchStore(I))
+      return true;
+  return false;
+}
+
+/// Set the latch at \p F's entry (seq_cst, never cleared) and define the
+/// site symbol the guard readers reference. Not instrumented: it is the
+/// guard's state, not a program access.
+static void insertEvConfLatch(Function &F) {
+  Module &M = *F.getParent();
+  IRBuilder<> LB(&*F.getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
+  StoreInst *St =
+      LB.CreateAlignedStore(LB.getInt32(1), evconfLatch(M), Align(4));
+  St->setAtomic(AtomicOrdering::SequentiallyConsistent);
+  St->setMetadata("tsan.evconf.latch", MDNode::get(M.getContext(), {}));
+  // Never instrumented, even when the pipeline-start store is inlined into a
+  // sanitized caller: an atomic seq_cst store would be a release in TSan's
+  // model and could order, and hide, the races it guards.
+  St->setMetadata(LLVMContext::MD_nosanitize, MDNode::get(M.getContext(), {}));
+  const std::string Site = evconfSiteName(F.getName());
+  if (!M.getGlobalVariable(Site)) {
+    Type *I8 = Type::getInt8Ty(M.getContext());
+    new GlobalVariable(M, I8, /*isConstant=*/true, GlobalValue::ExternalLinkage,
+                       ConstantInt::get(I8, 1), Site);
+  } else if (M.getGlobalVariable(Site)->isDeclaration()) {
+    GlobalVariable *G = M.getGlobalVariable(Site);
+    G->setInitializer(ConstantInt::get(Type::getInt8Ty(M.getContext()), 1));
+    G->setConstant(true);
+  }
+  NumEvConfLatches++;
+}
+
+/// A unit that reads the guard references every lend function's site symbol
+/// from a used array, so the link fails unless each was defined where its
+/// latch was inserted.
+static void referenceEvConfSites(Module &M, const EvConfSpec &S) {
+  if (M.getGlobalVariable("__tsan_evconf_sites", /*AllowInternal=*/true))
+    return;
+  Type *I8 = Type::getInt8Ty(M.getContext());
+  SmallVector<Constant *, 4> Refs;
+  for (const std::string &L : S.Latch) {
+    GlobalVariable *G = M.getGlobalVariable(evconfSiteName(L));
+    if (!G)
+      G = new GlobalVariable(M, I8, /*isConstant=*/true,
+                             GlobalValue::ExternalLinkage, nullptr,
+                             evconfSiteName(L));
+    Refs.push_back(G);
+  }
+  auto *ArrTy = ArrayType::get(PointerType::getUnqual(M.getContext()),
+                               Refs.size());
+  auto *Arr = new GlobalVariable(M, ArrTy, /*isConstant=*/true,
+                                 GlobalValue::PrivateLinkage,
+                                 ConstantArray::get(ArrTy, Refs),
+                                 "__tsan_evconf_sites");
+  appendToUsed(M, {Arr});
+}
+
+static std::string evconfSpecDigest() {
+  auto Buf = MemoryBuffer::getFile(ClEvConfSpec);
+  if (!Buf)
+    return "unreadable";
+  return utohexstr(xxh3_64bits((*Buf)->getBuffer()));
+}
+
+/// The source checksum of the file that defines \p F (DWARF), or "-" without
+/// debug info. A summary line carries it, and a reader whose own definition
+/// has another checksum ignores the line: a summary left from an older build
+/// under the same id (A35c). Only the defining unit is checked; a caller's
+/// unit changing is not seen here, which the id (one per build) covers.
+static std::string evconfFileChecksum(const Function &F) {
+  if (const DISubprogram *SP = F.getSubprogram())
+    if (const DIFile *File = SP->getFile())
+      if (auto CS = File->getChecksum())
+        return CS->Value.str();
+  return "-";
+}
+
+static constexpr const char *EvConfSummaryFileName = "evconf_summary.txt";
+// The first line after the summary header (openSummary skips every '#' line).
+static const std::string EvConfSpecPrefix = "evconf-spec ";
+
+/// Whether the struct-path base type node \p Base is \p St: by name, or for
+/// an anonymous struct by the exact list of its members' offsets and type
+/// names.
+static bool evconfBaseIs(const MDNode *Base, StringRef Name,
+                         const EvConfSpec::StructFields &St) {
+  if (!St.Name.empty())
+    return Name == St.Name;
+  if (!Name.empty() || Base->getNumOperands() != 1 + 2 * St.Shape.size())
+    return false;
+  for (unsigned I = 0, E = St.Shape.size(); I != E; ++I) {
+    const auto *O = mdconst::dyn_extract<ConstantInt>(Base->getOperand(2 + 2 * I));
+    if (!O || O->getZExtValue() != St.Shape[I])
+      return false;
+    const auto *T = dyn_cast<MDNode>(Base->getOperand(1 + 2 * I));
+    const auto *TN = T && T->getNumOperands()
+                         ? dyn_cast<MDString>(T->getOperand(0))
+                         : nullptr;
+    if (!TN || TN->getString() != St.Types[I])
+      return false;
+  }
+  return true;
+}
+
+/// A load of an owner-memory field: its TBAA struct-path tag names one of the
+/// spec's structs as the base type, at one of that struct's offsets.
+static bool isEvConfFieldLoad(const LoadInst *LI, const EvConfSpec &S) {
+  if (!LI->getType()->isPointerTy())
+    return false;
+  const MDNode *Tag = LI->getMetadata(LLVMContext::MD_tbaa);
+  if (!Tag || Tag->getNumOperands() < 3 || !isa<MDNode>(Tag->getOperand(0)))
+    return false;
+  const auto *Base = cast<MDNode>(Tag->getOperand(0));
+  const auto *Name =
+      Base->getNumOperands() ? dyn_cast<MDString>(Base->getOperand(0)) : nullptr;
+  const auto *Off = mdconst::dyn_extract<ConstantInt>(Tag->getOperand(2));
+  if (!Name || !Off)
+    return false;
+  for (const EvConfSpec::StructFields &St : S.Structs)
+    if (evconfBaseIs(Base, Name->getString(), St) &&
+        llvm::is_contained(St.Fields, Off->getZExtValue()))
+      return true;
+  return false;
+}
+
+namespace {
+/// Per module: the pointer arguments that every call passes a covered value.
+/// Only functions with local linkage whose every use is a direct call qualify,
+/// so all their calls are in this module. Greatest fixed point: an argument
+/// stays covered until some call passes it something else.
+struct EvConfModuleInfo {
+  const Module *Mod = nullptr;
+  DenseSet<const Argument *> Args;
+};
+} // namespace
+
+static bool evconfCovered(const Value *V, const EvConfSpec &S,
+                          const DenseSet<const Argument *> &Args,
+                          SmallPtrSetImpl<const Value *> &Visited) {
+  V = V->stripPointerCasts();
+  if (!Visited.insert(V).second)
+    return true; // a cycle adds no new source
+  if (const auto *A = dyn_cast<Argument>(V))
+    return Args.contains(A);
+  if (const auto *LI = dyn_cast<LoadInst>(V))
+    return isEvConfFieldLoad(LI, S);
+  if (const auto *GEP = dyn_cast<GetElementPtrInst>(V))
+    return evconfCovered(GEP->getPointerOperand(), S, Args, Visited);
+  if (const auto *PN = dyn_cast<PHINode>(V)) {
+    for (const Value *In : PN->incoming_values())
+      if (!evconfCovered(In, S, Args, Visited))
+        return false;
+    return true;
+  }
+  if (const auto *Sel = dyn_cast<SelectInst>(V))
+    return evconfCovered(Sel->getTrueValue(), S, Args, Visited) &&
+           evconfCovered(Sel->getFalseValue(), S, Args, Visited);
+  if (const auto *CB = dyn_cast<CallBase>(V)) {
+    const Function *Callee = CB->getCalledFunction();
+    if (Callee && Callee->isDeclaration() && CB->arg_size() >= 1 &&
+        llvm::is_contained(S.PtrIntoArg0, Callee->getName()))
+      return evconfCovered(CB->getArgOperand(0), S, Args, Visited);
+  }
+  return false;
+}
+
+static const EvConfModuleInfo &evconfModuleInfo(const Module &M,
+                                                const EvConfSpec &S) {
+  static EvConfModuleInfo Info;
+  if (Info.Mod == &M)
+    return Info;
+  Info.Mod = &M;
+  Info.Args.clear();
+  SmallVector<const Function *, 16> Cands;
+  // Under -tsan-whole-program (closed world, A12) a function nothing outside
+  // the program can name has all its calls in this module, whatever its
+  // linkage. A per-unit compile takes the whole-program verdicts for its
+  // externally visible functions from the summary.
+  DenseSet<const Argument *> FromSummary;
+  if (!TsanWholeProgram && TsanUseAnalysisSummaries) {
+    std::ifstream In;
+    if (openSummary(In, EvConfSummaryFileName)) {
+      std::string Line;
+      bool SpecOK = false;
+      while (std::getline(In, Line)) {
+        if (Line.rfind(EvConfSpecPrefix, 0) == 0) {
+          SpecOK = Line.substr(EvConfSpecPrefix.size()) == evconfSpecDigest();
+          if (!SpecOK)
+            errs() << "warning: " << EvConfSummaryFileName
+                   << " was written under another -tsan-evconf-spec; "
+                      "ignored\n";
+          continue;
+        }
+        if (!SpecOK || Line.empty())
+          continue;
+        SmallVector<StringRef, 3> W;
+        StringRef(Line).split(W, ' ', -1, /*KeepEmpty=*/false);
+        unsigned ArgNo;
+        const Function *F = W.size() >= 2 ? M.getFunction(W[0]) : nullptr;
+        if (!F || F->isDeclaration() || F->hasLocalLinkage() ||
+            W[1].getAsInteger(10, ArgNo) || ArgNo >= F->arg_size())
+          continue;
+        // A line is taken only with the checksum of the source it was made
+        // from, equal to this compile's own: a line from before the checksum
+        // column, or one either side wrote without debug info, cannot be
+        // checked against a change of the source, so it is not trusted.
+        const std::string Mine = evconfFileChecksum(*F);
+        if (W.size() < 3 || W[2] == "-" || Mine == "-") {
+          errs() << "warning: " << EvConfSummaryFileName << ": " << W[0]
+                 << " has no source checksum to check; ignored\n";
+          continue;
+        }
+        if (W[2] != Mine) {
+          errs() << "warning: " << EvConfSummaryFileName << ": " << W[0]
+                 << " was summarized from another version of its source; "
+                    "ignored\n";
+          continue;
+        }
+        FromSummary.insert(F->getArg(ArgNo));
+      }
+    }
+  }
+  for (const Function &F : M) {
+    if (F.isDeclaration() ||
+        !(F.hasLocalLinkage() ||
+          (TsanWholeProgram && !isNamedOutsideProgram(F))))
+      continue;
+    bool DirectOnly = true;
+    for (const Use &U : F.uses()) {
+      const auto *CB = dyn_cast<CallBase>(U.getUser());
+      if (!CB || !CB->isCallee(&U)) {
+        DirectOnly = false;
+        break;
+      }
+    }
+    if (!DirectOnly || F.use_empty())
+      continue;
+    Cands.push_back(&F);
+    for (const Argument &A : F.args())
+      if (A.getType()->isPointerTy())
+        Info.Args.insert(&A);
+  }
+  Info.Args.insert(FromSummary.begin(), FromSummary.end());
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (const Function *F : Cands)
+      for (const Argument &A : F->args()) {
+        if (!Info.Args.contains(&A))
+          continue;
+        for (const User *U : F->users()) {
+          const auto *CB = cast<CallBase>(U);
+          SmallPtrSet<const Value *, 16> Visited;
+          if (A.getArgNo() >= CB->arg_size() ||
+              !evconfCovered(CB->getArgOperand(A.getArgNo()), S, Info.Args,
+                             Visited)) {
+            Info.Args.erase(&A);
+            Changed = true;
+            break;
+          }
+        }
+      }
+  }
+  // The whole-program pass writes its verdicts for externally visible
+  // functions (a local name is ambiguous across units), with the spec's digest:
+  // a summary made for another spec says nothing about this one.
+  if (TsanWholeProgram) {
+    sys::fs::create_directories(tsanSummaryDir());
+    std::ofstream Out(tsanSummaryDir() + "/" + EvConfSummaryFileName);
+    if (Out.is_open()) {
+      Out << summaryHeader() << EvConfSpecPrefix << evconfSpecDigest() << "\n";
+      std::vector<std::string> Lines;
+      for (const Argument *A : Info.Args)
+        if (!A->getParent()->hasLocalLinkage())
+          Lines.push_back((A->getParent()->getName() + " " +
+                           Twine(A->getArgNo()) + " " +
+                           evconfFileChecksum(*A->getParent()))
+                              .str());
+      llvm::sort(Lines);
+      for (const std::string &L : Lines)
+        Out << L << "\n";
+    }
+  }
+  return Info;
+}
+
+/// The guard's "check now" value: any term of the spec says a hand-off path may
+/// be active. The latch is read with acquire; it is set (seq_cst) at the entry
+/// of every lend function and never cleared.
+Value *ThreadSanitizer::evconfCheckNow(IRBuilderBase &IRB, Module &Mod) {
+  const EvConfSpec &S = evconfSpec();
+  referenceEvConfSites(Mod, S);
+  Type *I8 = IRB.getInt8Ty();
+  auto Global = [&](StringRef Name) {
+    return Mod.getOrInsertGlobal(Name, I8);
+  };
+  GlobalVariable *Latch = evconfLatch(Mod);
+  LoadInst *L = IRB.CreateAlignedLoad(IRB.getInt32Ty(), Latch, Align(4),
+                                      "tsan.evconf.latch");
+  L->setAtomic(AtomicOrdering::Acquire);
+  Value *Check = IRB.CreateICmpNE(L, IRB.getInt32(0));
+  for (const auto &Z : S.Zero) {
+    Type *Ty = IRB.getIntNTy(Z.Bytes * 8);
+    Value *P = IRB.CreateConstGEP1_64(I8, Global(Z.Global), Z.Offset);
+    Value *V = IRB.CreateAlignedLoad(Ty, P, Align(1), "tsan.evconf.zero");
+    Check = IRB.CreateOr(Check, IRB.CreateICmpNE(V, ConstantInt::get(Ty, 0)));
+  }
+  for (const auto &N : S.Null) {
+    Value *V = IRB.CreateAlignedLoad(IRB.getPtrTy(), Global(N), Align(1),
+                                     "tsan.evconf.null");
+    Check = IRB.CreateOr(Check, IRB.CreateIsNotNull(V));
+  }
+  return Check;
+}
+
+PreservedAnalyses EvConfLatchPass::run(Module &M, ModuleAnalysisManager &) {
+  if (ClEvConfSpec.empty())
+    return PreservedAnalyses::all();
+  bool Changed = false;
+  for (const std::string &Name : evconfSpec().Latch)
+    if (Function *F = M.getFunction(Name);
+        F && !F->isDeclaration() && !hasEvConfLatch(*F)) {
+      insertEvConfLatch(*F);
+      Changed = true;
+    }
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+PreservedAnalyses EvConfSummaryPass::run(Module &M, ModuleAnalysisManager &) {
+  // evconfModuleInfo writes the summary under -tsan-whole-program.
+  if (!ClEvConfSpec.empty() && TsanWholeProgram)
+    (void)evconfModuleInfo(M, evconfSpec());
+  return PreservedAnalyses::all();
+}
+
 static unsigned countInstructions(const Function &F) {
   unsigned N = 0;
   for (const BasicBlock &BB : F)
@@ -3654,6 +4161,8 @@ bool ThreadSanitizer::sanitizeFunction(
   ThreadCountGuard = ClTsanUseActiveThreadCountFastPath &&
                      !moduleIgnoresSync(*F.getParent());
   MTCondValue.clear();
+  EvConfPoint.clear();
+  EvConfValue.clear();
   LoopGuardFlag.clear();
   LoopGuardAllocas.clear();
   Batches.clear();
@@ -3740,8 +4249,11 @@ bool ThreadSanitizer::sanitizeFunction(
         continue;
       ///////////////////////////////////////////////////////////////////////////////
 
-      // Skip instructions inserted by another instrumentation.
-      if (Inst.hasMetadata(LLVMContext::MD_nosanitize))
+      // Skip instructions inserted by another instrumentation. The evconf
+      // latch store also by its target: merging may drop its nosanitize, and
+      // an instrumented seq_cst store would be a release in TSan's model.
+      if (Inst.hasMetadata(LLVMContext::MD_nosanitize) ||
+          isEvConfLatchStore(Inst))
         continue;
       if (isTsanAtomic(&Inst))
         AtomicAccesses.push_back(&Inst);
@@ -3897,6 +4409,71 @@ bool ThreadSanitizer::sanitizeFunction(
     }
   }
 
+  // -tsan-evconf-spec: the plain accesses whose address comes only from an
+  // owner-buffer field, and where each one's guard is read. A lend can set the
+  // latch only through a call, so the guard may be read once ahead of a
+  // call-free loop; elsewhere it is read at the access.
+  if (!ClEvConfSpec.empty() && ClInstrumentMemoryAccesses && SanitizeFunction) {
+    const EvConfSpec &S = evconfSpec();
+    const EvConfModuleInfo &MI = evconfModuleInfo(*F.getParent(), S);
+    // The loops, before any instrumentation splits a block: from the
+    // dominance analysis when it ran, else computed here.
+    std::optional<DominatorTree> EvDT;
+    std::optional<LoopInfo> EvLI;
+    const LoopInfo *Loops = LI;
+    if (!Loops) {
+      EvDT.emplace(F);
+      EvLI.emplace(*EvDT);
+      Loops = &*EvLI;
+    }
+    DenseMap<const Loop *, bool> CallFree;
+    auto callFree = [&](const Loop *L) {
+      auto [It, New] = CallFree.try_emplace(L, true);
+      if (New)
+        for (const BasicBlock *BB : L->blocks())
+          for (const Instruction &I : *BB)
+            // A latch store inlined into the loop (from a lend function's
+            // body, A35b) sets the latch inside it, as a lend call would.
+            if (isEvConfLatchStore(I))
+              It->second = false;
+            else if (const auto *CB = dyn_cast<CallBase>(&I))
+              if (!isa<IntrinsicInst>(CB) ||
+                  (CB->mayHaveSideEffects() && !isa<DbgInfoIntrinsic>(CB) &&
+                   !CB->isLifetimeStartOrEnd()))
+                It->second = false;
+      return It->second;
+    };
+    for (const InstructionInfo &II : AllLoadsAndStores) {
+      if (II.MergedSize || BatchOf.count(II.Inst) || isVtableAccess(II.Inst))
+        continue;
+      const Value *Ptr;
+      if (const auto *Ld = dyn_cast<LoadInst>(II.Inst)) {
+        if (!Ld->isSimple())
+          continue;
+        Ptr = Ld->getPointerOperand();
+      } else {
+        const auto *SI = cast<StoreInst>(II.Inst);
+        if (!SI->isSimple())
+          continue;
+        Ptr = SI->getPointerOperand();
+      }
+      SmallPtrSet<const Value *, 16> Visited;
+      if (!evconfCovered(Ptr, S, MI.Args, Visited))
+        continue;
+      Instruction *Point = II.Inst;
+      for (const Loop *L = Loops->getLoopFor(II.Inst->getParent()); L;
+             L = L->getParentLoop()) {
+          BasicBlock *Pre = L->getLoopPreheader();
+          if (!Pre || !callFree(L))
+            break;
+          Point = Pre->getTerminator();
+        }
+      if (Point != II.Inst)
+        NumEvConfHoisted++;
+      EvConfPoint[II.Inst] = Point;
+    }
+  }
+
   // Instrument memory accesses only if we want to report bugs in the function.
   if (ClInstrumentMemoryAccesses && SanitizeFunction) {
     // A batch is emitted when its first member comes up, so the accesses go
@@ -3945,6 +4522,18 @@ bool ThreadSanitizer::sanitizeFunction(
       InsertRuntimeIgnores(F);
   }
 
+  // -tsan-evconf-spec: a lend function sets the latch at entry, before it can
+  // hand a connection to another thread. Never cleared; seq_cst so that it is
+  // visible before anything the lend causes. Not instrumented: it is the
+  // guard's state, not a program access.
+  // Normally done at pipeline start (EvConfLatchPass); this covers a pipeline
+  // without it (opt -passes=...function(tsan)).
+  if (!ClEvConfSpec.empty() &&
+      llvm::is_contained(evconfSpec().Latch, F.getName()) &&
+      !hasEvConfLatch(F)) {
+    insertEvConfLatch(F);
+    Res = true;
+  }
   // Instrument function entry/exit points if there were instrumented accesses.
   const bool SkipEntryExit =
       ClStcSkipFuncEntryExit && ClUseSingleThreadedAnalysis &&
@@ -4807,6 +5396,29 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
     SplitBlockAndInsertIfThenElse(DoCheck, II.Inst, &ThenTerm, &ElseTerm);
     IRB.SetInsertPoint(ThenTerm);
     NumGuardedByThreadCount++;
+  }
+  if (const auto PIt = EvConfPoint.find(II.Inst); PIt != EvConfPoint.end()) {
+    // Event-loop confinement: check only while the guard says a hand-off
+    // path may be active. Read at the access, or once ahead of its call-free
+    // loop (the point dominates the access).
+    Value *CheckNow = nullptr;
+    if (PIt->second == II.Inst) {
+      CheckNow = evconfCheckNow(IRB, *II.Inst->getModule());
+    } else if (const auto VIt = EvConfValue.find(PIt->second);
+               VIt != EvConfValue.end()) {
+      CheckNow = VIt->second;
+    } else {
+      InstrumentationIRBuilder PB(PIt->second);
+      CheckNow = evconfCheckNow(PB, *II.Inst->getModule());
+      EvConfValue[PIt->second] = CheckNow;
+    }
+    Instruction *ThenTerm = SplitBlockAndInsertIfThen(
+        CheckNow, &*IRB.GetInsertPoint(), false,
+        MDBuilder(II.Inst->getContext()).createUnlikelyBranchWeights());
+    IRB.SetInsertPoint(ThenTerm);
+    // Named so that tests and the census can find the covered accesses.
+    II.Inst->setMetadata("tsan.evconf", MDNode::get(II.Inst->getContext(), {}));
+    NumEvConfGuarded++;
   }
   if (II.MergedSize && II.MergedLo)
     Addr = IRB.CreateConstGEP1_64(IRB.getInt8Ty(), II.MergedBase, II.MergedLo);

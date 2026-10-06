@@ -34,6 +34,26 @@ struct ThreadSanitizerPass : public PassInfoMixin<ThreadSanitizerPass> {
   static bool isRequired() { return true; }
 };
 
+/// -tsan-evconf-spec, at the start of the pipeline: the entry of every lend
+/// function named by the spec sets the event-loop confinement latch, before
+/// the inliner can copy the function's body into its callers (a static lend
+/// function with one call site is inlined before the TSan pass runs). Each
+/// unit that inserts a latch defines a site symbol per lend function, which
+/// every unit that reads the guard references: a lost site fails the link.
+struct EvConfLatchPass : public PassInfoMixin<EvConfLatchPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
+/// -tsan-evconf-spec under -tsan-whole-program, without instrumenting: compute
+/// the closed-world verdicts (which externally visible functions' arguments
+/// every call passes an owner-buffer pointer) and write evconf_summary.txt. For
+/// summary generators that run only analyses on the linked IR.
+struct EvConfSummaryPass : public PassInfoMixin<EvConfSummaryPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
 /// A module pass for tsan instrumentation.
 ///
 /// Create ctor and init functions.
