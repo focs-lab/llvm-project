@@ -172,6 +172,14 @@ enum Mutant {
   kMutantNoQuietEndCheck,
   kMutantRefuseMoveEpoch,
   kMutantNoEndWaiver,
+  // R2 controls: never set phase_done; set it whatever the thread's quiet
+  // state; let the main thread set it at a hook's entry, its bit set.
+  kMutantNoDone,
+  kMutantDoneIgnoresQuiet,
+  kMutantDoneIgnoresMbit,
+  // R2: the main thread's done check ignores its bit (A66b L1: the line
+  // itself, which the test pause makes reachable).
+  kMutantNoMbitCheck,
 } mutant;
 
 // Objects registered by __tsan_phase_register (park-atomic, park-mutex and
@@ -448,8 +456,11 @@ bool Acknowledged(ThreadState *m, const PhaseThread &t) {
 // time (by the share), and overestimates through the share itself, which a
 // release by M does not end; the threshold sits two orders of magnitude below
 // Redis's ratio. The checks M skips are not counted: compiled code obeys M's
-// bit inline and never calls in. The latch is taken only while M's bit is
-// clear (read under phase_mtx, which M's Evaluate needs to set it), so no
+// bit inline and never calls in, or calls a phase entry that returns at once
+// (R3), which the estimate takes as free, so it overestimates the benefit
+// there: precision only, since the cost inputs only set cost_due. The latch
+// is taken only while M's bit is clear (read under phase_mtx, which M's
+// Evaluate needs to set it), so no
 // skipping follows it at all. Without that gate it would still be sound, as
 // every latch on another thread is: the m_bit branch of the quiet-end check
 // covers M's remaining skip (A62c L4). The hooks stay on (M skipped since the
@@ -510,14 +521,14 @@ void MaybeSelfOff() {
         !atomic_load_relaxed(&no_quiet_words_seen))
       __atomic_store_n(&phase_on, false, __ATOMIC_RELAXED);
     else
-      atomic_store_relaxed(&hooks_settled, 1);
+      atomic_store(&hooks_settled, 1, memory_order_release);
     return;
   }
   if (!selfoff_ns || !selfoff_t0)
     return;
   if (cost_due && !atomic_load_relaxed(&m_bit)) {
     LatchOff(kLatchSelfOffCost);
-    atomic_store_relaxed(&hooks_settled, 1);
+    atomic_store(&hooks_settled, 1, memory_order_release);
     return;
   }
   if (++selfoff_tick & 255)
@@ -706,9 +717,18 @@ void PhaseInit() {
     mutant = kMutantRefuseMoveEpoch;
   else if (!internal_strcmp(m, "no-end-waiver"))
     mutant = kMutantNoEndWaiver;
+  else if (!internal_strcmp(m, "no-done"))
+    mutant = kMutantNoDone;
+  else if (!internal_strcmp(m, "done-ignores-quiet"))
+    mutant = kMutantDoneIgnoresQuiet;
+  else if (!internal_strcmp(m, "done-ignores-mbit"))
+    mutant = kMutantDoneIgnoresMbit;
+  else if (!internal_strcmp(m, "no-mbit-check"))
+    mutant = kMutantNoMbitCheck;
   else {
     Printf("ThreadSanitizer: phase_guard_test_mutant=%s: expected no-ack, "
-           "no-unpark-check, refuse-move-epoch or no-end-waiver\n", m);
+           "no-unpark-check, refuse-move-epoch, no-end-waiver, no-done, "
+           "done-ignores-quiet, done-ignores-mbit or no-mbit-check\n", m);
     Die();
   }
   // A latch recorded before initialization (a registration or attest that
@@ -727,7 +747,86 @@ void PhaseInit() {
            (flags()->phase_guard_stats || (selfoff_ns && selfoff_cost_ns));
 }
 
+// R2: called after the body of PhaseRelease or PhaseAcquire, so the call that
+// sets phase_done still runs in full (a phase-2 thread's first release ends
+// its start-up trap first, and the main thread's acquire has run Evaluate,
+// which cleared its bit and noted kMOff). hooks_settled is stored with release,
+// under phase_mtx, after latch_ok was read or stored 0, and read here with
+// acquire: a thread that reads it set reads latch_ok clear, so it can arm
+// nothing again (PhaseRelease and __tsan_phase_startup_end re-check latch_ok
+// under phase_mtx). A violation latch stores latch_ok outside phase_mtx; there
+// the argument rests on latch_ok's coherence (0, 1, then 0, never back).
+// no_quiet_words_seen is defence in depth: the hazard it names (A62b L4) needs
+// a quiet thread, which is never done.
+static void PhaseMaybeDone(ThreadState *thr) {
+  if (thr->phase_done || mutant == kMutantNoDone)
+    return;
+  if (!atomic_load(&hooks_settled, memory_order_acquire) ||
+      atomic_load_relaxed(&no_quiet_words_seen))
+    return;
+  if (mutant != kMutantDoneIgnoresQuiet &&
+      (thr->phase_quiet || thr->phase_attested_handler))
+    return;
+  if (IsMain(thr)) {
+    // An acquire's Evaluate may have set the bit before another thread
+    // latched and settled the hooks: not done, and M's next acquire clears
+    // the bit (A66 condition 5).
+    if (thr->phase_skip && mutant != kMutantNoMbitCheck)
+      return;
+    // M's eligibility split stops at done: record it off (A66 condition 7).
+    Lock l(&phase_mtx);
+    NoteMState(kMOff);
+  }
+  thr->phase_done = 1;
+}
+
+// The mutant done-ignores-mbit: M becomes done at a hook's entry, its bit
+// still set, and skips that hook's body (which would clear the bit).
+static bool PhaseDoneAtEntryMutant(ThreadState *thr) {
+  if (mutant != kMutantDoneIgnoresMbit || !IsMain(thr) ||
+      !atomic_load(&hooks_settled, memory_order_acquire))
+    return false;
+  thr->phase_done = 1;
+  return true;
+}
+
+static void PhaseReleaseBody(ThreadState *thr, uptr addr);
+static void PhaseAcquireBody(ThreadState *thr, uptr addr, bool learn_wait);
+
 void PhaseRelease(ThreadState *thr, uptr addr) {
+  thr->phase_hook_calls++;
+  if (PhaseDoneAtEntryMutant(thr))
+    return;
+  PhaseReleaseBody(thr, addr);
+  PhaseMaybeDone(thr);
+}
+
+// phase_guard_test_done_pause (tests only): the window between an acquire's
+// Evaluate setting M's bit and M's done check, held open once so that another
+// thread can latch and settle the hooks in it.
+atomic_uint8_t done_paused, done_resume;
+static void PhaseTestDonePause(ThreadState *thr) {
+  static atomic_uint8_t once;
+  if (!thr->phase_skip || atomic_exchange(&once, 1, memory_order_relaxed))
+    return;
+  atomic_store(&done_paused, 1, memory_order_release);
+  for (int i = 0; i < 10000 && !atomic_load(&done_resume, memory_order_acquire);
+       i++)
+    internal_usleep(1000);
+  atomic_store(&done_paused, 0, memory_order_relaxed);
+}
+
+void PhaseAcquire(ThreadState *thr, uptr addr, bool learn_wait) {
+  thr->phase_hook_calls++;
+  if (PhaseDoneAtEntryMutant(thr))
+    return;
+  PhaseAcquireBody(thr, addr, learn_wait);
+  if (UNLIKELY(flags()->phase_guard_test_done_pause) && IsMain(thr))
+    PhaseTestDonePause(thr);
+  PhaseMaybeDone(thr);
+}
+
+static void PhaseReleaseBody(ThreadState *thr, uptr addr) {
   if (atomic_load_relaxed(&hooks_settled) && !IsMain(thr) &&
       thr->phase_quiet != 2)
     return;  // latched, the hooks kept on: nothing left to do (hooks_settled)
@@ -773,7 +872,7 @@ void PhaseRelease(ThreadState *thr, uptr addr) {
   atomic_fetch_add(&stat_quiet_starts, 1, memory_order_relaxed);
 }
 
-void PhaseAcquire(ThreadState *thr, uptr addr, bool learn_wait) {
+static void PhaseAcquireBody(ThreadState *thr, uptr addr, bool learn_wait) {
   if (!IsMain(thr)) {
     if (learn_wait)
       atomic_store_relaxed(&thr->phase_wait_addr, addr);
@@ -784,11 +883,13 @@ void PhaseAcquire(ThreadState *thr, uptr addr, bool learn_wait) {
 }
 
 void PhaseWaitOn(ThreadState *thr, uptr addr) {
+  thr->phase_hook_calls++;
   if (!IsMain(thr))
     atomic_store_relaxed(&thr->phase_wait_addr, addr);
 }
 
 void PhaseCondSignal(ThreadState *thr, uptr cond) {
+  thr->phase_hook_calls++;
   if (thr->ignore_sync)
     return;  // a signal TSan does not see either: no wake (wakes are precision)
   if (atomic_load_relaxed(&hooks_settled) && !IsMain(thr))
@@ -800,6 +901,7 @@ void PhaseCondSignal(ThreadState *thr, uptr cond) {
 }
 
 void PhaseBlocking(ThreadState *thr) {
+  thr->phase_hook_calls++;
   if (!thr->phase_quiet || IsMain(thr))
     return;
   Lock l(&phase_mtx);
@@ -1293,7 +1395,7 @@ void __tsan_phase_init(unsigned long hash, unsigned features) {
     atomic_store_relaxed(&no_quiet_words_seen, 1);
     if (!__atomic_load_n(&phase_on, __ATOMIC_RELAXED)) {
       LatchOff(kLatchNoQuietWords);  // latched already: keeps its first cause
-      atomic_store_relaxed(&hooks_settled, 1);
+      atomic_store(&hooks_settled, 1, memory_order_release);
       __atomic_store_n(&phase_on, true, __ATOMIC_RELAXED);
     }
   }
@@ -1526,6 +1628,25 @@ void __tsan_phase_ls_write(void *addr, unsigned long size) {
 // Tests only: whether the mode's hooks are on now.
 SANITIZER_INTERFACE_ATTRIBUTE int __tsan_phase_hooks_on(void) {
   return __atomic_load_n(&phase_on, __ATOMIC_RELAXED);
+}
+
+// R2, tests only: whether the calling thread is done, and how many calls it
+// made into the hot sync hooks.
+SANITIZER_INTERFACE_ATTRIBUTE int __tsan_phase_thread_done(void) {
+  return cur_thread()->phase_done;
+}
+
+SANITIZER_INTERFACE_ATTRIBUTE unsigned long long __tsan_phase_hook_calls(void) {
+  return cur_thread()->phase_hook_calls;
+}
+
+// phase_guard_test_done_pause: whether M waits in the window, and its resume.
+SANITIZER_INTERFACE_ATTRIBUTE int __tsan_phase_testonly_done_paused(void) {
+  return atomic_load(&done_paused, memory_order_acquire);
+}
+
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_testonly_done_resume(void) {
+  atomic_store(&done_resume, 1, memory_order_release);
 }
 
 // Tests only: whether the calling thread skips its plain checks now.

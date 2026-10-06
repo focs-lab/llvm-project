@@ -37,6 +37,16 @@ __tsan_default_options();
 
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_flush_memory();
 
+// R3: phase entries (sizes 1-8), skipped while the fast state's single bit
+// is set; see tsan_interface.inc.
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_read1(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_read2(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_read4(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_read8(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_write1(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_write2(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_write4(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_write8(void *addr);
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_read1(void *addr);
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_read2(void *addr);
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_read4(void *addr);

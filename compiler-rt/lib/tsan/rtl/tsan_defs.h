@@ -178,6 +178,9 @@ enum : AccessType {
   kAccessNoRodata = 1 << 6,    // don't check for .rodata marker
   kAccessSlotLocked = 1 << 7,  // memory access with TidSlot locked
   kAccessKeepOnRace = 1 << 8,  // store the access even when it reports a race
+  // A phase entry (__tsan_phase_read*/write*, R3): skipped while the fast
+  // state's single bit is set, as the inline =fs test skips it.
+  kAccessPhaseSkip = 1 << 9,
 };
 
 // Descriptor of user's memory block.

@@ -160,7 +160,7 @@ void MutexDestroy(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
 
 void MutexPreLock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on))
+  if (UNLIKELY(phase_on) && !thr->phase_done)
     PhaseWaitOn(thr, addr);
 #endif
   DPrintf("#%d: MutexPreLock %zx flagz=0x%x\n", thr->tid, addr, flagz);
@@ -241,7 +241,7 @@ void MutexPostLock(ThreadState *thr, uptr pc, uptr addr, u32 flagz, int rec) {
     thr->filter_ctx.process_lock(addr);
 #endif
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on))
+  if (UNLIKELY(phase_on) && !thr->phase_done)
     PhaseAcquire(thr, addr, false);
 #endif
 }
@@ -285,7 +285,7 @@ int MutexUnlock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
     }
     if (released) {
 #if !SANITIZER_GO
-      if (UNLIKELY(phase_on))
+      if (UNLIKELY(phase_on) && !thr->phase_done)
         PhaseRelease(thr, addr);  // before the increment: the published epoch
 #endif
       IncrementEpoch(thr);
@@ -366,7 +366,7 @@ void MutexPostReadLock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
     thr->filter_ctx.process_lock(addr);
 #endif
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on))
+  if (UNLIKELY(phase_on) && !thr->phase_done)
     PhaseAcquire(thr, addr, false);
 #endif
 }
@@ -402,7 +402,7 @@ void MutexReadUnlock(ThreadState *thr, uptr pc, uptr addr) {
     }
     if (released) {
 #if !SANITIZER_GO
-      if (UNLIKELY(phase_on))
+      if (UNLIKELY(phase_on) && !thr->phase_done)
         PhaseRelease(thr, addr);  // before the increment: the published epoch
 #endif
       IncrementEpoch(thr);
@@ -465,7 +465,7 @@ void MutexReadOrWriteUnlock(ThreadState *thr, uptr pc, uptr addr) {
     }
     if (released) {
 #if !SANITIZER_GO
-      if (UNLIKELY(phase_on))
+      if (UNLIKELY(phase_on) && !thr->phase_done)
         PhaseRelease(thr, addr);  // before the increment: the published epoch
 #endif
       IncrementEpoch(thr);
@@ -519,7 +519,7 @@ void Acquire(ThreadState *thr, uptr pc, uptr addr) {
     return;
   thr->clock.Acquire(s->clock);
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on))
+  if (UNLIKELY(phase_on) && !thr->phase_done)
     PhaseAcquire(thr, addr, false);
 #endif
 }
@@ -543,7 +543,7 @@ void Release(ThreadState *thr, uptr pc, uptr addr) {
     thr->clock.Release(&s->clock);
   }
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on)) {
+  if (UNLIKELY(phase_on) && !thr->phase_done) {
     PhaseRelease(thr, addr);
   }
 #endif
@@ -561,7 +561,7 @@ void ReleaseStore(ThreadState *thr, uptr pc, uptr addr) {
     thr->clock.ReleaseStore(&s->clock);
   }
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on)) {
+  if (UNLIKELY(phase_on) && !thr->phase_done) {
     PhaseRelease(thr, addr);
   }
 #endif
@@ -579,7 +579,7 @@ void ReleaseStoreAcquire(ThreadState *thr, uptr pc, uptr addr) {
     thr->clock.ReleaseStoreAcquire(&s->clock);
   }
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on)) {
+  if (UNLIKELY(phase_on) && !thr->phase_done) {
     PhaseAcquire(thr, addr, false);
     PhaseRelease(thr, addr);
   }

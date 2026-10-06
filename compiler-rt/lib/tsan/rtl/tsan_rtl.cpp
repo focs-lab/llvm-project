@@ -498,6 +498,8 @@ ThreadState::ThreadState(Tid tid)
   shadow_stack_end = shadow_stack + kInitStackSize;
 #if !SANITIZER_GO
   phase_skip = 0;
+  phase_done = 0;
+  phase_hook_calls = 0;
 #endif
 #if TSAN_EVICTION_STATS
   evict_total = 0;

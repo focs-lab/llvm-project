@@ -597,6 +597,21 @@ ALWAYS_INLINE USED void MemoryAccess(ThreadState* thr, uptr pc, uptr addr,
            DumpShadow(memBuf[3], shadow_mem[3]));
 
   FastState fast_state = thr->fast_state;
+#if !SANITIZER_GO
+  // R3: a phase entry tests the single bit (dynstc_single || phase_skip) on
+  // the fast state it has just loaded, before the hit test, and skips the
+  // access on it, as compiled code built with
+  // -tsan-inline-hit-test-skip-single=fs does inline. The compiler calls a
+  // phase entry only where that inline test would skip (emitCheck's
+  // fallback), so every other access keeps a plain entry, which checks it
+  // while the main thread skips. typ is a constant in every entry: the test
+  // exists only in the phase entries.
+  if (typ & kAccessPhaseSkip) {
+    if (UNLIKELY(fast_state.GetSingleBit()))
+      return;
+    typ &= ~kAccessPhaseSkip;
+  }
+#endif
   // The hit test first, as in a runtime without the phase guard, on a word
   // without the ignore and single bits: the ignore bit doubles as the word's
   // is_atomic and the single bit as its is_read, so a word that kept them

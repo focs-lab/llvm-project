@@ -244,7 +244,7 @@ static T AtomicLoad(ThreadState *thr, uptr pc, const volatile T *a, morder mo) {
   }
   MemoryAccess(thr, pc, (uptr)a, AccessSize<T>(), kAccessRead | kAccessAtomic);
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on))
+  if (UNLIKELY(phase_on) && !thr->phase_done)
     PhaseAcquire(thr, (uptr)a, true);  // an acquire load is a wait object
 #endif
   return v;
@@ -283,7 +283,7 @@ static void AtomicStore(ThreadState *thr, uptr pc, volatile T *a, T v,
 #if !SANITIZER_GO
     // Before the store is visible: a thread that reads it and releases again
     // must find its wake registered (quiet mode). The epoch is the published one.
-    if (UNLIKELY(phase_on))
+    if (UNLIKELY(phase_on) && !thr->phase_done)
       PhaseRelease(thr, (uptr)a);
 #endif
     NoTsanAtomicStore(a, v, mo);
@@ -307,13 +307,13 @@ static T AtomicRMW(ThreadState *thr, uptr pc, volatile T *a, T v, morder mo) {
     else if (IsAcquireOrder(mo))
       thr->clock.Acquire(s->clock);
 #if !SANITIZER_GO
-    if (UNLIKELY(phase_on) && IsReleaseOrder(mo))
+    if (UNLIKELY(phase_on) && !thr->phase_done && IsReleaseOrder(mo))
       PhaseRelease(thr, (uptr)a);  // before the value is visible, as in a store
 #endif
     v = F(a, v);
   }
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on) && IsAcquireOrder(mo))
+  if (UNLIKELY(phase_on) && !thr->phase_done && IsAcquireOrder(mo))
     PhaseAcquire(thr, (uptr)a, true);
 #endif
   if (IsReleaseOrder(mo))
@@ -448,7 +448,7 @@ static bool AtomicCAS(ThreadState *thr, uptr pc, volatile T *a, T *c, T v,
     // Before the value is visible, as in a store, so also when the CAS fails:
     // a spurious wake, or a quiet period that M can acknowledge only through
     // the thread's next release (a failed CAS keeps the epoch).
-    if (UNLIKELY(phase_on) && release)
+    if (UNLIKELY(phase_on) && !thr->phase_done && release)
       PhaseRelease(thr, (uptr)a);
 #endif
     T cc = *c;
@@ -466,7 +466,7 @@ static bool AtomicCAS(ThreadState *thr, uptr pc, volatile T *a, T *c, T v,
       thr->clock.Acquire(s->clock);
   }
 #if !SANITIZER_GO
-  if (UNLIKELY(phase_on) && IsAcquireOrder(mo))
+  if (UNLIKELY(phase_on) && !thr->phase_done && IsAcquireOrder(mo))
     PhaseAcquire(thr, (uptr)a, true);
 #endif
   if (success && release)

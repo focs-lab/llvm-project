@@ -559,6 +559,14 @@ static cl::opt<bool> ClPhaseRegisterExcluded(
              "access of the main thread that overlaps one checked; they never "
              "keep a quiet thread quiet"),
     cl::Hidden);
+static cl::opt<bool> ClPhaseEmptyInert(
+    "tsan-phase-empty-inert", cl::init(true),
+    cl::desc("Phase guard, with -tsan-phase-derive: when neither the spec file "
+             "nor the whole-program record gives a line, compile the module as "
+             "without the phase options. Without -tsan-phase-derive an empty "
+             "spec keeps the guard: the main thread still skips while the "
+             "others are quiet, acknowledged through synchronization"),
+    cl::Hidden);
 static cl::opt<bool> ClPhaseGuardStrict(
     "tsan-phase-guard-strict", cl::init(false),
     cl::desc("Phase guard: make a failed check a compile error instead of a "
@@ -908,6 +916,8 @@ STATISTIC(NumInlineHitTests,
           "Number of accesses whose hit test is emitted inline");
 STATISTIC(NumSkipSingleTests,
           "Inline hit tests that skip themselves in DynSTC-RT's single mode");
+STATISTIC(NumPhaseEntryCalls,
+          "Number of accesses routed to a phase entry (R3)");
 STATISTIC(NumMergedNotInlined,
           "Number of merged 1-8 byte checks at sites the inline hit test "
           "would take, kept as calls");
@@ -2060,6 +2070,14 @@ struct PhaseSpec {
   SmallVector<std::pair<ObjRef, bool>, 8> Excluded;
   uint64_t Hash = 0;
   std::string Error;
+  /// No line at all, the file's or the record's (phaseInertIfEmpty).
+  bool empty() const {
+    return Atomics.empty() && Mutexes.empty() && Conds.empty() &&
+           LatchFunctions.empty() && StartRoutines.empty() &&
+           LockScopedHelpers.empty() && StartupHelpers.empty() &&
+           Fresh.empty() && Frozen.empty() && ConfigTables.empty() &&
+           Handlers.empty() && LockScoped.empty() && Excluded.empty();
+  }
 };
 
 /// AUTO-BIO's derivation (phaseDeriveSpec): the candidate spec it is trying,
@@ -2247,6 +2265,63 @@ const PhaseSpec *phaseSpec() {
   }
   Spec = phaseParseSpecText(Text);
   return &*Spec;
+}
+
+/// The empty-record rule (6 Oct): with -tsan-phase-derive, a spec with no
+/// line, neither the file's nor the whole-program record's, compiles the
+/// module exactly as without the phase line. The phase options are reset to
+/// their defaults before either pass reads them, so no __tsan_phase_init is
+/// emitted and the runtime latches off at initialization (plain-init) with
+/// its hooks off. Every program is compiled with the same options; where the
+/// whole-program analysis finds no quiet-thread structure, the compiler emits
+/// nothing, and the guard's cost (the hoisted skip-bit reads, the quiet words,
+/// a quiet start and end at every blocking release until self-off; FFmpeg's
+/// cc leg, 0.978) is not paid.
+///
+/// Keyed on the derivation, not on the spec alone: without -tsan-phase-derive
+/// an empty spec keeps the guard, since the main thread still skips while the
+/// others are quiet and acknowledged through synchronization (the empty-spec
+/// tests exercise it). Sound by construction: it only removes skips. A spec or
+/// record that fails to load keeps its refusal, and the whole-program pass,
+/// which derives the record, is left alone. -tsan-phase-empty-inert=false
+/// turns the rule off.
+///
+/// A module the guard is active in gets skip-single=fs unless it was given,
+/// and calls the phase entries (R3) where it does not inline the hit test, so
+/// the guard needs no -tsan-inline-hit-test (6 Oct); the phase options alone
+/// are then the whole configuration line, and an inert module keeps the
+/// program's own line exactly.
+/// Set by phaseInertIfEmpty: a phase spec loaded without error and the module
+/// not inert (R3's phase entries are emitted only then).
+static bool PhaseGuardActive = false;
+static void phaseInertIfEmpty() {
+  static bool Done = false;
+  if (Done)
+    return;
+  Done = true;
+  if (ClPhaseGuardSpec.empty() || PhaseSpecOverride || TsanWholeProgram)
+    return;
+  const PhaseSpec *S = phaseSpec();
+  if (!S || !S->Error.empty())
+    return;
+  if (ClPhaseEmptyInert && ClPhaseDerive && S->empty()) {
+    ClPhaseGuardSpec = "";
+    ClPhaseQuietWords = false;
+    ClPhaseHoistFront = false;
+    ClPhaseDerive = false;
+    ClPhaseRegisterExcluded = false;
+    ClPhaseConfigTableProof = false;
+    return;
+  }
+  // The guard is active in this module. The main thread's skip is the fast
+  // state's single bit, which the runtime's plain entries do not obey; the
+  // inline =fs test obeys it, and so do the phase entries (R3), which the
+  // module calls where it does not inline the test. So skip-single=fs is
+  // implied unless given, and the inline hit test is left to the module's own
+  // line: one the guard is inert in keeps that line exactly.
+  PhaseGuardActive = true;
+  if (!ClInlineHitTestSkipSingle.getNumOccurrences())
+    ClInlineHitTestSkipSingle = SkipSingle::Fs;
 }
 
 /// Where a spec object lies: Count copies, Stride apart, of Size bytes at
@@ -2992,6 +3067,12 @@ private:
   // target's shadow mapping is the one the test hard-codes.
   FunctionCallee TsanReadMiss2[kNumberOfAccessSizes - 1];
   FunctionCallee TsanWriteMiss2[kNumberOfAccessSizes - 1];
+  /// R3: __tsan_phase_read/write{1,2,4,8}, the plain entries the runtime skips
+  /// while the fast state's single bit is set; declared and called only where
+  /// PhaseEntryTarget holds.
+  FunctionCallee TsanPhaseRead[kNumberOfAccessSizes - 1];
+  FunctionCallee TsanPhaseWrite[kNumberOfAccessSizes - 1];
+  bool PhaseEntryTarget = false;
   GlobalVariable *TsanThreadPlaceholder = nullptr;
   /// -tsan-inline-thr-cse: the function's ThreadState, a stack slot until
   /// finishThrCache promotes it.
@@ -4754,6 +4835,7 @@ static bool tryPeelLoops(Function &F, LoopInfo *LI, ScalarEvolution *SE,
 PreservedAnalyses ThreadSanitizerPass::run(Function &F,
                                            FunctionAnalysisManager &FAM) {
   refuseUnallowedUnsoundControls();
+  phaseInertIfEmpty();
   ThreadSanitizer TSan;
   // The per-function (local) escape analysis, when asked for, joins the
   // module-level analyses in the one call below. A separate first call that
@@ -4832,6 +4914,7 @@ static bool prepareLoObjParamRoots(Module &M);
 PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
                                                  ModuleAnalysisManager &MAM) {
   refuseUnallowedUnsoundControls();
+  phaseInertIfEmpty();
   ////
   // First try to peel loops (before any analysis)
   // Try to peel loops to allow domination-based optimization
@@ -4958,6 +5041,15 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
                         TT.isOSLinux();
   InlineFuncEntryExitTarget = ClInlineFuncEntryExit &&
                               TT.getArch() == Triple::x86_64 && TT.isOSLinux();
+  // R3: phase entries where the guard is active and the inline =fs test
+  // would apply: x86-64 Linux (the only platform the quiet mode has run on),
+  // skip-single=fs (the module's features then report bit 1), and stock-
+  // convention, unbatched entries (-tsan-preserve-most-entries and
+  // -tsan-batch-checks clear features bit 0, which latches the mode).
+  PhaseEntryTarget = PhaseGuardActive && TT.getArch() == Triple::x86_64 &&
+                     TT.isOSLinux() &&
+                     ClInlineHitTestSkipSingle == SkipSingle::Fs &&
+                     !ClPreserveMostEntries && !ClBatchChecks;
   // Android never sets placeholder->current, which the toggle reads.
   InterceptorToggleTarget = !TT.isOSDarwin() && !TT.isAndroid();
   TsanThreadPlaceholder = nullptr;
@@ -5006,6 +5098,14 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
     std::string BitSizeStr = utostr(BitSize);
     TsanRead[i] = GetAccessEntry("__tsan_read" + ByteSizeStr);
     TsanWrite[i] = GetAccessEntry("__tsan_write" + ByteSizeStr);
+    if (PhaseEntryTarget && i + 1 < kNumberOfAccessSizes) {
+      TsanPhaseRead[i] = M.getOrInsertFunction(
+          "__tsan_phase_read" + ByteSizeStr, Attr, IRB.getVoidTy(),
+          IRB.getPtrTy());
+      TsanPhaseWrite[i] = M.getOrInsertFunction(
+          "__tsan_phase_write" + ByteSizeStr, Attr, IRB.getVoidTy(),
+          IRB.getPtrTy());
+    }
 
     if ((ClInlineHitTest || ClDEVerified) && i + 1 < kNumberOfAccessSizes) {
       // (thread, address, shadow cell, access word): the runtime continues
@@ -11978,7 +12078,8 @@ bool ThreadSanitizer::sanitizeFunction(
 /// The ThreadState pointer, placeholder->current (byte 40 of the thread's
 /// __tsan_thread_placeholder).
 Value *ThreadSanitizer::emitThrLoad(IRBuilder<> &IRB, bool Volatile) {
-  Value *TP = IRB.CreateThreadLocalAddress(TsanThreadPlaceholder);
+  Value *TP = IRB.CreateThreadLocalAddress(
+      threadPlaceholder(*IRB.GetInsertBlock()->getModule()));
   LoadInst *L = IRB.CreateAlignedLoad(
       IRB.getPtrTy(), IRB.CreateConstInBoundsGEP1_64(IRB.getInt8Ty(), TP, 40),
       Align(8), Volatile, "tsan.thr");
@@ -12003,8 +12104,8 @@ void ThreadSanitizer::phaseHoistSingle(Function &F,
                                        ArrayRef<InstructionInfo> Accesses) {
   PhaseSingleAt.clear();
   PhaseSingleInserted.clear();
-  if (!ClPhaseHoistFront || ClInlineHitTestSkipSingle != SkipSingle::Fs ||
-      Accesses.empty())
+  if (!ClPhaseHoistFront || !ClInlineHitTest ||
+      ClInlineHitTestSkipSingle != SkipSingle::Fs || Accesses.empty())
     return;
   // Every call except an intrinsic may enter the runtime and change the bit.
   // Of the intrinsics, __builtin_setjmp's (llvm.eh.sjlj.setjmp, no
@@ -12048,6 +12149,10 @@ void ThreadSanitizer::phaseHoistSingle(Function &F,
       if (MayChange(I))
         Changers.push_back(&I);
   for (Instruction *I : Changers) {
+    // Only a return may follow a musttail call (the verifier rejects anything
+    // else), and nothing after it in this function reads the bit.
+    if (auto *CI = dyn_cast<CallInst>(I); CI && CI->isMustTailCall())
+      continue;
     if (!I->isTerminator()) {
       Reads[I->getParent()].push_back(Read(std::next(I->getIterator())));
       continue;
@@ -15122,6 +15227,19 @@ void ThreadSanitizer::emitCheck(IRBuilder<> &IRB, Instruction *Access,
     }
   if (!InlineHitTestTarget || !Plain || Idx < 0 ||
       Idx + 1 >= static_cast<int>(kNumberOfAccessSizes) || !Wanted) {
+    // R3: where the inline =fs test would skip this access (Plain, sizes 1-8,
+    // neither excluded nor kept for a reason of its own), call the phase
+    // entry, which skips it on the same bit; every other access keeps its
+    // plain entry, checked while the main thread skips. Only here: a
+    // loop-guarded access, a batch member, a merged run and a _keep entry
+    // never reach this fallback, and the inline test never skips them.
+    if (PhaseEntryTarget && Plain && Idx >= 0 &&
+        Idx + 1 < static_cast<int>(kNumberOfAccessSizes) &&
+        !phaseExcluded(Addr, 1ULL << Idx, IsWrite) &&
+        !PhaseNoSkipInsts.count(Access)) {
+      OnAccessFunc = IsWrite ? TsanPhaseWrite[Idx] : TsanPhaseRead[Idx];
+      NumPhaseEntryCalls++;
+    }
     createAccessCall(IRB, OnAccessFunc, Addr);
     return;
   }

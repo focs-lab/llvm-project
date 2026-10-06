@@ -371,7 +371,7 @@ struct BlockingCall {
     // blocking part (covered, a constant at each site). A timed cond wait can
     // return on its timeout without a release on the cond: the thread's next
     // recorded access then ends its quiet period, with the check (A62 L5).
-    if (UNLIKELY(phase_on) && !covered)
+    if (UNLIKELY(phase_on) && !thr->phase_done && !covered)
       PhaseBlocking(thr);
     EnterBlockingFunc(thr);
     // When we are in a "blocking call", we process signals asynchronously
@@ -1233,7 +1233,7 @@ template <class Fn>
 int cond_wait(ThreadState *thr, uptr pc, ScopedInterceptor *si, const Fn &fn,
               void *c, void *m) {
   MemoryAccessRange(thr, pc, (uptr)c, sizeof(uptr), false);
-  if (UNLIKELY(phase_on))
+  if (UNLIKELY(phase_on) && !thr->phase_done)
     PhaseWaitOn(thr, (uptr)c);
   MutexUnlock(thr, pc, (uptr)m);
   int res = 0;
@@ -1306,7 +1306,7 @@ INTERCEPTOR(int, pthread_cond_signal, void *c) {
   void *cond = init_cond(c);
   SCOPED_TSAN_INTERCEPTOR(pthread_cond_signal, cond);
   MemoryAccessRange(thr, pc, (uptr)c, sizeof(uptr), false);
-  if (UNLIKELY(phase_on))
+  if (UNLIKELY(phase_on) && !thr->phase_done)
     PhaseCondSignal(thr, (uptr)c);
   return REAL(pthread_cond_signal)(cond);
 }
@@ -1315,7 +1315,7 @@ INTERCEPTOR(int, pthread_cond_broadcast, void *c) {
   void *cond = init_cond(c);
   SCOPED_TSAN_INTERCEPTOR(pthread_cond_broadcast, cond);
   MemoryAccessRange(thr, pc, (uptr)c, sizeof(uptr), false);
-  if (UNLIKELY(phase_on))
+  if (UNLIKELY(phase_on) && !thr->phase_done)
     PhaseCondSignal(thr, (uptr)c);
   return REAL(pthread_cond_broadcast)(cond);
 }

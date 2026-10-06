@@ -320,6 +320,16 @@ struct ThreadState {
   u8 phase_quiet;
   u8 phase_attested_handler;
   atomic_uintptr_t phase_wait_addr;
+  // R2: set by the thread itself, after one of its PhaseRelease or
+  // PhaseAcquire calls, once the mode is latched with the hooks kept on
+  // (hooks_settled) and the thread owes the phase runtime nothing: no quiet
+  // period or start-up trap, no attested handler, and on the main thread no
+  // skip. Never cleared (after the latch no thread arms again). While set, the
+  // hot sync hooks are not called (mutexes, atomics, cond wait and signal,
+  // blocking calls); the rare ones and the traps stay. phase_hook_calls counts
+  // the calls into those hooks (tests).
+  u8 phase_done;
+  u64 phase_hook_calls;
 #endif
 
   explicit ThreadState(Tid tid);

@@ -34,6 +34,51 @@ void __tsan_read8(void *addr) {
   MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 8, kAccessRead);
 }
 
+#if !SANITIZER_GO
+// R3: the plain entries for accesses the inline =fs test would skip; the
+// compiler calls them in a module the phase guard is active in, built without
+// the inline hit test. Sizes 1-8, as the inline test (no 16-byte entry).
+void __tsan_phase_read1(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 1,
+               kAccessRead | kAccessPhaseSkip);
+}
+
+void __tsan_phase_read2(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 2,
+               kAccessRead | kAccessPhaseSkip);
+}
+
+void __tsan_phase_read4(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 4,
+               kAccessRead | kAccessPhaseSkip);
+}
+
+void __tsan_phase_read8(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 8,
+               kAccessRead | kAccessPhaseSkip);
+}
+
+void __tsan_phase_write1(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 1,
+               kAccessWrite | kAccessPhaseSkip);
+}
+
+void __tsan_phase_write2(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 2,
+               kAccessWrite | kAccessPhaseSkip);
+}
+
+void __tsan_phase_write4(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 4,
+               kAccessWrite | kAccessPhaseSkip);
+}
+
+void __tsan_phase_write8(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 8,
+               kAccessWrite | kAccessPhaseSkip);
+}
+#endif
+
 void __tsan_read16(void *addr) {
   MemoryAccess16(cur_thread(), CALLERPC, (uptr)addr, kAccessRead);
 }

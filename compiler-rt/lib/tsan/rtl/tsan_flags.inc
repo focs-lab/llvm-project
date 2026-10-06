@@ -141,4 +141,12 @@ TSAN_FLAG(const char *, phase_guard_test_mutant, "",
           "the quiet-end check and its report; refuse-move-epoch refuses "
           "every epoch move; "
           "no-end-waiver refuses them and keeps the start-up waiver where "
-          "__tsan_phase_startup_end arms nothing.")
+          "__tsan_phase_startup_end arms nothing; R2's no-done never sets "
+          "phase_done, done-ignores-quiet sets it whatever the thread's quiet "
+          "state, done-ignores-mbit sets it on the main thread at a hook's "
+          "entry, no-mbit-check drops the main thread's bit test.")
+TSAN_FLAG(bool, phase_guard_test_done_pause, false,
+          "Tests only: once, when the main thread's acquire leaves its skip "
+          "bit set, it waits after the hook's body, before its done check, "
+          "until __tsan_phase_testonly_done_resume is called "
+          "(__tsan_phase_testonly_done_paused reads 1 meanwhile)")
