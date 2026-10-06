@@ -26,10 +26,13 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/EscapeAnalysis.h"
 #include "llvm/Analysis/LockOwnership.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/SingleThreaded.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -65,6 +68,10 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
+#include "llvm/Analysis/CFG.h"
+#include <bitset>
+#include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/IR/CycleInfo.h"
 
 using namespace llvm;
 
@@ -101,10 +108,65 @@ static cl::opt<bool> ClUseEscapeAnalysis(
     "tsan-use-escape-analysis", cl::init(false),
     cl::desc("Use better escape analysis to eliminate extra instrumentation"),
     cl::Hidden);
+// What this preserves, precisely. The analysis is flow-sensitive at basic-block
+// granularity: an access in a block from which the object has not escaped on
+// any path to that block is elided, even if a later block publishes the
+// address. (Within one block the block's escape state is used, so a write in
+// the same block as the publication is conservatively kept; the elision shows
+// up across blocks.) So for
+//
+//   entry: x.a = 1;          <- elided: x has not escaped on the way into entry
+//   later: shared = &x;      <- x escapes here
+//   T2:    p = shared; r = p->a;
+//
+// stock TSan reports two races (on `shared` and on `x.a`); this build reports
+// only the first. The guarantee is therefore "at least one race per racy
+// execution", not "the same races": if the publication of &x is ordered before
+// the remote load of &x by any happens-before edge, the elided write, earlier
+// in program order than the publication, is ordered before the remote read of x
+// by transitivity and there was no race on x to lose; if it is not ordered, the
+// publication store and the remote load are both to escaped memory, both
+// instrumented, and concurrent, and TSan reports that. The argument covers
+// cross-thread publication through memory; it does not cover a signal handler
+// reaching the object on the same thread.
+// Statistics only. For each access the per-point escape check elides and the
+// per-object check would keep, classify the escape sites of its object that
+// are reachable after the access. That is the split needed to decide between
+// the two notions: thread-creation arguments (release-like, soundly elidable)
+// versus plain publication (not).
+// The per-point escape check elides an access to an object that has not
+// escaped on any path to it. That is sound only if no later escape can hand
+// the object to a thread that then races with the elided access. It cannot if
+// every escape site reachable after the access is release-like: a thread
+// creation (the child starts after the access), a store to a global that lock
+// ownership finds consistently protected (the reader takes the same lock), or
+// an atomic release store to a global read only by acquire loads. A plain
+// store, a call, a return, or a use the walk does not follow keeps the access.
+// Off selects the bare per-point elision, which loses the report on the object
+// when it is published by a plain store after the access.
+// Upstream's name for the switch on the capture-tracking elision.
+static cl::opt<bool> ClOmitNonCaptured(
+    "tsan-omit-by-pointer-capturing", cl::init(true), cl::Hidden,
+    cl::desc("Omit accesses to a local variable whose address is never "
+             "captured"));
+
+static cl::opt<bool> ClEASoundFlowSensitive(
+    "tsan-ea-sound-flow-sensitive", cl::init(true), cl::Hidden,
+    cl::desc("Elide an access to a not-yet-escaped object only if every escape "
+             "reachable after it is a release-like publication"));
+
+static cl::opt<bool> ClAttributeFlowSensitivity(
+    "tsan-attribute-flow-sensitivity", cl::init(false), cl::Hidden,
+    cl::desc("Count, by the kind of escape site reachable after them, the "
+             "accesses that per-point escape analysis elides and per-object "
+             "would keep (statistics only)"));
+
 static cl::opt<bool> ClUseEscapeAnalysisGlobal(
     "tsan-use-escape-analysis-global", cl::init(false),
-    cl::desc(
-        "Use global (IPA) escape analysis to eliminate extra instrumentation"),
+    cl::desc("Use global (IPA) escape analysis to eliminate extra "
+             "instrumentation. Preserves at least one race per racy execution, "
+             "not the identical set: an access made before the object's "
+             "address is published is elided"),
     cl::Hidden);
 static cl::opt<bool> ClUseLockOwnershipAnalysis(
     "tsan-use-lock-ownership", cl::init(false),
@@ -113,14 +175,59 @@ static cl::opt<bool> ClUseLockOwnershipAnalysis(
     cl::Hidden);
 static cl::opt<bool> ClUseLockOwnershipAnalysisUpperbound(
     "tsan-use-lock-ownership-upperbound", cl::init(false),
-    cl::desc("Use lock ownership analysis to eliminate extra instrumentation "
-             "-- upper bound estimation (not code inside critical sections "
-             "instrumented)"),
+    cl::desc("UNSOUND, for estimating an upper bound only: skip every access "
+             "to a global made inside any critical section, whether or not "
+             "the lock is the one that protects it. Never use for race "
+             "detection"),
     cl::Hidden);
+// Note what this trades away. The analysis reasons about data races, and an
+// access that runs before any thread exists cannot be in one -- but TSan's
+// use-after-free detection rides on the same instrumentation, and it does not
+// need a second thread. In a program that never creates one, every access is
+// elided and heap-use-after-free is no longer reported at all
+// (compiler-rt/test/tsan/free_race2.c). Races are preserved; that capability
+// is not.
 static cl::opt<bool> ClUseSingleThreadedAnalysis(
     "tsan-use-single-threaded", cl::init(false),
     cl::desc("Use single-threaded/multiple-threaded analysis to eliminate "
-             "extra instrumentation"),
+             "extra instrumentation. Note: also disables use-after-free "
+             "detection for accesses proven single-threaded; see "
+             "-tsan-stc-preserve-uaf"),
+    cl::Hidden);
+
+// Buys back the use-after-free detection the note above gives up, by keeping
+// the instrumentation on any single-threaded access that might be to the heap.
+// An alloca or a global is never freed, so those can still be dropped; a
+// pointer we cannot resolve might be a malloc'd block, and dropping its check
+// is what makes the free invisible.
+//
+// Off by default: the analysis is there to remove instrumentation, and this
+// keeps a good deal of it. Turn it on when use-after-free reporting in the
+// single-threaded phase matters more than the accesses saved.
+// Note it cannot help against -tsan-use-active-thread-count, which elides the
+// same calls at run time: while one thread is live the guard is false and the
+// call does not happen, whatever was emitted. The dynamic variant forfeits
+// use-after-free reporting for as long as the program is single-threaded, and
+// that is not confined to startup.
+// Restores the behaviour the paper's STC figures were measured with: a
+// function the analysis marks wholly single-threaded gets no
+// __tsan_func_entry/__tsan_func_exit either. The shadow stack then lacks that
+// frame, so any report whose stack passes through such a function -- including
+// reports the interceptors raise, which have nothing to do with the analysis
+// -- comes out truncated. That is why it is off; it exists so the cost of
+// correct stacks can be measured rather than guessed.
+static cl::opt<bool> ClStcSkipFuncEntryExit(
+    "tsan-stc-skip-func-entry-exit", cl::init(false),
+    cl::desc("With -tsan-use-single-threaded, also omit __tsan_func_entry/exit "
+             "in wholly single-threaded functions. Truncates report stacks"),
+    cl::Hidden);
+
+static cl::opt<bool> ClStcPreserveUaf(
+    "tsan-stc-preserve-uaf", cl::init(false),
+    cl::desc("With -tsan-use-single-threaded, keep instrumenting accesses that "
+             "may be to heap memory so use-after-free is still reported. Has "
+             "no effect against -tsan-use-active-thread-count, which elides "
+             "them at run time"),
     cl::Hidden);
 static cl::opt<bool> ClUseSWMRAnalysis(
     "tsan-use-swmr", cl::init(false),
@@ -170,6 +277,44 @@ STATISTIC(NumOmittedReadsFromConstantGlobals,
           "Number of reads from constant globals");
 STATISTIC(NumOmittedReadsFromVtable, "Number of vtable reads");
 STATISTIC(NumOmittedNonCaptured, "Number of accesses ignored due to capturing");
+STATISTIC(NumEAKeptByLaterEscape,
+          "Accesses to a not-yet-escaped object kept because a later escape "
+          "is not release-like");
+STATISTIC(NumEAElidedReleaseLike,
+          "Accesses to a not-yet-escaped object elided: every later escape "
+          "is release-like");
+STATISTIC(NumEAElidedNoReachableEscape,
+          "Accesses to a not-yet-escaped object elided: no escape site is "
+          "reachable from the access");
+STATISTIC(NumFSOnlyElided, "Accesses per-point escape analysis elides that the "
+                           "per-object notion would keep");
+STATISTIC(NumFSOnlyThreadCreate, "  ...every reachable escape: thread-creation "
+                                 "argument");
+STATISTIC(NumFSOnlyStoreToProtectedGlobal,
+          "  ...every reachable escape: store to a lock-protected global");
+STATISTIC(NumFSOnlyAtomicPublishAcquired,
+          "  ...every reachable escape: atomic release store to a global read "
+          "only by acquire loads");
+STATISTIC(NumFSOnlyStoreUnderLockOther,
+          "  ...every reachable escape: store under a lock, destination not "
+          "consistently protected");
+STATISTIC(NumFSOnlyAtomicReleaseOther,
+          "  ...every reachable escape: atomic release store with an "
+          "unordered reader possible");
+STATISTIC(NumFSOnlyPlainStore, "  ...every reachable escape: plain store to "
+                               "global or heap memory");
+STATISTIC(NumFSOnlyUnknownCall, "  ...every reachable escape: argument to a "
+                                "function without a body");
+STATISTIC(NumFSOnlyInternalCall, "  ...every reachable escape: argument to a "
+                                 "function with a body");
+STATISTIC(NumFSOnlyReturn, "  ...every reachable escape: return of the pointer");
+STATISTIC(NumFSOnlyOtherUse, "  ...every reachable escape: a use the walk does "
+                             "not follow (stored into a local, ptrtoint, ...)");
+STATISTIC(NumFSOnlyMixed, "  ...reachable escapes of more than one kind");
+STATISTIC(NumFSOnlyNoReachableSite, "  ...no escape site reachable from the "
+                                    "access");
+STATISTIC(NumFSOnlyArgObject, "  ...the object is a function argument (its "
+                              "escape is in a caller)");
 STATISTIC(NumOmittedNonEscaped,
           "Number of accesses ignored due to non-escaping");
 
@@ -183,6 +328,19 @@ STATISTIC(NumEscVolatile, "Number of escapes due to volatile");
 STATISTIC(NumEscOther, "Number of escapes due to other reasons");
 STATISTIC(NumEscInvalid, "Number of escapes due to invalid reasons");
 STATISTIC(NumEscCall, "Number of escapes due to escaped calls");
+STATISTIC(NumOmittedByLockOwnership,
+          "Number of accesses omitted: global consistently lock-protected");
+STATISTIC(NumOmittedByLockOwnershipUpperbound,
+          "Number of accesses omitted: inside any critical section (UNSOUND)");
+STATISTIC(NumOmittedBySingleThreaded,
+          "Number of accesses omitted: single-threaded context");
+STATISTIC(NumOmittedBySWMR,
+          "Number of accesses omitted: global never written in MT context");
+STATISTIC(NumGuardedByThreadCount,
+          "Number of accesses guarded by the active-thread-count check");
+STATISTIC(NumMemIntrinsicsInterceptorSkipped,
+          "Number of memory intrinsics / string calls whose interceptor is "
+          "disabled because their operands are local");
 STATISTIC(NumOmittedByDominance, "Number of accesses ignored due to dominance");
 STATISTIC(NumOmittedByPostDominance,
           "Number of accesses ignored due to post-dominance");
@@ -319,13 +477,22 @@ public:
 
   bool sanitizeFunction(
       Function &F, const TargetLibraryInfo &TLI,
-      const std::optional<EscapeAnalysisInfo> &EAI,
-      std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal = std::nullopt,
-      std::optional<LockOwnershipInfo *> LOI = std::nullopt,
-      std::optional<SingleThreadedInfo *> STI = std::nullopt,
+      const EscapeAnalysisInfo *EAI,
+      EscapeAnalysisGlobalInfo *EAIGlobal = nullptr,
+      LockOwnershipInfo *LOI = nullptr,
+      SingleThreadedInfo *STI = nullptr,
       DominatorTree *DT = nullptr, PostDominatorTree *PDT = nullptr,
       AAResults *AA = nullptr, LoopInfo *LI = nullptr,
-      AssumptionCache *AC = nullptr);
+      AssumptionCache *AC = nullptr, ScalarEvolution *SE = nullptr,
+      const SyncFreeInfo *SyncFree = nullptr);
+
+  /// Interprocedural sync-freedom for the module being instrumented, or
+  /// null when the module pass did not run: then every call into the
+  /// program is treated as synchronizing.
+  const SyncFreeInfo *SFI = nullptr;
+  /// Lock ownership for the function being instrumented (may be null); the
+  /// interceptor toggles need it for the release-like escape test.
+  LockOwnershipInfo *CurLOI = nullptr;
 
   /// Checks if an instruction could potentially change ThreadSanitizer's
   /// synchronization state. This includes atomic operations, memory barriers,
@@ -334,17 +501,42 @@ public:
   /// @param TLI Target library info to identify standard library functions
   /// @return true if instruction could affect synchronization state, false if
   /// proven safe
-  enum LockOperation : unsigned {
-    NONE = 0,
-    ACQUIRE = 1,
-    RELEASE = 2,
-    BOTH = ACQUIRE | RELEASE,
+  /// Synchronization effects an instruction may have, as a bitmask. The two
+  /// lock bits are directional, and that direction is what lets us cross a
+  /// lock at all:
+  ///
+  ///   - Dominance removes the *later* access and relies on the earlier one.
+  ///     An acquire between them can only order some remote event *before* the
+  ///     later access, which cannot create a race the earlier one misses; a
+  ///     release can, so it blocks.
+  ///   - Post-dominance removes the *earlier* access and relies on the later
+  ///     one, so the two roles are exactly reversed.
+  ///
+  /// Termination is a separate axis: post-dominance additionally needs the
+  /// covering access to actually be reached.
+  enum SyncEffect : unsigned {
+    SYNC_NONE = 0,
+    SYNC_ACQUIRE = 1u << 0,
+    SYNC_RELEASE = 1u << 1,
+    SYNC_UNKNOWN = 1u << 2,
+    SYNC_MAY_NOT_RETURN = 1u << 3,
+
+    /// Bits that make a path unusable for dominance elimination ...
+    SYNC_BLOCKS_DOM = SYNC_RELEASE | SYNC_UNKNOWN,
+    /// ... and for post-dominance elimination.
+    SYNC_BLOCKS_POSTDOM = SYNC_ACQUIRE | SYNC_UNKNOWN | SYNC_MAY_NOT_RETURN,
   };
 
+  /// Classify what \p Inst may do to ThreadSanitizer's happens-before state.
+  static unsigned classifySyncEffect(const Instruction *Inst,
+                                     const TargetLibraryInfo &TLI,
+                                     const SyncFreeInfo *SFI);
+
+  /// True if \p Inst may affect synchronization state at all. Used by the
+  /// interprocedural sync-free analysis, which has no notion of direction.
   static bool isInstrDangerous(const Instruction *Inst,
                                const TargetLibraryInfo &TLI,
-                               bool IsPostDom = false,
-                               LockOperation *LockOp = nullptr);
+                               const SyncFreeInfo *SFI);
 
 private:
   // Internal Instruction wrapper that contains more information about the
@@ -355,6 +547,12 @@ private:
     static constexpr unsigned kCompoundRW = (1U << 0);
 
     explicit InstructionInfo(Instruction *Inst) : Inst(Inst) {}
+
+    /// A compound read-modify-write is instrumented as a write, and a write
+    /// races with both remote reads and remote writes.
+    bool isWriteOperation() const {
+      return isa<StoreInst>(Inst) || (Flags & kCompoundRW);
+    }
 
     Instruction *Inst;
     unsigned Flags = 0;
@@ -367,17 +565,17 @@ private:
   void disableInterceptorForInstr(Instruction *I, InstrumentationIRBuilder &IRB);
   bool instrumentInterceptedCalls(
       CallInst *CI, const TargetLibraryInfo &TLI,
-      std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal);
+      EscapeAnalysisGlobalInfo *EAIGlobal);
   bool
   instrumentMemIntrinsic(Instruction *I, const TargetLibraryInfo &TLI,
-                         std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal);
+                         EscapeAnalysisGlobalInfo *EAIGlobal);
   void chooseInstructionsToInstrument(
       SmallVectorImpl<Instruction *> &Local,
       SmallVectorImpl<InstructionInfo> &All, const TargetLibraryInfo &TLI,
-      const DataLayout &DL, const std::optional<EscapeAnalysisInfo> &EAI,
-      std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal = std::nullopt,
-      std::optional<LockOwnershipInfo *> LOI = std::nullopt,
-      std::optional<SingleThreadedInfo *> STI = std::nullopt);
+      const DataLayout &DL, const EscapeAnalysisInfo *EAI,
+      EscapeAnalysisGlobalInfo *EAIGlobal = nullptr,
+      LockOwnershipInfo *LOI = nullptr,
+      SingleThreadedInfo *STI = nullptr);
 
   DenseMap<Instruction *, size_t> createInstrIndexMap(
       SmallVectorImpl<InstructionInfo> &AllInstr);
@@ -385,13 +583,66 @@ private:
   void eliminateInstrByPrePostDominance(
       SmallVectorImpl<InstructionInfo> &AllInstr,
       const DominatorTreeBase<BasicBlock, IsPostDom> *DTBase, AAResults *AA,
-      const TargetLibraryInfo &TLI, const LoopInfo *LI);
+      const TargetLibraryInfo &TLI, const LoopInfo *LI, ScalarEvolution *SE,
+      const DominatorTree *DT);
 
-  template <bool IsPostDom>
-  bool isPathClear(Instruction *StartInst, Instruction *EndInst,
-                   const DominatorTreeBase<BasicBlock, IsPostDom> *DTBase,
-                   const TargetLibraryInfo &TLI,
-                   LockOperation *LockOp, const LoopInfo *LI);
+  /// True if DomInst's instrumentation call covers everything CurrInst's
+  /// would: the same address, and at least as many bytes.
+  static bool locationCovers(Instruction *DomInst, Instruction *CurrInst,
+                             AAResults *AA);
+
+  /// Post-dominance only: true if \p Cover, at its first execution after
+  /// \p Removed, accesses the address \p Removed accessed.
+  bool sameInstanceAtCover(Instruction *Removed, Instruction *Cover,
+                           const DominatorTree &DT);
+
+  /// Union of the synchronization effects over every path from \p FirstInst to
+  /// \p SecondInst in program order, plus the cycle through \p RemovedInst
+  /// when it lies on one.
+  unsigned scanPaths(Instruction *FirstInst, Instruction *SecondInst,
+                     Instruction *RemovedInst, const TargetLibraryInfo &TLI,
+                     const LoopInfo *LI, ScalarEvolution *SE,
+                     bool NeedTermination);
+
+  /// Blocks from which \p BB is reachable, memoized for the current function.
+  const SmallPtrSetImpl<const BasicBlock *> *
+  getReverseReachable(const BasicBlock *BB);
+
+  DenseMap<const BasicBlock *, SmallPtrSet<const BasicBlock *, 32>>
+      RevReachCache;
+
+  /// Whether the current function has a cycle LoopInfo does not describe (a
+  /// cycle with more than one entry), computed once per function.
+  std::optional<bool> IrreducibleCache;
+  bool functionIsIrreducible(const Function &F, const LoopInfo &LI) {
+    if (!IrreducibleCache) {
+      ReversePostOrderTraversal<const Function *> RPOT(&F);
+      IrreducibleCache = containsIrreducibleCFG<const BasicBlock *>(RPOT, LI);
+    }
+    return *IrreducibleCache;
+  }
+
+  /// The cycles of the current function, including those with more than one
+  /// entry, computed only for a function that has one.
+  std::unique_ptr<CycleInfo> Cycles;
+  /// Whether \p BB lies on a cycle with more than one entry, or on one nested
+  /// in such a cycle.
+  bool inIrreducibleCycle(const BasicBlock *BB) {
+    if (!Cycles) {
+      Cycles = std::make_unique<CycleInfo>();
+      Cycles->compute(*const_cast<Function *>(BB->getParent()));
+    }
+    for (const Cycle *C = Cycles->getCycle(BB); C; C = C->getParentCycle())
+      if (!C->isReducible())
+        return true;
+    return false;
+  }
+
+  /// For the dynamic single-threaded check: the access that computes the
+  /// "more than one thread" condition on behalf of each instrumented access,
+  /// and the condition once computed.
+  DenseMap<const Instruction *, Instruction *> MTCondLeader;
+  DenseMap<const Instruction *, Value *> MTCondValue;
 
   bool addrPointsToConstantData(Value *Addr);
   int getMemoryAccessFuncIndex(Type *OrigTy, Value *Addr, const DataLayout &DL);
@@ -448,10 +699,37 @@ static bool tryPeelLoops(Function &F, LoopInfo *LI, ScalarEvolution *SE,
                     << "\n");
   bool Changed = false;
 
-  // Collect all innermost loops
+  // Peeling exists here for one reason: to expose an access in the first
+  // iteration that dominates the same access in the rest of the loop. That can
+  // only happen when some access in the loop is to a fixed address, so peeling
+  // a loop without one duplicates code for nothing -- paying compile time and
+  // size, and splitting what used to be a single stack into two, which changes
+  // how TSan groups the reports raised from it (thread_leak5.c and
+  // suppress_same_stacks.cpp both count reports and noticed).
+  //
+  // Volatile accesses do not count: they are instrumented whatever dominates
+  // them.
+  auto mayGainFromPeeling = [](const Loop *L) {
+    for (const BasicBlock *BB : L->blocks()) {
+      for (const Instruction &I : *BB) {
+        const Value *Ptr = getLoadStorePointerOperand(&I);
+        if (!Ptr)
+          continue;
+        if (const auto *LI = dyn_cast<LoadInst>(&I); LI && LI->isVolatile())
+          continue;
+        if (const auto *SI = dyn_cast<StoreInst>(&I); SI && SI->isVolatile())
+          continue;
+        if (L->isLoopInvariant(Ptr))
+          return true;
+      }
+    }
+    return false;
+  };
+
+  // Collect the innermost loops worth peeling
   SmallVector<Loop *, 8> Worklist;
   for (Loop *L : LI->getLoopsInPreorder()) {
-    if (L->isInnermost())
+    if (L->isInnermost() && mayGainFromPeeling(L))
       Worklist.push_back(L);
   }
 
@@ -490,18 +768,16 @@ static bool tryPeelLoops(Function &F, LoopInfo *LI, ScalarEvolution *SE,
 PreservedAnalyses ThreadSanitizerPass::run(Function &F,
                                            FunctionAnalysisManager &FAM) {
   ThreadSanitizer TSan;
+  // The per-function (local) escape analysis, when asked for, joins the
+  // module-level analyses in the one call below. A separate first call that
+  // returned early only when it instrumented something ran the function
+  // through the pass a second time otherwise.
+  const EscapeAnalysisInfo *LocalEA =
+      ClUseEscapeAnalysis ? &FAM.getResult<EscapeAnalysis>(F) : nullptr;
 
-  if (ClUseEscapeAnalysis) {
-    if (TSan.sanitizeFunction(F, FAM.getResult<TargetLibraryAnalysis>(F),
-                              FAM.getResult<EscapeAnalysis>(F), std::nullopt,
-                              std::nullopt, std::nullopt, nullptr, nullptr,
-                              nullptr))
-      return PreservedAnalyses::none();
-  }
-
-  std::optional<EscapeAnalysisGlobalInfo *> EAGI = std::nullopt;
-  std::optional<LockOwnershipInfo *> LOI = std::nullopt;
-  std::optional<SingleThreadedInfo *> STI = std::nullopt;
+  EscapeAnalysisGlobalInfo *EAGI = nullptr;
+  LockOwnershipInfo *LOI = nullptr;
+  SingleThreadedInfo *STI = nullptr;
 
   const auto &MAMProxy = FAM.getResult<ModuleAnalysisManagerFunctionProxy>(F);
 
@@ -511,12 +787,17 @@ PreservedAnalyses ThreadSanitizerPass::run(Function &F,
     STI = MAMProxy.getCachedResult<SingleThreaded>(*F.getParent());
   if (ClUseLockOwnershipAnalysis || ClUseLockOwnershipAnalysisUpperbound)
     LOI = MAMProxy.getCachedResult<LockOwnership>(*F.getParent());
+  const SyncFreeInfo *SFI = nullptr;
+  if (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
+      ClUseDominanceAnalysisPostDom)
+    SFI = MAMProxy.getCachedResult<SyncFreeAnalysis>(*F.getParent());
 
   DominatorTree *DT = nullptr;
   PostDominatorTree *PDT = nullptr;
   AAResults *AA = nullptr;
   LoopInfo *LI = nullptr;
   AssumptionCache *AC = nullptr;
+  ScalarEvolution *SE = nullptr;
   if (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
       ClUseDominanceAnalysisPostDom) {
     DT = &FAM.getResult<DominatorTreeAnalysis>(F);
@@ -524,18 +805,28 @@ PreservedAnalyses ThreadSanitizerPass::run(Function &F,
     AA = &FAM.getResult<AAManager>(F);
     LI = &FAM.getResult<LoopAnalysis>(F);
     AC = &FAM.getResult<AssumptionAnalysis>(F);
+    // Post-dominance needs to know whether a loop between two accesses can
+    // spin forever; a computable backedge-taken count settles it.
+    SE = &FAM.getResult<ScalarEvolutionAnalysis>(F);
   }
 
   const bool Instrumented =
       TSan.sanitizeFunction(F, FAM.getResult<TargetLibraryAnalysis>(F),
-                            std::nullopt, EAGI, LOI, STI, DT, PDT, AA, LI, AC);
+                            LocalEA, EAGI, LOI, STI, DT, PDT, AA, LI, AC,
+                            SE, SFI);
   if (Instrumented)
     return PreservedAnalyses::none();
 
   return PreservedAnalyses::all();
 }
 
-std::unique_ptr<SyncFreeInfo> ModuleThreadSanitizerPass::SFI;
+AnalysisKey SyncFreeAnalysis::Key;
+
+SyncFreeInfo SyncFreeAnalysis::run(Module &M, ModuleAnalysisManager &MAM) {
+  return SyncFreeInfo(
+      M, MAM.getResult<CallGraphAnalysis>(M),
+      MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager());
+}
 
 PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
                                                  ModuleAnalysisManager &MAM) {
@@ -570,37 +861,34 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
   }
   ////
 
-  if (ClUseEscapeAnalysis)
-    dbgs() << "-- Using Escape Analysis for Module " << M.getName() << " --\n";
-  else if (ClUseEscapeAnalysisGlobal)
-    dbgs() << "-- Using Global Escape Analysis for Module " << M.getName()
-           << " --\n";
-  else
-    dbgs() << "-- Using Capture Tracker for Module " << M.getName() << " --\n";
-
-  if (ClUseLockOwnershipAnalysis)
-    dbgs() << "-- Using Lock Ownership Analysis for Module " << M.getName()
-           << " --\n";
-
-  if (ClUseSingleThreadedAnalysis)
-    dbgs() << "-- Using Single / Multiple Threaded Analysis for Module "
-           << M.getName() << " --\n";
-
-  if (ClUseSWMRAnalysis)
-    dbgs() << "-- Using SWMR Analysis for Module " << M.getName() << " --\n";
+  LLVM_DEBUG({
+    dbgs() << "-- Module " << M.getName() << ": ";
+    if (ClUseEscapeAnalysis)
+      dbgs() << "escape analysis; ";
+    else if (ClUseEscapeAnalysisGlobal)
+      dbgs() << "global escape analysis; ";
+    else
+      dbgs() << "capture tracker; ";
+    if (ClUseLockOwnershipAnalysis)
+      dbgs() << "lock ownership; ";
+    if (ClUseSingleThreadedAnalysis)
+      dbgs() << "single/multi-threaded; ";
+    if (ClUseSWMRAnalysis)
+      dbgs() << "SWMR; ";
+    if (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
+        ClUseDominanceAnalysisPostDom)
+      dbgs() << "dominance; ";
+    dbgs() << "--\n";
+  });
 
   if (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
       ClUseDominanceAnalysisPostDom) {
-    dbgs() << "-- Using Dominance Analysis for Module " << M.getName()
-           << " --\n";
-    SFI = std::make_unique<SyncFreeInfo>(
-        M, MAM.getResult<CallGraphAnalysis>(M),
-        MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager());
+    MAM.getResult<SyncFreeAnalysis>(M);
   }
 
   if (ClUseLockOwnershipAnalysis && ClUseLockOwnershipAnalysisUpperbound)
-    dbgs() << "Only one from tsan-use-lock-ownership or "
-              "tsan-use-lock-ownership-upperbound in one time";
+    errs() << "warning: -tsan-use-lock-ownership and "
+              "-tsan-use-lock-ownership-upperbound are mutually exclusive\n";
 
   if (ClUseEscapeAnalysisGlobal)
     MAM.getResult<EscapeAnalysisGlobal>(M);
@@ -614,9 +902,12 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
   insertModuleCtor(M);
 
   // Declare an external global variable InterceptorEnabled in the module
+  // Thread-local: the runtime defines it as THREADLOCAL, and a process-wide
+  // flag would let one thread's window suppress interceptors in all others.
   InterceptorEnabled = new GlobalVariable(
       M, Type::getInt1Ty(M.getContext()), /*isConstant=*/false,
-      GlobalValue::ExternalLinkage, nullptr, "InterceptorEnabled");
+      GlobalValue::ExternalLinkage, nullptr, "InterceptorEnabled", nullptr,
+      GlobalValue::GeneralDynamicTLSModel);
 
   return PreservedAnalyses::none();
 }
@@ -863,13 +1154,248 @@ static void updateEscapeStatistics(EscReasonTy Reason) {
 //
 // 'Local' is a vector of insns within the same BB (no calls between).
 // 'All' is a vector of insns that will be instrumented.
+
+// Every load of \p G is an atomic acquire or stronger and G's address goes
+// nowhere else. A pointer published into G by a release store is then
+// received under acquire, and TSan orders the publisher's earlier accesses
+// before the reader's.
+static bool allLoadsAcquire(const GlobalVariable *G) {
+  for (const User *U : G->users()) {
+    if (const auto *LI = dyn_cast<LoadInst>(U)) {
+      if (!LI->isAtomic() ||
+          !isAtLeastOrStrongerThan(LI->getOrdering(), AtomicOrdering::Acquire))
+        return false;
+      continue;
+    }
+    if (const auto *SI = dyn_cast<StoreInst>(U); SI && SI->getPointerOperand() == G)
+      continue;
+    return false; // address taken, GEP, call: readers we cannot see
+  }
+  return true;
+}
+
+// The escape sites of an access's object that lie on paths after the access,
+// by kind. Walks the object's uses the way capture tracking does. Only sites
+// reachable from the access count: an escape on a path the access is not on
+// cannot hand the object to another thread in an execution containing the
+// access. A pointer stored into another local is not followed (that is
+// points-to analysis), and any use the walk does not recognise is recorded as
+// one it cannot vouch for; both keep the access.
+namespace {
+enum LaterEscapeKind {
+  ThreadCreate,
+  StoreToProtectedGlobal,
+  AtomicPublishAcquired,
+  StoreUnderLockOther,
+  AtomicReleaseOther,
+  PlainStore,
+  UnknownCall,
+  InternalCall,
+  Return,
+  OtherUse,
+  NumLaterEscapeKinds
+};
+struct LaterEscapes {
+  std::bitset<NumLaterEscapeKinds> Seen;
+  bool ArgObject = false;
+  /// True when nothing reachable is a publication another thread could
+  /// receive unordered -- including when nothing is reachable at all.
+  bool allReleaseLike() const {
+    auto Rest = Seen;
+    Rest.reset(ThreadCreate);
+    Rest.reset(StoreToProtectedGlobal);
+    Rest.reset(AtomicPublishAcquired);
+    return Rest.none();
+  }
+};
+} // namespace
+
+static LaterEscapes
+collectLaterEscapes(Instruction *Access, Value *Addr,
+                    const TargetLibraryInfo &TLI, LockOwnershipInfo *LOI) {
+  LaterEscapes LE;
+  auto &Seen = LE.Seen;
+  // Reason about the objects the escape analysis reasoned about, not the SSA
+  // value the address happens to be. When the address is a pointer loaded
+  // from memory, getUnderlyingObject stops at the load and its uses are just
+  // this access, so no later escape is ever seen and the access is elided
+  // although the object is published elsewhere. getUnderlyingMayEscObjs looks
+  // through the load to the object; if it cannot -- an incomplete walk, a
+  // pointer that came out of memory (Loaded), an argument, or anything that
+  // is not a local whose uses we can enumerate -- we cannot vouch for what
+  // happens to it later, so the access is kept.
+  bool IsComplete = true;
+  const auto Objs = EscapeAnalysisInfo::getUnderlyingMayEscObjs(
+      Addr, TLI, /*MaxLookup default*/ 20, nullptr, &IsComplete);
+  if (!IsComplete || Objs.empty()) {
+    Seen.set(OtherUse);
+    return LE;
+  }
+  SmallVector<const Value *, 16> Roots;
+  for (const auto &UO : Objs) {
+    if (UO.Loaded) {
+      Seen.set(OtherUse);
+      return LE;
+    }
+    if (isa<Argument>(UO.Obj)) {
+      LE.ArgObject = true;
+      return LE;
+    }
+    if (!isa<AllocaInst>(UO.Obj) && !isNoAliasCall(UO.Obj)) {
+      Seen.set(OtherUse);
+      return LE;
+    }
+    Roots.push_back(UO.Obj);
+  }
+  const auto Reachable = [&](const Instruction *Site) {
+    return Site->getFunction() == Access->getFunction() &&
+           isPotentiallyReachable(Access, Site);
+  };
+  const auto ClassifyStoreTo = [&](const Value *Dest, const Instruction *Site,
+                                   bool Atomic, AtomicOrdering Ord) {
+    const Value *DObj = getUnderlyingObject(Dest);
+    if (isa<AllocaInst>(DObj)) { // into a local container: not followed
+      Seen.set(OtherUse);
+      return;
+    }
+    if (!Reachable(Site))
+      return;
+    const auto *G = dyn_cast<GlobalVariable>(DObj);
+    if (Atomic && isAtLeastOrStrongerThan(Ord, AtomicOrdering::Release)) {
+      Seen.set(G && allLoadsAcquire(G) ? AtomicPublishAcquired
+                                       : AtomicReleaseOther);
+      return;
+    }
+    if (LOI && LOI->isUnderAnyLock(Site)) {
+      Seen.set(G && LOI->isProtectedGV(G) ? StoreToProtectedGlobal
+                                              : StoreUnderLockOther);
+      return;
+    }
+    Seen.set(PlainStore);
+  };
+  SmallVector<const Value *, 16> Work(Roots.begin(), Roots.end());
+  SmallPtrSet<const Value *, 32> Visited;
+  while (!Work.empty()) {
+    const Value *V = Work.pop_back_val();
+    if (!Visited.insert(V).second)
+      continue;
+    for (const Use &U : V->uses()) {
+      const auto *User = dyn_cast<Instruction>(U.getUser());
+      if (!User) {
+        Seen.set(OtherUse);
+        continue;
+      }
+      if (isa<GetElementPtrInst>(User) || isa<BitCastInst>(User) ||
+          isa<AddrSpaceCastInst>(User) || isa<PHINode>(User) ||
+          isa<SelectInst>(User)) {
+        Work.push_back(User);
+        continue;
+      }
+      if (const auto *SI = dyn_cast<StoreInst>(User)) {
+        if (SI->getValueOperand() == V) // the pointer itself is stored
+          ClassifyStoreTo(SI->getPointerOperand(), SI, SI->isAtomic(),
+                          SI->getOrdering());
+        continue; // a store into the object is not an escape
+      }
+      if (isa<LoadInst>(User) || isa<ICmpInst>(User) || isa<MemIntrinsic>(User))
+        continue; // reading, writing or copying the object's bytes
+      if (const auto *CB = dyn_cast<CallBase>(User)) {
+        if (!CB->isArgOperand(&U)) {
+          Seen.set(OtherUse);
+          continue;
+        }
+        const unsigned ArgNo = CB->getArgOperandNo(&U);
+        // A call that returns a pointer into this argument -- a `returned`
+        // parameter, an aliasing intrinsic, strchr, strcpy, fgets, realloc
+        // (TargetLibraryInfo::returnsPointerIntoArg) -- hands the object
+        // back under another name: what is later done with the result is
+        // done with the object, so the result's uses are walked as well.
+        // They were not, so `%r = strchr(%b); store %r, @g` after the
+        // access was no later escape of %b (shape 21).
+        if (getArgumentAliasingToReturnedPointer(CB, false) == U.get() ||
+            EscapeAnalysisInfo::getLibCallArgReturnedInto(CB, TLI) == U.get())
+          Work.push_back(CB);
+        // A library call that stores a pointer into this argument through
+        // another argument (strtol's end pointer) is a store of the address
+        // into that slot, and is classified as one: a local slot is not
+        // followed (kept), a global slot is a plain publication (shape 22).
+        if (const Function *LibCallee = CB->getCalledFunction()) {
+          LibFunc LF;
+          unsigned Src, Dst;
+          if (TLI.getLibFunc(*LibCallee, LF) && TLI.has(LF) &&
+              TargetLibraryInfo::storesArgThroughArg(LF, Src, Dst) &&
+              ArgNo == Src && Dst < CB->arg_size() &&
+              !isa<ConstantPointerNull>(
+                  CB->getArgOperand(Dst)->stripPointerCasts()))
+            ClassifyStoreTo(CB->getArgOperand(Dst), CB, /*Atomic=*/false,
+                            AtomicOrdering::NotAtomic);
+        }
+        if (CB->doesNotCapture(ArgNo) || !Reachable(CB))
+          continue;
+        const Function *Callee = CB->getCalledFunction();
+        if (Callee && isKnownThreadCreator(*Callee))
+          Seen.set(ThreadCreate);
+        else if (!Callee || Callee->isDeclaration())
+          Seen.set(UnknownCall);
+        else
+          Seen.set(InternalCall);
+        continue;
+      }
+      if (isa<ReturnInst>(User)) {
+        if (Reachable(User))
+          Seen.set(Return);
+        continue;
+      }
+      Seen.set(OtherUse); // ptrtoint, insertvalue, ...
+    }
+  }
+  return LE;
+}
+
+static void attributeFlowSensitiveElision(const LaterEscapes &LE) {
+  NumFSOnlyElided++;
+  if (LE.ArgObject) {
+    NumFSOnlyArgObject++;
+    return;
+  }
+  const auto &Seen = LE.Seen;
+  if (Seen.none()) {
+    NumFSOnlyNoReachableSite++;
+    return;
+  }
+  if (Seen.count() > 1) {
+    NumFSOnlyMixed++;
+    return;
+  }
+  if (Seen[ThreadCreate])
+    NumFSOnlyThreadCreate++;
+  else if (Seen[StoreToProtectedGlobal])
+    NumFSOnlyStoreToProtectedGlobal++;
+  else if (Seen[AtomicPublishAcquired])
+    NumFSOnlyAtomicPublishAcquired++;
+  else if (Seen[StoreUnderLockOther])
+    NumFSOnlyStoreUnderLockOther++;
+  else if (Seen[AtomicReleaseOther])
+    NumFSOnlyAtomicReleaseOther++;
+  else if (Seen[PlainStore])
+    NumFSOnlyPlainStore++;
+  else if (Seen[UnknownCall])
+    NumFSOnlyUnknownCall++;
+  else if (Seen[InternalCall])
+    NumFSOnlyInternalCall++;
+  else if (Seen[Return])
+    NumFSOnlyReturn++;
+  else
+    NumFSOnlyOtherUse++;
+}
+
 void ThreadSanitizer::chooseInstructionsToInstrument(
     SmallVectorImpl<Instruction *> &Local,
     SmallVectorImpl<InstructionInfo> &All, const TargetLibraryInfo &TLI,
-    const DataLayout &DL, const std::optional<EscapeAnalysisInfo> &EAI,
-    std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal,
-    std::optional<LockOwnershipInfo *> LOI,
-    std::optional<SingleThreadedInfo *> STI) {
+    const DataLayout &DL, const EscapeAnalysisInfo *EAI,
+    EscapeAnalysisGlobalInfo *EAIGlobal,
+    LockOwnershipInfo *LOI,
+    SingleThreadedInfo *STI) {
   DenseMap<Value *, size_t> WriteTargets; // Map of addresses to index in All
   // Iterate from the end.
   for (Instruction *I : reverse(Local)) {
@@ -906,22 +1432,32 @@ void ThreadSanitizer::chooseInstructionsToInstrument(
       }
     }
 
-    // 1. Default (capture tracking)
-    if (isa<AllocaInst>(getUnderlyingObject(Addr))) {
-      if (!PointerMayBeCaptured(Addr, true, true)) {
-        LLVM_DEBUG(dbgs() << "PointerMayBeCaptured -- Instruction omitted\n");
-        NumOmittedNonCaptured++;
-        continue;
-      }
+    // 1. Default (capture tracking). The question is whether the VARIABLE --
+    // the alloca -- may be captured, not whether this particular address
+    // value may be. Upstream asks about Addr, which for a field or element of
+    // a local aggregate is a GEP whose only use is the access itself: never
+    // captured, however thoroughly the object was published by foo(&s) or by
+    // storing &s to a global. Every field write after such a publication was
+    // elided, in stock TSan as much as here. Asking about the object is what
+    // the comment always meant.
+    // Upstream fixed the same defect in bf6986f9f09f (April 2025) with
+    // findAllocaForValue, which also resolves an address built through phis
+    // and selects to its single alloca; this baseline predates that commit,
+    // so the form is taken from there.
+    const AllocaInst *AI = findAllocaForValue(Addr);
+    if (AI && ClOmitNonCaptured && !PointerMayBeCaptured(AI, true, true)) {
+      LLVM_DEBUG(dbgs() << "PointerMayBeCaptured -- Instruction omitted\n");
+      NumOmittedNonCaptured++;
+      continue;
     }
 
     // 2. If escape analysis is enabled
-    if (EAI.has_value()) {
+    if (EAI) {
       bool InstrOmitted = false;
       for (const UnderlObjTy &UnderlObj :
            EscapeAnalysisInfo::getUnderlyingMayEscObjs(Addr, TLI)) {
         EscReasonTy EscReason;
-        const bool IsEscaped = EAI.value().isEscapedForBB(
+        const bool IsEscaped = EAI->isEscapedForBB(
             I->getParent(), UnderlObj, &EscReason);
         if (IsEscaped) {
           InstrOmitted = false;
@@ -934,25 +1470,58 @@ void ThreadSanitizer::chooseInstructionsToInstrument(
         NumOmittedNonEscaped++;
         continue;
       }
-    } else if (EAIGlobal.has_value()) {
+    } else if ((EAIGlobal != nullptr)) {
       EscReasonTy EscReason;
-      if (!EAIGlobal.value()->isEscapedUndrlObjOrPointee(
+      // Flow-sensitive: "escaped on some path from entry to this block". An
+      // access before the object's address is published is elided even if the
+      // object escapes later; see the note on ClUseEscapeAnalysisGlobal for
+      // what that does and does not preserve.
+      if (!EAIGlobal->isEscapedUndrlObjOrPointee(
               Addr, TLI, I->getParent(), EscReason)) {
-        LLVM_DEBUG(dbgs() << "Instruction omitted due to escape analysis\n");
-        NumOmittedNonEscaped++;
-        continue;
+        // Not escaped on any path to here. Whether that is enough depends on
+        // what happens after; see ClEASoundFlowSensitive.
+        bool Elide = true;
+        if (ClEASoundFlowSensitive || ClAttributeFlowSensitivity) {
+          EscReasonTy AnywhereReason;
+          if (EAIGlobal->isEscapedUndrlObjOrPointeeAnywhere(
+                  Addr, TLI, I->getFunction(), AnywhereReason)) {
+            const LaterEscapes LE = collectLaterEscapes(I, Addr, TLI, LOI);
+            if (ClAttributeFlowSensitivity)
+              attributeFlowSensitiveElision(LE);
+            if (ClEASoundFlowSensitive) {
+              // A volatile access is an escape the walk does not model.
+              const bool Volatile =
+                  (AnywhereReason &
+                   EscReasonTy(EscapeAnalysisInfo::VOLATILE)).any();
+              Elide = !LE.ArgObject && !Volatile && LE.allReleaseLike();
+              if (!Elide)
+                NumEAKeptByLaterEscape++;
+              else if (LE.Seen.any())
+                NumEAElidedReleaseLike++;
+              else
+                NumEAElidedNoReachableEscape++;
+            }
+          }
+        }
+        if (Elide) {
+          LLVM_DEBUG(dbgs() << "Instruction omitted due to escape analysis\n");
+          NumOmittedNonEscaped++;
+          continue;
+        }
+      } else {
+        updateEscapeStatistics(EscReason);
       }
-      updateEscapeStatistics(EscReason);
     }
 
     // 3. If lock ownership analysis is available
-    if (LOI.has_value()) {
+    if ((LOI != nullptr)) {
       if (ClUseLockOwnershipAnalysisUpperbound) {
         LLVM_DEBUG(dbgs() << "Lock ownership analysis -- upper bound\n");
-        if (LOI.value()->isInsideCriticalSection(I)) {
+        if (LOI->isInsideCriticalSection(I)) {
           if (const Value *V = getUnderlyingObject(Addr);
               isa<GlobalVariable>(V)) {
             LLVM_DEBUG(dbgs() << "Instruction omitted due to lock ownership\n");
+            NumOmittedByLockOwnershipUpperbound++;
             continue;
           }
         }
@@ -960,23 +1529,46 @@ void ThreadSanitizer::chooseInstructionsToInstrument(
         LLVM_DEBUG(dbgs() << "Lock ownership analysis\n");
         if (const Value *V = getUnderlyingObject(Addr))
           if (const auto *GV = dyn_cast<GlobalVariable>(V))
-            if (LOI.value()->isProtectedGV(GV)) {
+            if (LOI->isProtectedGV(GV)) {
               LLVM_DEBUG(dbgs()
                          << "Instruction omitted due to lock ownership\n");
+              NumOmittedByLockOwnership++;
               continue;
             }
       }
     }
 
+    // 3b. Skip accesses that run before the program has created any thread.
+    // Whole functions are skipped earlier, in sanitizeFunction; this catches
+    // main, whose prefix is single-threaded and whose remainder usually is
+    // not, so it can only be classified one access at a time.
+    if (ClUseSingleThreadedAnalysis && (STI != nullptr) &&
+        STI->isSingleThreaded(I)) {
+      // An access can be dropped here on the strength of no thread existing.
+      // That is a statement about races; TSan's use-after-free reporting also
+      // rides on this instrumentation and does not need a second thread, so
+      // under -tsan-stc-preserve-uaf only accesses to memory that cannot be
+      // freed are dropped.
+      const Value *Obj = ClStcPreserveUaf ? getUnderlyingObject(Addr) : nullptr;
+      if (!ClStcPreserveUaf || isa<AllocaInst>(Obj) ||
+          isa<GlobalVariable>(Obj) || isa<Constant>(Obj)) {
+        LLVM_DEBUG(dbgs() << "Instruction omitted: single-threaded context\n");
+        NumOmittedBySingleThreaded++;
+        continue;
+      }
+      LLVM_DEBUG(dbgs() << "Single-threaded, but may be heap: kept for "
+                           "use-after-free reporting\n");
+    }
+
     // 4. Skip instrumentation if SWMR (Single-Writer/Multiple-Reader) analysis is
     // enabled and indicates this global variable is read-only. This
-    if (ClUseSWMRAnalysis) {
-      assert(STI.has_value());
+    if (ClUseSWMRAnalysis && STI) {
       if (const Value *V = getUnderlyingObject(Addr))
         if (const auto *GV = dyn_cast<GlobalVariable>(V)) {
-          if (STI.value()->isSWMRGlobal(GV)) {
+          if (STI->isSWMRGlobal(GV)) {
             LLVM_DEBUG(dbgs() << "Global variable " << GV->getName()
                               << " is read-only\n");
+            NumOmittedBySWMR++;
             continue;
           }
         }
@@ -1004,259 +1596,144 @@ DenseMap<Instruction *, size_t> ThreadSanitizer::createInstrIndexMap(
   return InstToIndexInAll;
 }
 
-template<bool IsPostDom>
-void ThreadSanitizer::eliminateInstrByPrePostDominance(
-    SmallVectorImpl<InstructionInfo> &AllInstr,
-    const DominatorTreeBase<BasicBlock, IsPostDom> *DTBase, AAResults *AA,
-    const TargetLibraryInfo &TLI, const LoopInfo *LI) {
-  LLVM_DEBUG(
-      dbgs() << "===========================================\n" <<
-      "\n=== Starting "
-      << (IsPostDom ? "post-" : "") << "dominance-based analysis ===\n");
-  assert(DTBase && "(Post)DominationTree must be provided");
-  if (AllInstr.empty())
-    return;
+const SmallPtrSetImpl<const BasicBlock *> *
+ThreadSanitizer::getReverseReachable(const BasicBlock *BB) {
+  const auto It = RevReachCache.find(BB);
+  if (It != RevReachCache.end())
+    return &It->second;
 
-  DenseMap<Instruction *, size_t> InstToIndexInAll =
-      createInstrIndexMap(AllInstr);
+  SmallPtrSet<const BasicBlock *, 32> Reach;
+  SmallVector<const BasicBlock *, 32> Worklist;
+  Reach.insert(BB);
+  Worklist.push_back(BB);
+  while (!Worklist.empty())
+    for (const BasicBlock *Pred : predecessors(Worklist.pop_back_val()))
+      if (Reach.insert(Pred).second)
+        Worklist.push_back(Pred);
 
-  SmallVector<bool, 16> ToRemove(AllInstr.size(), false);
-  unsigned RemovedCount = 0;
-
-  for (size_t i = 0; i < AllInstr.size(); ++i) {
-    if (ToRemove[i])
-      continue;
-
-    const InstructionInfo &CurrII = AllInstr[i];
-    Instruction *CurrInst = CurrII.Inst;
-    const BasicBlock *CurrBB = CurrInst->getParent();
-    Value *CurrAddr = getLoadStorePointerOperand(CurrInst);
-    assert(CurrAddr && "Should not happen for load/store");
-    const Value *CurrUnderlyingObj = getUnderlyingObject(CurrAddr);
-
-    LLVM_DEBUG(dbgs() << "\nAnalyzing instruction: " << *CurrInst
-                  << "  (Underlying object: " << CurrUnderlyingObj->getName()
-                  << ")\n");
-
-    DomTreeNode *CurrDTNode = DTBase->getNode(CurrBB);
-    if (!CurrDTNode)
-      continue;
-
-    // Traverse up the dominator tree
-    DomTreeNode *IDomNode = CurrDTNode;
-    while (IDomNode && IDomNode->getBlock()) {
-      BasicBlock *DomBB = IDomNode->getBlock();
-
-      // Look for a suitable dominating instrumented instruction in DomBB
-      auto StartIt = DomBB->begin();
-      auto EndIt = DomBB->end();
-      if (CurrBB == DomBB) {
-        if (IsPostDom)
-          StartIt = CurrInst->getIterator();
-        else
-          EndIt = CurrInst->getIterator();
-      }
-
-      for (auto InstIt = StartIt; InstIt != EndIt; ++InstIt) {
-        Instruction &PotentialDomInst = *InstIt;
-        LLVM_DEBUG(dbgs() << "PotentialDomInst: " << PotentialDomInst << "\n");
-        if (&PotentialDomInst == CurrInst)
-          continue;
-
-        // Check if PotentialDomInst is dominating and instrumented
-        const auto It = InstToIndexInAll.find(&PotentialDomInst);
-        if ((It == InstToIndexInAll.end()) || ToRemove[It->second])
-          // Not found in AllInstr or already marked for removal
-          continue;
-
-        const size_t DomIndex = It->second;
-        InstructionInfo &DomII = AllInstr[DomIndex];
-        Instruction *DomInst = DomII.Inst;
-
-        const Value *DomAddr = getLoadStorePointerOperand(DomInst);
-        const Value *DomUnderlyingObj = getUnderlyingObject(DomAddr);
-        if (CurrUnderlyingObj == DomUnderlyingObj ||
-            (CurrUnderlyingObj && DomUnderlyingObj &&
-             AA->isMustAlias(CurrAddr, DomAddr))) {
-          auto isWriteOperation = [](const InstructionInfo &II) {
-            return isa<StoreInst>(II.Inst) ||
-                   (II.Flags & InstructionInfo::kCompoundRW);
-          };
-          const bool CurrIsWrite = isWriteOperation(CurrII);
-          const bool DomIsWrite = isWriteOperation(DomII);
-
-          // Check compatibility logic (DomInst covers CurrInst):
-          // 1. If DomInst is a write, it covers both read and write of
-          // CurrInst.
-          // 2. If DomInst is a read, it only covers a read of CurrInst.
-          if (DomIsWrite || !CurrIsWrite) {
-            // Check the path to/from CurrInst from/to DomInst
-            bool IsPathClear = false;
-            LockOperation LockOp = LockOperation::NONE;
-            if (IsPostDom)
-              IsPathClear =
-                  isPathClear(CurrInst, DomInst, DTBase, TLI, &LockOp, LI);
-            else
-              IsPathClear =
-                  isPathClear(DomInst, CurrInst, DTBase, TLI, &LockOp, LI);
-
-            LLVM_DEBUG(dbgs()
-                       << "Path is " << (IsPathClear ? "clear" : "not clear")
-                       << ", LockOp: "
-                       << (LockOp == LockOperation::NONE      ? "NONE"
-                           : LockOp == LockOperation::ACQUIRE ? "ACQUIRE"
-                           : LockOp == LockOperation::RELEASE ? "RELEASE"
-                                                              : "BOTH")
-                       << "\n");
-
-            bool IsRedundant = false;
-            if (IsPathClear ||
-                (IsPostDom && (LockOp == LockOperation::RELEASE)) ||
-                (!IsPostDom && (LockOp == LockOperation::ACQUIRE)))
-              IsRedundant = true;
-
-            if (IsRedundant) {
-              LLVM_DEBUG(dbgs()
-                         << "TSAN: Omitting instrumentation for: " << *CurrInst
-                         << " ((post-)dominated and covered by: " << *DomInst
-                         << ")\n");
-              ToRemove[i] = true;
-              RemovedCount++;
-              goto next_instruction_to_prune; // Found a post-dominator, move to
-                                              // next CurrInst
-            }
-          }
-        }
-      }
-      IDomNode = IDomNode->getIDom();
-    }
-    next_instruction_to_prune:;
-  }
-
-  LLVM_DEBUG(
-      dbgs() << "\n=== Final list of instructions and their status ===\n";
-      for (size_t i = 0; i < AllInstr.size(); ++i)
-      dbgs() << "[" << (ToRemove[i] ? "REMOVED" : "KEPT") << "]\t" <<
-        *AllInstr[i].Inst << "\n"
-    );
-
-  if (RemovedCount > 0) {
-    LLVM_DEBUG(dbgs() << "\n=== Updating final instruction list ===\n"
-                      << "Original size: " << AllInstr.size() << "\n"
-                      << "Instructions to remove: " << RemovedCount << "\n"
-                      << "Remaining instructions: "
-                      << (AllInstr.size() - RemovedCount) << "\n");
-    SmallVector<InstructionInfo, 8> NewAllInstr;
-    NewAllInstr.reserve(AllInstr.size() - RemovedCount);
-    for (size_t k = 0; k < AllInstr.size(); ++k)
-      if (!ToRemove[k])
-        NewAllInstr.push_back(AllInstr[k]);
-    AllInstr.swap(NewAllInstr);
-    if (IsPostDom)
-      NumOmittedByPostDominance += RemovedCount; // Statistics
-    else
-      NumOmittedByDominance += RemovedCount; // Statistics
-  }
-  LLVM_DEBUG(dbgs() << "=== Dominance analysis complete ===\n"
-                    << "===========================================\n");
+  return &RevReachCache.try_emplace(BB, std::move(Reach)).first->second;
 }
 
-/// Checks if there are any synchronization-affecting instructions on execution paths
-/// between two instructions. Used to determine if we can skip instrumenting CurrInst
-/// when it is dominated by DomInst.
-///
-/// Walks all paths between DomInst and CurrInst in the dominator tree checking for:
-/// 1. Instructions after DomInst in its basic block
-/// 2. All instructions in intermediate basic blocks
-/// 3. Instructions before CurrInst in its basic block
-///
-/// @param StartInst The dominating instruction that handles synchronization
-/// @param EndInst The current instruction we may be able to skip
-/// @param DTBase Dominator tree for path traversal
-/// @param TLI Target library info for checking standard functions
-/// @param LI LoopInfo (needed to check soundness of postdom)
-/// @return true if no dangerous instructions exist between DomInst and CurrInst
-template <bool IsPostDom>
-bool ThreadSanitizer::isPathClear(
-    Instruction *StartInst, Instruction *EndInst,
-    const DominatorTreeBase<BasicBlock, IsPostDom> *DTBase,
-    const TargetLibraryInfo &TLI, LockOperation *LockOp, const LoopInfo *LI) {
-  LLVM_DEBUG(dbgs() << "Checking path from " << *StartInst << " to " << *EndInst
-                    << "\n");
-  const BasicBlock *StartBB = StartInst->getParent();
-  const BasicBlock *EndBB = EndInst->getParent();
+/// True if \p I's instrumentation call checks exactly one shadow granule --
+/// mirroring the choice instrumentLoadOrStore makes between the aligned and
+/// the unaligned entry points. An access of 3, 5, 6 or 7 bytes has no entry
+/// point at all and gets no call, so it checks nothing.
+static bool checksOneGranule(Instruction *I, const DataLayout &DL) {
+  const uint64_t Size = DL.getTypeStoreSize(getLoadStoreType(I));
+  if (!isPowerOf2_64(Size) || Size > 8)
+    return false;
+  const Align Alignment = getLoadStoreAlignment(I);
+  return Alignment >= Align(8) || Alignment.value() % Size == 0;
+}
 
-  // Check for sound postdom
-  if (IsPostDom && !ClPostDomAggressive && LI->getLoopFor(EndBB))
+/// Condition (2) of redundancy: DomInst's instrumentation call must cover
+/// everything CurrInst's would.
+///
+/// Both halves are needed. isMustAlias establishes that the two accesses start
+/// at the same address but says nothing about their extent -- two
+/// MemoryLocations with the same pointer and different sizes are still
+/// MustAlias -- so a dominating one-byte write would otherwise be taken to
+/// cover an eight-byte one, and races on the remaining seven bytes would go
+/// unreported.
+bool ThreadSanitizer::locationCovers(Instruction *DomInst,
+                                     Instruction *CurrInst, AAResults *AA) {
+  const MemoryLocation DomLoc = MemoryLocation::get(DomInst);
+  const MemoryLocation CurrLoc = MemoryLocation::get(CurrInst);
+
+  if (!DomLoc.Size.hasValue() || !CurrLoc.Size.hasValue() ||
+      DomLoc.Size.isScalable() || CurrLoc.Size.isScalable())
+    return false;
+  if (DomLoc.Size.getValue().getFixedValue() <
+      CurrLoc.Size.getValue().getFixedValue())
     return false;
 
-  LLVM_DEBUG(dbgs() << "StartBB: " << StartBB->getName() << "\t"
-                    << "EndBB: " << EndBB->getName() << "\n");
+  // The runtime checks a 16-byte or unaligned access granule by granule and
+  // stops at the first granule that reports a race, leaving it marked. The
+  // other access, had it stayed, would have passed over the marked granule
+  // and gone on to check the next one -- a race nothing else reports. Within
+  // one granule a report leaves nothing unchecked for either access.
+  const DataLayout &DL = DomInst->getModule()->getDataLayout();
+  if (!checksOneGranule(DomInst, DL) || !checksOneGranule(CurrInst, DL))
+    return false;
 
-  // 1. Check instructions in DomBB after DomInst
-  for (const Instruction *I = StartInst->getNextNode();
-       I && I->getParent() == StartBB; I = I->getNextNode()) {
-    LLVM_DEBUG(dbgs() << "\tisPathClear -- Checking 1: " << *I << "\n");
-    if (I == EndInst && StartBB == EndBB)
-      return true; // Reached target instruction in the same block
-    if (isInstrDangerous(I, TLI, IsPostDom, LockOp))
-      return false;
-  }
-
-  // The path is clear within the same block
-  if (StartBB == EndBB)
+  if (AA && AA->isMustAlias(DomLoc, CurrLoc))
     return true;
 
-  // 2. Check blocks on the dominance path between DomBB and CurrBB (excluding
-  // DomBB, excluding CurrBB) Traverse up from CurrBB along the immediate
-  // dominator tree until DomBB is reached
-  const BasicBlock *CurBB = !IsPostDom ? EndBB : StartBB;
-  const BasicBlock *DomBB = !IsPostDom ? StartBB : EndBB;
-  const DomTreeNode *CurrNode = DTBase->getNode(CurBB);
-  assert(CurrNode && "DomNode not found");
-
-  DomTreeNode *IDomNode = CurrNode->getIDom();
-
-  while (IDomNode && IDomNode->getBlock() && IDomNode->getBlock() != DomBB) {
-    BasicBlock *IntermediateBB = IDomNode->getBlock();
-    // Check for sound postdom
-    if (IsPostDom && !ClPostDomAggressive && LI->getLoopFor(IntermediateBB))
-      return false;
-
-    LLVM_DEBUG(dbgs() << "Inter IDom BB " << IntermediateBB->getName() << "\n");
-    for (const Instruction &InterI : *IntermediateBB) {
-      LLVM_DEBUG(dbgs() << "\tisPathClear -- Checking 2: " << InterI << "\n");
-      if (isInstrDangerous(&InterI, TLI, IsPostDom, LockOp))
-        return false;
-    }
-    IDomNode = IDomNode->getIDom();
-  }
-
-  assert(IDomNode && IDomNode->getBlock() && "DomNode not found");
-
-  // If IDomNode->getBlock() became DomBB, then DomBB indeed dominates CurrBB
-  // and we've checked all intermediate blocks on the dominator path.
-  if (!IDomNode || !IDomNode->getBlock() || IDomNode->getBlock() != DomBB) {
-    // This shouldn't happen if DomInst dominates CurrInst.
-    // Perhaps DomInst doesn't strictly dominate CurrInst, or there's a logic
-    // error. Conservatively return false.
-    LLVM_DEBUG(dbgs() << "TSAN: Path integrity issue or DomInst not strictly "
-                         "dominating CurrInst.\n"
-                      << "StartInst: " << *StartInst << "\nEndInst: " << *EndInst
-                      << "\n");
+  // Alias analysis is conservative about some address computations that
+  // nonetheless denote the same address by construction. If both pointers
+  // reduce to the same SSA base with the same constant displacement, they are
+  // the same address whatever AA managed to prove -- and since the base is one
+  // SSA value, the two accesses see the same instance of it -- at least under
+  // dominance; post-dominance checks that separately (condition (5)).
+  const unsigned Bits = DL.getIndexTypeSizeInBits(DomLoc.Ptr->getType());
+  if (Bits != DL.getIndexTypeSizeInBits(CurrLoc.Ptr->getType()))
     return false;
-  }
 
-  // 3. Check instructions in CurrBB before CurrInst
-  for (const Instruction &I : *EndBB) {
-    LLVM_DEBUG(dbgs() << "\tisPathClear -- Checking 3: " << I << "\n");
-    if (&I == EndInst)
-      break;
-    if (isInstrDangerous(&I, TLI, IsPostDom, LockOp))
-      return false;
-  }
+  APInt DomOff(Bits, 0), CurrOff(Bits, 0);
+  const Value *DomBase = DomLoc.Ptr->stripAndAccumulateConstantOffsets(
+      DL, DomOff, /*AllowNonInbounds=*/true);
+  const Value *CurrBase = CurrLoc.Ptr->stripAndAccumulateConstantOffsets(
+      DL, CurrOff, /*AllowNonInbounds=*/true);
+  return DomBase == CurrBase && DomOff == CurrOff;
+}
 
-  return true;
+/// A value the removed access used is redefined before the cover runs only if
+/// its defining block runs again in between -- and every such block dominates
+/// the removed access. So walk the paths from \p Removed to the first \p Cover
+/// after it: if no block entered on the way dominates \p Removed, every value
+/// it saw is unchanged when \p Cover runs, and condition (2) holds as it was
+/// checked. The walk takes in the cover's own block, whose prefix runs before
+/// the cover: a phi there is the loop-carried pointer of the common case, a
+/// store in the loop body "covered" by the next iteration's store in the
+/// header.
+///
+/// If some block does run again, alias analysis may no longer be trusted: it
+/// answers for values evaluated together. What still holds is one shared SSA
+/// base at the same constant offset, provided the base is not defined in a
+/// block the walk entered.
+bool ThreadSanitizer::sameInstanceAtCover(Instruction *Removed,
+                                          Instruction *Cover,
+                                          const DominatorTree &DT) {
+  BasicBlock *RemovedBB = Removed->getParent();
+  BasicBlock *CoverBB = Cover->getParent();
+  if (RemovedBB == CoverBB && Removed->comesBefore(Cover))
+    return true; // straight-line code, nothing runs twice in between
+
+  const SmallPtrSetImpl<const BasicBlock *> *ReachesCover =
+      getReverseReachable(CoverBB);
+  SmallPtrSet<const BasicBlock *, 32> Entered;
+  SmallVector<const BasicBlock *, 16> Worklist;
+  bool Reentered = false;
+  auto enter = [&](const BasicBlock *BB) {
+    if (!ReachesCover->count(BB) || !Entered.insert(BB).second)
+      return;
+    Reentered |= DT.dominates(BB, RemovedBB);
+    if (BB != CoverBB)
+      Worklist.push_back(BB);
+  };
+  for (const BasicBlock *Succ : successors(RemovedBB))
+    enter(Succ);
+  while (!Worklist.empty())
+    for (const BasicBlock *Succ : successors(Worklist.pop_back_val()))
+      enter(Succ);
+  if (!Reentered)
+    return true;
+
+  const DataLayout &DL = Removed->getModule()->getDataLayout();
+  const Value *RemovedPtr = getLoadStorePointerOperand(Removed);
+  const Value *CoverPtr = getLoadStorePointerOperand(Cover);
+  const unsigned Bits = DL.getIndexTypeSizeInBits(RemovedPtr->getType());
+  if (Bits != DL.getIndexTypeSizeInBits(CoverPtr->getType()))
+    return false;
+  APInt RemovedOff(Bits, 0), CoverOff(Bits, 0);
+  const Value *RemovedBase = RemovedPtr->stripAndAccumulateConstantOffsets(
+      DL, RemovedOff, /*AllowNonInbounds=*/true);
+  const Value *CoverBase = CoverPtr->stripAndAccumulateConstantOffsets(
+      DL, CoverOff, /*AllowNonInbounds=*/true);
+  if (RemovedBase != CoverBase || RemovedOff != CoverOff)
+    return false;
+  const auto *BaseInst = dyn_cast<Instruction>(RemovedBase);
+  return !BaseInst || !Entered.count(BaseInst->getParent());
 }
 
 static bool isTsanAtomic(const Instruction *I) {
@@ -1269,72 +1746,403 @@ static bool isTsanAtomic(const Instruction *I) {
   return true;
 }
 
-/// Helper function to check for "dangerous" instructions
-/// Returns true if the instruction might change TSan's synchronization state.
-bool ThreadSanitizer::isInstrDangerous(const Instruction *Inst,
-                                       const TargetLibraryInfo &TLI,
-                                       bool IsPostDom, LockOperation *LockOp) {
-  if (LockOp)
-    *LockOp = LockOperation::NONE;
-
+unsigned ThreadSanitizer::classifySyncEffect(const Instruction *Inst,
+                                             const TargetLibraryInfo &TLI,
+                                             const SyncFreeInfo *SFI) {
   if (!Inst)
-    return false;
+    return SYNC_NONE;
 
-  // Check for atomic instructions, memory barriers or memory intrinsics
+  // An inter-thread atomic or fence can establish happens-before in either
+  // direction, so it blocks elimination both ways.
   if (isTsanAtomic(Inst))
-    return true;
+    return SYNC_UNKNOWN;
 
-  if (const CallInst *CI = dyn_cast<CallInst>(Inst)) {
-    if (const Function *Callee = CI->getCalledFunction()) {
-      // Check for known "safe" functions (without synchronization).
-      // This is a complex part, requiring analysis of function attributes or
-      // interprocedural analysis. To start, one can consider all unknown calls
-      // dangerous. TLI can help for standard library functions.
+  const auto *CB = dyn_cast<CallBase>(Inst);
+  if (!CB)
+    return SYNC_NONE;
 
-      if (LockOp && (*LockOp != LockOperation::BOTH)) {
-        if (TargetLibraryInfo::isLockAcquireFunction(*Callee)) {
-          *LockOp = static_cast<LockOperation>(*LockOp | LockOperation::ACQUIRE);
-          return true;
-        }
-        if (TargetLibraryInfo::isLockReleaseFunction(*Callee)) {
-          *LockOp = static_cast<LockOperation>(*LockOp | LockOperation::RELEASE);
-          return true;
-        }
-      }
+  const Function *Callee = CB->getCalledFunction();
 
-      LibFunc Func;
-      if (TLI.getLibFunc(*Callee, Func))
-        return !TLI.isSyncFree(Func);
+  // An indirect call could do anything, including not returning.
+  if (!Callee)
+    return SYNC_UNKNOWN | SYNC_MAY_NOT_RETURN;
 
-      // If a function is known to be sync-free (e.g., @llvm.sqrt), then false.
-      // Otherwise - true.
-      if (Callee->isIntrinsic())
-        return !Intrinsic::isIntrinsicSyncFree(Callee->getIntrinsicID());
+  // Neither can a definition the linker or loader may replace (weak,
+  // linkonce without ODR, common): the body here need not be what runs, so
+  // neither its name nor its body says anything (shape 40).
+  if (!Callee->isDeclaration() && Callee->isInterposable())
+    return SYNC_UNKNOWN | SYNC_MAY_NOT_RETURN;
 
-      if (Callee->hasFnAttribute(Attribute::NoSync) ||
-          Callee->hasFnAttribute(Attribute::ReadNone))
-          // || Callee->hasFnAttribute(Attribute::ReadOnly))
-        return false;
-
-      // Postdom check for soundness
-      if (IsPostDom && !ClPostDomAggressive && ModuleThreadSanitizerPass::SFI &&
-        ModuleThreadSanitizerPass::SFI->isContainsLoops(Callee))
-        return false;
-
-      // Check in sync-free analysis previously done
-      if (ModuleThreadSanitizerPass::SFI)
-        return !ModuleThreadSanitizerPass::SFI->isSyncFree(Callee);
-
-      // Conservatively: any non-intrinsic and not explicitly safe call is
-      // dangerous
-      return true;
-    }
-    // Indirect call - always dangerous for simplicity
-    return true;
+  // Locks are the common case on a path between two accesses, and they are
+  // directional -- see SyncEffect. Recognising them, rather than treating any
+  // lock as opaque, is what lets dominance cross an acquire and post-dominance
+  // cross a release. They are also modelled as returning: a lock that blocks
+  // forever is a deadlock, not something the instrumentation reasons about.
+  //
+  // Only for a declaration. The name table holds plain names -- lock,
+  // unlock, acquire_lock, release_lock, spinlock_lock -- that a program may
+  // define for itself, and a body says what it does: a lock() built on a
+  // condition variable releases its internal mutex, and taking it for a pure
+  // acquire let dominance cross that release and drop a check on an access
+  // that races with the thread which took the mutex (shape 37). A defined
+  // callee is classified by its body below.
+  if (Callee->isDeclaration()) {
+    if (TargetLibraryInfo::isLockAcquireFunction(*Callee))
+      return SYNC_ACQUIRE;
+    if (TargetLibraryInfo::isLockReleaseFunction(*Callee))
+      return SYNC_RELEASE;
   }
 
-  // ... Other potentially dangerous instructions (architecture-specific, etc.)
-  return false;
+  // Whether a call synchronizes and whether it returns are separate
+  // questions. Post-dominance relies on the covering access actually being
+  // reached, so a call that may block or spin forever blocks it: a call is
+  // known to return if it or its callee is willreturn, or the callee is
+  // defined here and free of loops. Library functions and intrinsics get no
+  // exemption -- read(2) blocks, and so can any function we have no body
+  // for; the attribute inference passes mark the ones that provably return.
+  //
+  // What the optimizer inferred for a callee -- nosync, memory(none),
+  // willreturn -- rests on the bodies it saw below it, and it infers across a
+  // call-graph cycle with a member the linker may replace (a weak h and the g
+  // that calls it both came out nosync). If such a body is reachable from the
+  // callee, the premise may be replaced too, so the attributes are not
+  // trusted and the callee is judged by its summary (shape 44).
+  const bool AttrsTrusted = !(SFI && SFI->mayReachReplaceableBody(Callee));
+  const bool MayNotReturn =
+      !(AttrsTrusted && CB->hasFnAttr(Attribute::WillReturn)) &&
+      !(SFI && SFI->isLoopFree(Callee));
+  const unsigned Termination = MayNotReturn ? SYNC_MAY_NOT_RETURN : SYNC_NONE;
+
+  // Library and intrinsic calls we recognise: their synchronization behaviour
+  // is tabulated -- for a declaration. A program may define a function under a
+  // library name (its own strlen, which takes a lock), and then the body, not
+  // the table, says what it does: the table let dominance cross such a strlen
+  // that released a mutex (shape 40).
+  LibFunc Func;
+  if (Callee->isDeclaration() && TLI.getLibFunc(*Callee, Func))
+    return Termination | (TLI.isSyncFree(Func) ? SYNC_NONE : SYNC_UNKNOWN);
+
+  if (Callee->isIntrinsic())
+    return Termination | (Intrinsic::isIntrinsicSyncFree(*Callee)
+                              ? SYNC_NONE
+                              : SYNC_UNKNOWN);
+
+  // What is left is a call into code of this program; a callee that may
+  // synchronize is already blocking both directions.
+
+  if (AttrsTrusted && (Callee->hasFnAttribute(Attribute::NoSync) ||
+                       Callee->hasFnAttribute(Attribute::ReadNone)))
+    return Termination;
+
+  // Interprocedural sync-freedom. This is where we go beyond what the NoSync
+  // attribute alone can prove, and it accounts for a large share of the
+  // elimination on real code. SFI answers false for anything it has no body
+  // for, so an opaque external call still lands on SYNC_UNKNOWN below.
+  if (SFI && SFI->isSyncFree(Callee))
+    return Termination;
+
+  return Termination | SYNC_UNKNOWN;
+}
+
+bool ThreadSanitizer::isInstrDangerous(const Instruction *Inst,
+                                       const TargetLibraryInfo &TLI,
+                                       const SyncFreeInfo *SFI) {
+  return (classifySyncEffect(Inst, TLI, SFI) &
+          (SYNC_ACQUIRE | SYNC_RELEASE | SYNC_UNKNOWN)) != SYNC_NONE;
+}
+
+/// Union of the synchronization effects over every execution path that can
+/// carry the program from FirstInst to SecondInst, plus -- when the access we
+/// intend to remove sits on a cycle -- the path from that access back to
+/// itself.
+///
+/// Accumulating rather than stopping at the first synchronizing instruction is
+/// what makes the lock refinement usable: a path holding only acquires is
+/// still eliminable under dominance, and previously the scan gave up before it
+/// could establish that.
+unsigned ThreadSanitizer::scanPaths(Instruction *FirstInst,
+                                    Instruction *SecondInst,
+                                    Instruction *RemovedInst,
+                                    const TargetLibraryInfo &TLI,
+                                    const LoopInfo *LI, ScalarEvolution *SE,
+                                    bool NeedTermination) {
+  unsigned Effect = SYNC_NONE;
+  DenseMap<const Loop *, bool> LoopTerminates;
+
+  // A loop on the path only matters when the covering access comes later: if
+  // the loop may spin forever, that access is never reached. Rather than
+  // vetoing every loop, ask scalar evolution for a trip count -- a loop with a
+  // computable backedge-taken count terminates.
+  auto noteTermination = [&](const BasicBlock *BB) {
+    if (!NeedTermination || ClPostDomAggressive || !LI)
+      return;
+    // LoopInfo describes natural loops only; a cycle with more than one entry
+    // is invisible to it, and nothing here can tell whether it ends. A block
+    // on such a cycle, or on a loop nested in one, may keep the cover from
+    // ever running. Natural loops are judged by their trip count below.
+    if (functionIsIrreducible(*BB->getParent(), *LI) &&
+        inIrreducibleCycle(BB)) {
+      Effect |= SYNC_MAY_NOT_RETURN;
+      return;
+    }
+    const Loop *L = LI->getLoopFor(BB);
+    if (!L)
+      return;
+    const auto [It, Inserted] = LoopTerminates.try_emplace(L, false);
+    if (Inserted)
+      It->second =
+          SE && !isa<SCEVCouldNotCompute>(SE->getBackedgeTakenCount(L));
+    if (!It->second)
+      Effect |= SYNC_MAY_NOT_RETURN;
+  };
+
+  auto scanRange = [&](BasicBlock::iterator B, BasicBlock::iterator E) {
+    for (auto It = B; It != E; ++It)
+      Effect |= classifySyncEffect(&*It, TLI, SFI);
+  };
+
+  auto scanWholeBlock = [&](const BasicBlock *BB) {
+    noteTermination(BB);
+    for (const Instruction &I : *BB)
+      Effect |= classifySyncEffect(&I, TLI, SFI);
+  };
+
+  // Walk forward from Seeds, staying inside Bound and never re-entering Stop,
+  // scanning each block in full.
+  auto scanCone = [&](const BasicBlock *From, const BasicBlock *Stop,
+                      const SmallPtrSetImpl<const BasicBlock *> *Bound) {
+    SmallPtrSet<const BasicBlock *, 32> Visited;
+    SmallVector<const BasicBlock *, 16> Worklist;
+    auto enqueue = [&](const BasicBlock *BB) {
+      if (BB != Stop && (!Bound || Bound->count(BB)) && Visited.insert(BB).second)
+        Worklist.push_back(BB);
+    };
+    for (const BasicBlock *Succ : successors(From))
+      enqueue(Succ);
+    while (!Worklist.empty()) {
+      const BasicBlock *BB = Worklist.pop_back_val();
+      scanWholeBlock(BB);
+      for (const BasicBlock *Succ : successors(BB))
+        enqueue(Succ);
+    }
+  };
+
+  BasicBlock *FirstBB = FirstInst->getParent();
+  BasicBlock *SecondBB = SecondInst->getParent();
+
+  if (FirstBB == SecondBB) {
+    noteTermination(FirstBB);
+    scanRange(std::next(FirstInst->getIterator()), SecondInst->getIterator());
+  } else {
+    noteTermination(FirstBB);
+    noteTermination(SecondBB);
+    // The suffix of the first block and the prefix of the second execute on
+    // every path between the two accesses.
+    scanRange(std::next(FirstInst->getIterator()), FirstBB->end());
+    scanRange(SecondBB->begin(), SecondInst->getIterator());
+
+    // Everything in between. Bounding the walk by the blocks that can actually
+    // reach SecondBB keeps a diverging branch -- one that never reaches the
+    // second access at all -- from vetoing the elimination.
+    scanCone(FirstBB, SecondBB, getReverseReachable(SecondBB));
+  }
+
+  // Consecutive dynamic executions of the access we are about to remove. When
+  // that access is on a cycle and its cover sits outside, the cover may run
+  // once while the removed access runs many times; iterations after the first
+  // are only covered if the path from the access back to itself is clear too.
+  // Without this, a mutex released in a loop latch went unnoticed.
+  BasicBlock *RemovedBB = RemovedInst->getParent();
+  const SmallPtrSetImpl<const BasicBlock *> *ReachesRemoved =
+      getReverseReachable(RemovedBB);
+  const bool OnCycle = llvm::any_of(successors(RemovedBB),
+                                    [&](const BasicBlock *Succ) {
+                                      return ReachesRemoved->count(Succ);
+                                    });
+  if (OnCycle) {
+    noteTermination(RemovedBB);
+    for (const Instruction &I : *RemovedBB)
+      if (&I != RemovedInst)
+        Effect |= classifySyncEffect(&I, TLI, SFI);
+    scanCone(RemovedBB, RemovedBB, ReachesRemoved);
+  }
+
+  return Effect;
+}
+
+template <bool IsPostDom>
+void ThreadSanitizer::eliminateInstrByPrePostDominance(
+    SmallVectorImpl<InstructionInfo> &AllInstr,
+    const DominatorTreeBase<BasicBlock, IsPostDom> *DTBase, AAResults *AA,
+    const TargetLibraryInfo &TLI, const LoopInfo *LI, ScalarEvolution *SE,
+    const DominatorTree *DT) {
+  LLVM_DEBUG(dbgs() << "\n=== Starting " << (IsPostDom ? "post-" : "")
+                    << "dominance-based analysis ===\n");
+  assert(DTBase && "(Post)DominationTree must be provided");
+  assert((!IsPostDom || DT) && "post-dominance also needs the dominator tree");
+  if (AllInstr.empty())
+    return;
+
+  const DenseMap<Instruction *, size_t> InstToIndexInAll =
+      createInstrIndexMap(AllInstr);
+
+  SmallVector<bool, 16> ToRemove(AllInstr.size(), false);
+
+  // Coverage composes: if A covers B and B covers C, then A covers C, because
+  // every path from A to C runs through B and both halves are clear. So an
+  // access that has itself been eliminated may still stand in for a later one,
+  // and we no longer lose eliminations to the order in which candidates happen
+  // to be visited. Tracking the surviving root of each chain is what keeps two
+  // accesses from covering each other into oblivion.
+  SmallVector<size_t, 16> CoverRoot(AllInstr.size());
+  for (size_t i = 0; i < AllInstr.size(); ++i)
+    CoverRoot[i] = i;
+  auto findRoot = [&CoverRoot](size_t I) {
+    while (CoverRoot[I] != I) {
+      CoverRoot[I] = CoverRoot[CoverRoot[I]];
+      I = CoverRoot[I];
+    }
+    return I;
+  };
+
+  auto isVolatileAccess = [](const Instruction *I) {
+    if (const auto *L = dyn_cast<LoadInst>(I))
+      return L->isVolatile();
+    if (const auto *S = dyn_cast<StoreInst>(I))
+      return S->isVolatile();
+    return false;
+  };
+
+  // Look for an instrumented access that (post-)dominates AllInstr[I] and
+  // covers it. Returns the index of that access, if there is one.
+  auto findCover = [&](size_t I) -> std::optional<size_t> {
+    const InstructionInfo &CurrII = AllInstr[I];
+    Instruction *CurrInst = CurrII.Inst;
+    const BasicBlock *CurrBB = CurrInst->getParent();
+
+    DomTreeNode *CurrDTNode = DTBase->getNode(const_cast<BasicBlock *>(CurrBB));
+    if (!CurrDTNode)
+      return std::nullopt;
+
+    for (DomTreeNode *Node = CurrDTNode; Node && Node->getBlock();
+         Node = Node->getIDom()) {
+      BasicBlock *DomBB = Node->getBlock();
+
+      // Within the access's own block, only instructions on the correct side
+      // of it are candidates.
+      auto StartIt = DomBB->begin();
+      auto EndIt = DomBB->end();
+      if (CurrBB == DomBB) {
+        if (IsPostDom)
+          StartIt = CurrInst->getIterator();
+        else
+          EndIt = CurrInst->getIterator();
+      }
+
+      for (auto InstIt = StartIt; InstIt != EndIt; ++InstIt) {
+        Instruction *DomInst = &*InstIt;
+        if (DomInst == CurrInst)
+          continue;
+
+        const auto It = InstToIndexInAll.find(DomInst);
+        if (It == InstToIndexInAll.end())
+          continue; // not an instrumented access
+        const size_t DomIndex = It->second;
+        if (findRoot(DomIndex) == I)
+          continue; // would make the access cover itself
+
+        const InstructionInfo &DomII = AllInstr[DomIndex];
+
+        // With -tsan-distinguish-volatile the two emit different runtime
+        // calls, so one cannot stand in for the other.
+        if (ClDistinguishVolatile &&
+            (isVolatileAccess(DomInst) || isVolatileAccess(CurrInst)))
+          continue;
+
+        // __tsan_vptr_update checks only when the stored value differs from
+        // what memory already holds, so a vtable-pointer store may check
+        // nothing at all and cannot stand in for another access.
+        if (isa<StoreInst>(DomInst) && isVtableAccess(DomInst))
+          continue;
+
+        // Condition (2): same location, and the cover is at least as wide.
+        if (!locationCovers(DomInst, CurrInst, AA))
+          continue;
+
+        // Condition (3): a write covers a later read or write; a read covers
+        // only a read, since a write may race with a remote read that the
+        // covering read would not flag.
+        if (!DomII.isWriteOperation() && CurrII.isWriteOperation())
+          continue;
+
+        // Condition (4): no synchronization on any path between them.
+        Instruction *FirstInst = IsPostDom ? CurrInst : DomInst;
+        Instruction *SecondInst = IsPostDom ? DomInst : CurrInst;
+        const unsigned Effect =
+            scanPaths(FirstInst, SecondInst, CurrInst, TLI, LI, SE,
+                      /*NeedTermination=*/IsPostDom);
+        if (Effect & (IsPostDom ? SYNC_BLOCKS_POSTDOM : SYNC_BLOCKS_DOM))
+          continue;
+        // If the cover was itself removed, the access that will actually
+        // stay is the root of its chain. Location, width, kind and the
+        // (post-)dominance relation compose transitively; the path
+        // condition is re-checked against the root so that nothing rests
+        // on the composition of two clean segments alone.
+        if (const size_t Root = findRoot(DomIndex); Root != DomIndex) {
+          Instruction *RootInst = AllInstr[Root].Inst;
+          const unsigned RootEffect = scanPaths(
+              IsPostDom ? CurrInst : RootInst, IsPostDom ? RootInst : CurrInst,
+              CurrInst, TLI, LI, SE, /*NeedTermination=*/IsPostDom);
+          if (RootEffect & (IsPostDom ? SYNC_BLOCKS_POSTDOM : SYNC_BLOCKS_DOM))
+            continue;
+        }
+
+        // Condition (5), post-dominance only: condition (2) compares the two
+        // pointers as if evaluated together, but the cover runs later, and a
+        // loop between them can give the same SSA pointer a new value. (Under
+        // dominance this cannot happen: redefining a value between the cover
+        // and the removed access would mean reaching the latter around the
+        // former.) Covers composed through a removed access need nothing more:
+        // each link was checked when it was made.
+        if (IsPostDom && !sameInstanceAtCover(CurrInst, DomInst, *DT))
+          continue;
+
+        LLVM_DEBUG(dbgs() << "TSAN: Omitting instrumentation for " << *CurrInst
+                          << " (covered by " << *DomInst << ")\n");
+        return DomIndex;
+      }
+    }
+    return std::nullopt;
+  };
+
+  unsigned RemovedCount = 0;
+  for (size_t i = 0; i < AllInstr.size(); ++i) {
+    if (ToRemove[i])
+      continue;
+    if (const std::optional<size_t> Cover = findCover(i)) {
+      ToRemove[i] = true;
+      CoverRoot[i] = findRoot(*Cover);
+      ++RemovedCount;
+    }
+  }
+
+  if (RemovedCount == 0)
+    return;
+
+  SmallVector<InstructionInfo, 8> NewAllInstr;
+  NewAllInstr.reserve(AllInstr.size() - RemovedCount);
+  for (size_t k = 0; k < AllInstr.size(); ++k)
+    if (!ToRemove[k])
+      NewAllInstr.push_back(AllInstr[k]);
+  AllInstr.swap(NewAllInstr);
+
+  if (IsPostDom)
+    NumOmittedByPostDominance += RemovedCount;
+  else
+    NumOmittedByDominance += RemovedCount;
+
+  LLVM_DEBUG(dbgs() << "=== " << (IsPostDom ? "Post-dominance" : "Dominance")
+                    << " removed " << RemovedCount << " accesses ===\n");
 }
 
 void ThreadSanitizer::InsertRuntimeIgnores(Function &F) {
@@ -1349,17 +2157,25 @@ void ThreadSanitizer::InsertRuntimeIgnores(Function &F) {
 
 bool ThreadSanitizer::sanitizeFunction(
     Function &F, const TargetLibraryInfo &TLI,
-    const std::optional<EscapeAnalysisInfo> &EAI,
-    std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal,
-    std::optional<LockOwnershipInfo *> LOI,
-    std::optional<SingleThreadedInfo *> STI, DominatorTree *DT,
-    PostDominatorTree *PDT, AAResults *AA, LoopInfo *LI, AssumptionCache *AC) {
+    const EscapeAnalysisInfo *EAI,
+    EscapeAnalysisGlobalInfo *EAIGlobal,
+    LockOwnershipInfo *LOI,
+    SingleThreadedInfo *STI, DominatorTree *DT,
+    PostDominatorTree *PDT, AAResults *AA, LoopInfo *LI, AssumptionCache *AC,
+    ScalarEvolution *SE, const SyncFreeInfo *SyncFree) {
   LLVM_DEBUG(dbgs() << "\n%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%"
                        "%%%%%%%%%%%%%%%%%\n"
     "%%%%%%%%%%%%%%%%%%%% Func " << F.getName() << "\t%%%%%%%%%%%%%%%%%%%%%%\n"
     "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%\n");
   M = F.getParent();
+  SFI = SyncFree;
+  CurLOI = LOI;
   Func = &F;
+  RevReachCache.clear();
+  IrreducibleCache.reset();
+  Cycles.reset();
+  MTCondLeader.clear();
+  MTCondValue.clear();
 
   // This is required to prevent instrumenting call to __tsan_init from within
   // the module constructor.
@@ -1376,16 +2192,17 @@ bool ThreadSanitizer::sanitizeFunction(
   if (F.hasFnAttribute(Attribute::DisableSanitizerInstrumentation))
     return false;
 
-  // 0. Skip instrumentation for functions that are proven to be single-threaded
-  if (ClUseSingleThreadedAnalysis) {
-    assert(STI.has_value());
-    if (STI.value()->isSingleThreaded(&F)) {
-      LLVM_DEBUG(
-          dbgs() << "Function is single-threaded, skipping instrumentation: "
-                 << F.getName() << "\n");
-      return false;
-    }
-  }
+  // Single-threaded functions are handled per access in
+  // chooseInstructionsToInstrument, which suppresses exactly the memory-access
+  // instrumentation and nothing else.
+  //
+  // Returning here instead, as this used to, also suppressed
+  // __tsan_func_entry/__tsan_func_exit, the atomics and the intercepted calls.
+  // Losing the shadow-stack calls truncates the stack of every report that
+  // passes through such a function -- including reports raised by the
+  // interceptors, which have nothing to do with what the analysis proved.
+  // longjmp3, longjmp4 and suppressions_mutex all still produced their
+  // "destroy of a locked mutex" warning and failed on the frames underneath it.
 
   initialize(*F.getParent(), TLI);
   SmallVector<InstructionInfo, 8> AllLoadsAndStores;
@@ -1476,13 +2293,17 @@ bool ThreadSanitizer::sanitizeFunction(
   }
 
   if (ClUseDominanceAnalysis) {
-    eliminateInstrByPrePostDominance(AllLoadsAndStores, DT, AA, TLI, LI);
-    eliminateInstrByPrePostDominance(AllLoadsAndStores, PDT, AA, TLI, LI);
+    eliminateInstrByPrePostDominance(AllLoadsAndStores, DT, AA, TLI, LI, SE,
+                                     DT);
+    eliminateInstrByPrePostDominance(AllLoadsAndStores, PDT, AA, TLI, LI, SE,
+                                     DT);
   } else {
     if (ClUseDominanceAnalysisDom)
-      eliminateInstrByPrePostDominance(AllLoadsAndStores, DT, AA, TLI, LI);
+      eliminateInstrByPrePostDominance(AllLoadsAndStores, DT, AA, TLI, LI, SE,
+                                       DT);
     if (ClUseDominanceAnalysisPostDom)
-      eliminateInstrByPrePostDominance(AllLoadsAndStores, PDT, AA, TLI, LI);
+      eliminateInstrByPrePostDominance(AllLoadsAndStores, PDT, AA, TLI, LI, SE,
+                                       DT);
   }
 
   //////////////////////////////////////////////////////////////////////////////
@@ -1511,6 +2332,40 @@ bool ThreadSanitizer::sanitizeFunction(
   for (CallInst *CI: InterceptedCalls)
     Res |= instrumentInterceptedCalls(CI, TLI, EAIGlobal);
 
+  if (ClInstrumentMemoryAccesses && SanitizeFunction &&
+      ClTsanUseActiveThreadCountFastPath) {
+    // Program order, so each run's leader is instrumented first, and the
+    // grouping itself: a run ends at a call and at a block boundary.
+    DenseMap<const Instruction *, unsigned> ProgIdx;
+    unsigned Idx = 0;
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB)
+        ProgIdx[&I] = Idx++;
+    llvm::stable_sort(AllLoadsAndStores,
+                      [&ProgIdx](const InstructionInfo &A,
+                                 const InstructionInfo &B) {
+                        return ProgIdx.lookup(A.Inst) < ProgIdx.lookup(B.Inst);
+                      });
+
+    SmallPtrSet<const Instruction *, 16> Instrumented;
+    for (const auto &II : AllLoadsAndStores)
+      Instrumented.insert(II.Inst);
+    for (BasicBlock &BB : F) {
+      Instruction *Leader = nullptr;
+      for (Instruction &I : BB) {
+        if (isa<CallBase>(&I)) {
+          Leader = nullptr; // a call may create or join a thread
+          continue;
+        }
+        if (!Instrumented.contains(&I))
+          continue;
+        if (!Leader)
+          Leader = &I;
+        MTCondLeader[&I] = Leader;
+      }
+    }
+  }
+
   // Instrument memory accesses only if we want to report bugs in the function.
   if (ClInstrumentMemoryAccesses && SanitizeFunction)
     for (const auto &II : AllLoadsAndStores) {
@@ -1531,7 +2386,10 @@ bool ThreadSanitizer::sanitizeFunction(
   }
 
   // Instrument function entry/exit points if there were instrumented accesses.
-  if ((Res || HasCalls) && ClInstrumentFuncEntryExit) {
+  const bool SkipEntryExit =
+      ClStcSkipFuncEntryExit && ClUseSingleThreadedAnalysis &&
+      (STI != nullptr) && STI->isSingleThreaded(&F);
+  if ((Res || HasCalls) && ClInstrumentFuncEntryExit && !SkipEntryExit) {
     InstrumentationIRBuilder IRB(F.getEntryBlock().getFirstNonPHI());
     Value *ReturnAddress = IRB.CreateCall(
         Intrinsic::getDeclaration(F.getParent(), Intrinsic::returnaddress),
@@ -1638,13 +2496,32 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
   }
 
   if (ClTsanUseActiveThreadCountFastPath) {
-    // Fast-path: if there's only one active thread, skip calling into TSan.
-    Value *DoCheck = checkActiveThreadCount(IRB, *II.Inst->getModule());
-    Instruction *InsertPt = II.Inst;
+    // Fast path: skip the call into TSan while the program has one thread.
+    //
+    // The counter is one global word shared by every thread, so loading it
+    // before every access puts every thread on the same cache line for the
+    // whole run. The load is therefore shared across a run of accesses that
+    // cannot observe the count change: only a call can create or join a
+    // thread, so within a call-free run the value is fixed. Runs are computed
+    // before any splitting, and the leader's condition dominates the rest of
+    // its run because a split leaves the tail dominated by the block the
+    // condition was computed in.
+    const auto LeaderIt = MTCondLeader.find(II.Inst);
+    Instruction *Leader = LeaderIt != MTCondLeader.end() ? LeaderIt->second
+                                                         : II.Inst;
+    Value *DoCheck = nullptr;
+    if (const auto It = MTCondValue.find(Leader); It != MTCondValue.end())
+      DoCheck = It->second;
+    else {
+      DoCheck = checkActiveThreadCount(IRB, *II.Inst->getModule());
+      MTCondValue[Leader] = DoCheck;
+    }
+
     Instruction *ThenTerm = nullptr;
     Instruction *ElseTerm = nullptr;
-    SplitBlockAndInsertIfThenElse(DoCheck, InsertPt, &ThenTerm, &ElseTerm);
+    SplitBlockAndInsertIfThenElse(DoCheck, II.Inst, &ThenTerm, &ElseTerm);
     IRB.SetInsertPoint(ThenTerm);
+    NumGuardedByThreadCount++;
   }
   IRB.CreateCall(OnAccessFunc, Addr);
 
@@ -1674,41 +2551,66 @@ static ConstantInt *createOrdering(IRBuilder<> *IRB, AtomicOrdering ord) {
 
 void ThreadSanitizer::disableInterceptorForInstr(
     Instruction *I, InstrumentationIRBuilder &IRB) {
-  // Disable interceptors for this call
+  // Save and restore rather than forcing the flag back on afterwards: the
+  // guarded call may sit inside a region where interceptors were already
+  // disabled, and storing true would re-arm them early.
+  Value *Saved = IRB.CreateLoad(IRB.getInt1Ty(), InterceptorEnabled,
+                                "tsan.interceptors.saved");
   IRB.CreateStore(IRB.getInt1(false), InterceptorEnabled);
-  // After MemsetFn, set the InterceptorEnabled back to true
   IRB.SetInsertPoint(++BasicBlock::iterator(I));
-  IRB.CreateStore(IRB.getInt1(true), InterceptorEnabled);
+  IRB.CreateStore(Saved, InterceptorEnabled);
 }
 
+/// Whether the interceptor for a memory or string call on \p Ptr must stay
+/// on. The same rule as for an ordinary access under the sound
+/// flow-sensitive escape analysis: the object may not have escaped on any
+/// path to here, and every escape reachable afterwards must be release-like
+/// (thread creation, a store to a lock-protected global, an acquire-only
+/// atomic publication) -- a memcpy into a local that is later handed to an
+/// opaque call is exactly the case the runtime must see.
 static bool
 isPointerEscaped(Value *Ptr, Instruction *I, const TargetLibraryInfo &TLI,
-                 std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal) {
-  if (EAIGlobal.has_value()) {
-    EscReasonTy EscReason;
-    return EAIGlobal.value()->isEscapedUndrlObjOrPointee(
-        Ptr, TLI, I->getParent(), EscReason);
-  }
-  return true;
+                 EscapeAnalysisGlobalInfo *EAIGlobal, LockOwnershipInfo *LOI) {
+  if (!EAIGlobal)
+    return true;
+  EscReasonTy EscReason;
+  if (EAIGlobal->isEscapedUndrlObjOrPointee(Ptr, TLI, I->getParent(),
+                                            EscReason))
+    return true;
+  EscReasonTy AnywhereReason;
+  if (!EAIGlobal->isEscapedUndrlObjOrPointeeAnywhere(Ptr, TLI, I->getFunction(),
+                                                     AnywhereReason))
+    return false;
+  const LaterEscapes LE = collectLaterEscapes(I, Ptr, TLI, LOI);
+  const bool Volatile =
+      (AnywhereReason & EscReasonTy(EscapeAnalysisInfo::VOLATILE)).any();
+  return LE.ArgObject || Volatile || !LE.allReleaseLike();
 }
 
 bool ThreadSanitizer::instrumentInterceptedCalls(
     CallInst *CI, const TargetLibraryInfo &TLI,
-    std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal) {
+    EscapeAnalysisGlobalInfo *EAIGlobal) {
   // Check which intercepted function is being called
   // LLVM_DEBUG(dbgs() << "Check " << *CI << "\n");
 
   Function *Callee = CI->getCalledFunction();
+  // The toggle clears InterceptorEnabled before the call and restores it in
+  // the instruction after. A call that unwinds never reaches that
+  // instruction and leaves the thread's interceptors off for good, losing
+  // every later intercepted access; only a call that cannot unwind may be
+  // guarded.
+  if (!CI->doesNotThrow())
+    return true;
   bool ArePointersEscaped = true;
 
   // Check if pointers passed to the function escape
   if (Callee->getName() == "strcmp" || Callee->getName() == "memchr") {
-    if (!isPointerEscaped(CI->getArgOperand(0), CI, TLI, EAIGlobal) &&
-        !isPointerEscaped(CI->getArgOperand(1), CI, TLI, EAIGlobal)) {
+    if (!isPointerEscaped(CI->getArgOperand(0), CI, TLI, EAIGlobal, CurLOI) &&
+        !isPointerEscaped(CI->getArgOperand(1), CI, TLI, EAIGlobal, CurLOI)) {
       ArePointersEscaped = false;
     }
   } else if (Callee->getName() == "strlen") {
-    if (!isPointerEscaped(CI->getArgOperand(0), CI, TLI, EAIGlobal))
+    if (!isPointerEscaped(CI->getArgOperand(0), CI, TLI, EAIGlobal, CurLOI))
       ArePointersEscaped = false;
   }
 
@@ -1717,7 +2619,8 @@ bool ThreadSanitizer::instrumentInterceptedCalls(
     LLVM_DEBUG(dbgs() << "Call does not escape any pointers\n");
     InstrumentationIRBuilder IRB(CI);
     disableInterceptorForInstr(CI, IRB);
-    return false;
+    NumMemIntrinsicsInterceptorSkipped++;
+    return true;
   }
   return true;
 }
@@ -1731,7 +2634,7 @@ bool ThreadSanitizer::instrumentInterceptedCalls(
 // we will need to call e.g. __tsan_memset to avoid the intrinsics.
 bool ThreadSanitizer::instrumentMemIntrinsic(
     Instruction *I, const TargetLibraryInfo &TLI,
-    std::optional<EscapeAnalysisGlobalInfo *> EAIGlobal) {
+    EscapeAnalysisGlobalInfo *EAIGlobal) {
   InstrumentationIRBuilder IRB(I);
   LLVM_DEBUG(dbgs() << "Instrumenting MemIntrinsic: " << *I << "\n");
 
@@ -1741,10 +2644,12 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
     Value *Cast2 = IRB.CreateIntCast(M->getArgOperand(2), IntptrTy, false);
 
     // Check if pointer is not escape
-    if (!isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal)) {
+    if (!isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI)) {
       LLVM_DEBUG(dbgs() << "MemIntrinsic does not escape any pointers\n");
       disableInterceptorForInstr(I, IRB);
-      return false;
+      NumMemIntrinsicsInterceptorSkipped++;
+      // The toggle is IR the pass added; report it as such.
+      return true;
     }
     LLVM_DEBUG(dbgs() << "MemIntrinsic escapes pointers\n");
 
@@ -1754,41 +2659,21 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
          Cast1,
          Cast2});
     I->eraseFromParent();
+    // The intrinsic was replaced by an intercepted call, so the function does
+    // now carry instrumentation. Reporting false here left functions whose
+    // only instrumentation was a memory intrinsic without
+    // __tsan_func_entry/__tsan_func_exit, dropping their frame from every race
+    // report raised inside the interceptor.
+    return true;
   } else if (MemTransferInst *M = dyn_cast<MemTransferInst>(I)) {
-    // Not clear why, but the test signal_thread_sigctx_race.cpp fails if
-    // we don't instrument memcpy. So this version works:
-    // define internal noundef i32 @_ZL9do_selectv()
-    //   ...
-    //   %tvs = alloca %struct.timeval, align 8
-    //   ...
-    //   %1 = call ptr @__tsan_memcpy(ptr %tvs,
-    //                                ptr @__const._ZL9do_selectv.tvs, i64 16)
-    //
-    // but this one doesn't work
-    // call void @llvm.memcpy.p0.p0.i64(ptr align 8 %tvs,
-    //                                  ptr align 8 @__const._ZL9do_selectv.tvs,
-    //                                  i64 16, i1 false)
-
-    // Check if the first argument of M is '%tvs = alloca %struct.timeval'
-    bool TimevalCaseFlag = false;
-    if (const auto *Alloca = dyn_cast<AllocaInst>(M->getArgOperand(0))) {
-      if (Alloca->getAllocatedType()->isStructTy()) {
-        if (const auto *Struct = cast<StructType>(Alloca->getAllocatedType());
-            Struct->hasName() && (Struct->getName() == "struct.timeval")) {
-          LLVM_DEBUG(dbgs()
-                     << "First argument is an allocation of struct.timeval\n");
-          TimevalCaseFlag = true;
-        }
-      }
-    }
-
-    //
+ 
     // Check if pointers are not escape
-    if (!TimevalCaseFlag &&
-        !isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal) &&
-        !isPointerEscaped(M->getArgOperand(1), I, TLI, EAIGlobal)) {
+    if (!isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI) &&
+        !isPointerEscaped(M->getArgOperand(1), I, TLI, EAIGlobal, CurLOI)) {
       disableInterceptorForInstr(I, IRB);
-      return false;
+      NumMemIntrinsicsInterceptorSkipped++;
+      // The toggle is IR the pass added; report it as such.
+      return true;
     }
 
     IRB.CreateCall(
@@ -1797,6 +2682,7 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
          M->getArgOperand(1),
          IRB.CreateIntCast(M->getArgOperand(2), IntptrTy, false)});
     I->eraseFromParent();
+    return true;
   }
   return false;
 }
@@ -1940,9 +2826,18 @@ SyncFreeInfo::SyncFreeInfo(Module &M_, CallGraph &CG_,
                     << "=== Starting sync-free analysis ===\n"
                     << "Module: " << M.getName() << "\n";);
 
-  // Initialize all functions as not dangerous
+  // A function we have a body for starts out assumed sync-free and is proven
+  // dangerous below. A declaration has no body to prove anything from: it is
+  // defined in another translation unit and may lock, unlock or spawn threads,
+  // so it stays dangerous. Initializing declarations to false made every call
+  // to an invisible external function look synchronization-free, which let
+  // dominance elimination remove instrumentation across it.
+  // Pessimistic until an SCC is proven: a lookup of a function whose SCC has
+  // not been processed reads as "synchronizes". Bottom-up SCC order means
+  // callees are settled before callers, so only a cycle sees the optimistic
+  // per-SCC reset below, which is the standard SCC fixpoint.
   for (const Function &F : M)
-    IsFuncDangerousGlobal[&F] = false;
+    IsFuncDangerousGlobal[&F] = true;
 
   // Analyze strongly connected components (SCCs) of the call graph in reverse
   // topological order. This ensures we process callees before their callers:
@@ -1980,10 +2875,13 @@ SyncFreeInfo::SyncFreeInfo(Module &M_, CallGraph &CG_,
       for (const Instruction &I : instructions(F)) {
         LLVM_DEBUG(dbgs() << "Checking instruction: " << I << "\n");
         // Check if it's a call, and we already know the status of the callee
-        if (const CallInst *CI = dyn_cast<CallInst>(&I)) {
-          if (const Function *Callee = CI->getCalledFunction()) {
-            // First check in FuncsInSSCMap (current SCC)
-            if (std::any_of(CurrentSCC.begin(), CurrentSCC.end(),
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          if (const Function *Callee = CB->getCalledFunction()) {
+            // First check in FuncsInSSCMap (current SCC). A member the linker
+            // may replace is not skipped: its body here need not be what
+            // runs, and isInstrDangerous below says so (shapes 40 and 44).
+            if (!Callee->isInterposable() &&
+                std::any_of(CurrentSCC.begin(), CurrentSCC.end(),
                             [&Callee](const CallGraphNode *CGN) {
                               return CGN->getFunction() == Callee;
                             }))
@@ -1999,12 +2897,34 @@ SyncFreeInfo::SyncFreeInfo(Module &M_, CallGraph &CG_,
         }
 
         if (ThreadSanitizer::isInstrDangerous(
-                &I, AM.getResult<TargetLibraryAnalysis>(*F))) {
+                &I, AM.getResult<TargetLibraryAnalysis>(*F), this)) {
           AnySCCFuncDangerous = true;
           break;
         }
       }
     }
+
+    // Whether a body the linker may replace is reachable from this SCC
+    // through direct calls -- a member itself, or a callee's body or what it
+    // reaches. Calls into the SCC are covered by the members.
+    bool ReachesReplaceable = false;
+    for (const CallGraphNode *CGNode : CurrentSCC) {
+      const Function *F = CGNode->getFunction();
+      if (!F || F->isDeclaration())
+        continue;
+      ReachesReplaceable |= F->isInterposable();
+      for (const Instruction &I : instructions(F))
+        if (const auto *CB = dyn_cast<CallBase>(&I))
+          if (const Function *Callee = CB->getCalledFunction();
+              Callee && !Callee->isDeclaration())
+            ReachesReplaceable |= Callee->isInterposable() ||
+                                  mayReachReplaceableBody(Callee);
+    }
+    if (ReachesReplaceable)
+      for (const CallGraphNode *CGNode : CurrentSCC)
+        if (const Function *F = CGNode->getFunction();
+            F && !F->isDeclaration())
+          ReachesReplaceableBody.insert(F);
 
     // If any function in SCC is dangerous, mark all functions in SCC as
     // dangerous
@@ -2031,9 +2951,10 @@ SyncFreeInfo::SyncFreeInfo(Module &M_, CallGraph &CG_,
 }
 
 void SyncFreeInfo::findFunsContainsLoops() {
-  // Initialize all functions as not dangerous
+  // As above: without a body we cannot claim the function terminates, so treat
+  // a declaration as if it looped.
   for (const Function &F : M)
-    IsFuncContainsLoops[&F] = false;
+    IsFuncContainsLoops[&F] = true;
 
   // Analyze strongly connected components (SCCs) of the call graph in reverse
   // topological order. This ensures we process callees before their callers:
@@ -2056,8 +2977,14 @@ void SyncFreeInfo::findFunsContainsLoops() {
     // dangerous instruction.
     // do {
     // IsFuncDangerousSCCOld = IsFuncDangerousGlobal;
-    bool AnySCCFuncContainsLoop = false;
+    //
+    // A cycle in the call graph is recursion, which need not end any more
+    // than a loop need -- with tail calls it does not even run out of stack.
+    // That is why calls within the SCC are not looked at below.
+    bool AnySCCFuncContainsLoop = SCCI.hasCycle();
     for (const CallGraphNode *CGNode : CurrentSCC) {
+      if (AnySCCFuncContainsLoop)
+        break;
       Function *F = CGNode->getFunction();
       if (!F || F->isDeclaration())
         continue;
@@ -2069,28 +2996,45 @@ void SyncFreeInfo::findFunsContainsLoops() {
           It != IsFuncContainsLoops.end() && It->second)
         continue;
 
+      // LoopInfo describes natural loops only. A cycle with more than one
+      // entry is invisible to it, and nothing here can tell whether it ends
+      // (the callee's side of what scanPaths checks for its own function).
+      ReversePostOrderTraversal<const Function *> RPOT(F);
+      if (!LI.empty() || containsIrreducibleCFG<const BasicBlock *>(RPOT, LI)) {
+        AnySCCFuncContainsLoop = true;
+        break;
+      }
+
       for (const Instruction &I : instructions(F)) {
         LLVM_DEBUG(dbgs() << "Checking instruction: " << I << "\n");
-        // Check if it's a call, and we already know the status of the callee
-        if (const CallInst *CI = dyn_cast<CallInst>(&I)) {
-          if (const Function *Callee = CI->getCalledFunction()) {
-            // First check in FuncsInSSCMap (current SCC)
-            if (std::any_of(CurrentSCC.begin(), CurrentSCC.end(),
-                            [&Callee](const CallGraphNode *CGN) {
-                              return CGN->getFunction() == Callee;
-                            }))
-              continue;
-
-            // If not in the current SCC, check global IsFuncDangerousMap
-            if (const auto It = IsFuncContainsLoops.find(Callee);
-                It != IsFuncContainsLoops.end() && It->second) {
-              AnySCCFuncContainsLoop = true;
-              break;
-            }
-          }
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        // A call through a pointer, or into inline assembly, may reach code
+        // that never returns.
+        const Function *Callee = CB->getCalledFunction();
+        if (!Callee) {
+          AnySCCFuncContainsLoop = true;
+          break;
         }
 
-        if (LI.getLoopFor(I.getParent()) != nullptr) {
+        // Nor does a definition the linker may replace say how the code that
+        // runs behaves (shape 40).
+        if (!Callee->isDeclaration() && Callee->isInterposable()) {
+          AnySCCFuncContainsLoop = true;
+          break;
+        }
+
+        // Recursion was settled above.
+        if (std::any_of(CurrentSCC.begin(), CurrentSCC.end(),
+                        [&Callee](const CallGraphNode *CGN) {
+                          return CGN->getFunction() == Callee;
+                        }))
+          continue;
+
+        // If not in the current SCC, check global IsFuncDangerousMap
+        if (const auto It = IsFuncContainsLoops.find(Callee);
+            It != IsFuncContainsLoops.end() && It->second) {
           AnySCCFuncContainsLoop = true;
           break;
         }

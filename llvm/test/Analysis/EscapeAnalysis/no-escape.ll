@@ -1,4 +1,9 @@
-; RUN: opt < %s -passes='print<escape-analysis>' -disable-output 2>&1 | FileCheck %s
+; The integer-copy closure (-tsan-ea-integer-copies-escape, on by default) also
+; escapes memory whose loaded integers are passed to a call, returned or
+; stored. This test's controls do that with plain data, and it checks another
+; rule, so it runs with the closure off; the closure has its own test
+; (escape-loaded-contents.ll).
+; RUN: opt < %s -passes='print<escape-analysis>' -tsan-ea-integer-copies-escape=false -disable-output 2>&1 | FileCheck %s
 
 @global_ptr = dso_local global ptr null, align 8
 

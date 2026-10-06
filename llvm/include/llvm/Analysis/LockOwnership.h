@@ -42,7 +42,6 @@ class LockOwnershipInfo {
 public:
   explicit LockOwnershipInfo(CallGraph &CG_, Module &M,
                              SingleThreadedInfo &STI);
-  explicit LockOwnershipInfo(Module &MM) : M(MM) { readSummary(); };
 
   void print(raw_ostream &O) const;
 
@@ -63,6 +62,10 @@ public:
   bool isProtectedGV(const GlobalVariable *GV) const {
     return ProtectedGVs.contains(GV);
   }
+  /// True if some lock is known to be held at \p I.
+  bool isUnderAnyLock(const Instruction *I) const {
+    return !getLocksProtecting(I).empty();
+  }
 
 private:
   Module &M;
@@ -74,8 +77,31 @@ private:
 
   // List of GVs protected by at least one lock
   SmallPtrSet<const GlobalVariable *, 8> ProtectedGVs;
+  /// Whole-program verdicts for externally visible variables, overlaid on
+  /// the per-unit result. Returns whether a summary was loaded.
+  bool loadSummary();
+  bool SummaryLoaded = false;
 
   bool isLockFunc(const Function *F) const { return LockFuncs.contains(F); }
+
+  /// True for an acquisition in shared mode. A reader lock serialises against
+  /// writers but not against other readers, so it does not make an access to
+  /// the object it guards safe: two threads can hold it at once and one of
+  /// them can still write. Counting it as protection lost exactly those races
+  /// -- see compiler-rt/test/tsan/write_in_reader_lock.cpp, whose whole
+  /// subject is a write performed under a reader lock.
+  static bool isSharedLockFunc(const Function *F);
+
+  /// True for a conditional acquisition. A try-lock returns whether it
+  /// succeeded, so on the failure path the lock is *not* held -- which is
+  /// exactly the path compiler-rt/test/tsan/custom_mutex1.cpp exercises.
+  /// Recording it as an acquisition made every access after a failed try-lock
+  /// look protected.
+  static bool isTryLockFunc(const Function *F);
+
+  /// True for the __tsan_mutex_* annotation family, whose effect depends on
+  /// flag arguments rather than on which function was called.
+  static bool isAnnotationFunc(const Function *F);
 
   bool isUnLockFunc(const Function *F) const { return UnlockFuncs.contains(F); }
 
@@ -90,6 +116,41 @@ private:
     LockStateTy ExitState;
   };
   SmallDenseMap<const Function *, FuncStateTy> FuncStates;
+
+  /// What a call may release. Computed syntactically over the call graph
+  /// before the dataflow runs, because the dataflow analyses each callee from
+  /// an empty state and so never sees it release a lock its caller holds.
+  struct ReleaseSummaryTy {
+    /// Locks it, or anything it calls, unlocks by identity.
+    SmallPtrSet<const Value *, 4> MayRelease;
+    /// It unlocks a mutex whose identity is unknown: may be any lock held.
+    bool MayReleaseUnknown = false;
+    /// It reaches a call whose effect on locks is unknown (indirect, or a
+    /// declaration that is not a transparent library function).
+    bool CallsOpaque = false;
+  };
+  DenseMap<const Function *, ReleaseSummaryTy> ReleaseSummaries;
+  /// Declarations a call to which cannot release anything: intrinsics, the
+  /// annotation family, and library functions that take no callback.
+  SmallPtrSet<const Function *, 16> TransparentDecls;
+  /// Locks released by some function an opaque call could call back into
+  /// (address taken or externally visible).
+  SmallPtrSet<const Value *, 8> ReleasedByCallbacks;
+  bool CallbackMayReleaseUnknown = false;
+  mutable DenseMap<const GlobalVariable *, bool> PrivateMutexCache;
+  /// The module's assembler text, top-level and inline, gathered on first use.
+  mutable std::optional<std::string> AsmText;
+  StringRef moduleAsmText() const;
+
+  void computeReleaseSummaries();
+  /// A private mutex is a local-linkage global every use of which is the
+  /// mutex operand of a lock, unlock, init, destroy or condition-wait call,
+  /// so nothing outside this module can touch it and nothing inside can
+  /// release it except through those calls.
+  bool isPrivateMutex(const Value *Lock) const;
+  void applyOpaqueCall(LockStateTy &State, const Instruction &I);
+  void applyCalleeReleases(LockStateTy &State, const Instruction &I,
+                           const ReleaseSummaryTy &RS);
 
   // Found lock/unlock pairs
   SmallDenseSet<std::pair<const Instruction *, const Instruction *>>
@@ -132,7 +193,6 @@ private:
   /// Returns the set of locks (mutexes) that are held when instruction I
   SmallPtrSet<const Value *, 4> getLocksProtecting(const Instruction *I) const;
 
-  void readSummary();
   void writeSummary() const;
 };
 

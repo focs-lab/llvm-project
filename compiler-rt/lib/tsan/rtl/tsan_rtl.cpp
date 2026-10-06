@@ -22,7 +22,9 @@
 #include "sanitizer_common/sanitizer_stackdepot.h"
 #include "sanitizer_common/sanitizer_symbolizer.h"
 #include "tsan_defs.h"
+#if TSAN_REX_FILTER
 #include "tsan_filter.h"
+#endif
 #include "tsan_interface.h"
 #include "tsan_mman.h"
 #include "tsan_platform.h"
@@ -429,6 +431,11 @@ ThreadState::ThreadState(Tid tid)
 #endif
   shadow_stack_pos = shadow_stack;
   shadow_stack_end = shadow_stack + kInitStackSize;
+#if TSAN_EVICTION_STATS
+  evict_total = 0;
+  evict_concurrent_foreign = 0;
+  evict_concurrent_foreign_plain = 0;
+#endif
 }
 
 #if !SANITIZER_GO
@@ -754,10 +761,45 @@ void Initialize(ThreadState *thr) {
     while (__tsan_resumed == 0) {}
   }
 
+#if TSAN_EVICTION_STATS
+  // Parse evict_watch: hex or decimal addresses joined by '+' (the flag
+  // parser reserves ',' and ':').
+  ctx->evict_watch_n = 0;
+  for (const char* p = flags()->evict_watch;
+       p && *p && ctx->evict_watch_n < Context::kEvictWatchMax;) {
+    // Hex (0x...) or decimal; internal_simple_strtoll is base 10 only.
+    const char* q = p;
+    uptr a = 0;
+    bool hex = false;
+    if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+      hex = true;
+      q += 2;
+    }
+    const char* start = q;
+    for (; *q; q++) {
+      const char c = *q;
+      int d;
+      if (c >= '0' && c <= '9')
+        d = c - '0';
+      else if (hex && c >= 'a' && c <= 'f')
+        d = c - 'a' + 10;
+      else if (hex && c >= 'A' && c <= 'F')
+        d = c - 'A' + 10;
+      else
+        break;
+      a = a * (hex ? 16 : 10) + d;
+    }
+    if (q == start)
+      break;
+    ctx->evict_watch_addr[ctx->evict_watch_n++] = a & ~(uptr)7;
+    p = (*q == '+') ? q + 1 : q;
+  }
+  ctx->evict_slow = ctx->evict_watch_n > 0 || flags()->trace_evictions;
+#endif
   OnInitialize();
-
-  // Initialize 'ReX' dynamic filter
+#if TSAN_REX_FILTER
   InitializeFilter();
+#endif
 }
 
 void MaybeSpawnBackgroundThread() {
@@ -773,6 +815,21 @@ void MaybeSpawnBackgroundThread() {
   }
 #endif
 }
+
+#if TSAN_EVICTION_STATS
+// Adds the eviction counters of a thread that is still running (its
+// ThreadState still exists) to the sums; finished threads already handed
+// theirs to Context in ThreadContext::OnFinished.
+static void SumLiveEvictionCounters(ThreadContextBase *tctx_base, void *arg) {
+  auto *tctx = static_cast<ThreadContext *>(tctx_base);
+  if (tctx->status != ThreadStatusRunning || !tctx->thr)
+    return;
+  u64 *sum = static_cast<u64 *>(arg);
+  sum[0] += tctx->thr->evict_total;
+  sum[1] += tctx->thr->evict_concurrent_foreign;
+  sum[2] += tctx->thr->evict_concurrent_foreign_plain;
+}
+#endif
 
 int Finalize(ThreadState *thr) {
   bool failed = false;
@@ -805,12 +862,45 @@ int Finalize(ThreadState *thr) {
 #endif
   }
 
+#if TSAN_EVICTION_STATS
+  if (flags()->print_evictions) {
+    // Finished threads handed their counts to ctx in OnFinished; the live
+    // ones (main included) still hold theirs. Both under the registry lock,
+    // so a thread cannot finish between the two reads. The live counters are
+    // read without synchronisation: aligned 8-byte loads, and this runtime
+    // is not itself instrumented.
+    u64 sum[3] = {atomic_load_relaxed(&ctx->evict_total),
+                  atomic_load_relaxed(&ctx->evict_concurrent_foreign),
+                  atomic_load_relaxed(&ctx->evict_concurrent_foreign_plain)};
+    {
+      ThreadRegistryLock l(&ctx->thread_registry);
+      ctx->thread_registry.RunCallbackForEachThreadLocked(
+          SumLiveEvictionCounters, sum);
+    }
+    Printf("ThreadSanitizer: shadow evictions total=%llu "
+           "concurrent_foreign=%llu concurrent_foreign_plain=%llu\n",
+           (unsigned long long)sum[0], (unsigned long long)sum[1],
+           (unsigned long long)sum[2]);
+    for (int i = 0; i < ctx->evict_watch_n; i++)
+      Printf("ThreadSanitizer: evictions at %p: total=%llu "
+             "concurrent_foreign=%llu concurrent_foreign_plain=%llu\n",
+             (void*)ctx->evict_watch_addr[i],
+             (unsigned long long)atomic_load_relaxed(&ctx->evict_watch_total[i]),
+             (unsigned long long)atomic_load_relaxed(
+                 &ctx->evict_watch_foreign[i]),
+             (unsigned long long)atomic_load_relaxed(
+                 &ctx->evict_watch_plain[i]));
+  }
+#endif
+
   if (common_flags()->print_suppressions)
     PrintMatchedSuppressions();
 
   failed = OnFinalize(failed);
 
+#if TSAN_REX_FILTER
   PrintFilterStats(thr);
+#endif
 
   return failed ? common_flags()->exitcode : 0;
 }

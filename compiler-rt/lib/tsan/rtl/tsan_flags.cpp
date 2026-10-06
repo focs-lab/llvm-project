@@ -77,6 +77,22 @@ void InitializeFlags(Flags *f, const char *env, const char *env_option_name) {
   FlagParser parser;
   RegisterTsanFlags(&parser, f);
   RegisterCommonFlags(&parser);
+#if !TSAN_EVICTION_STATS
+  // The eviction-counter flags exist only in a runtime built with
+  // COMPILER_RT_TSAN_EVICTION_STATS; accept and ignore them here so that a
+  // TSAN_OPTIONS written for that build is harmless in this one.
+  static bool ignored_bool;
+  static const char *ignored_str;
+  RegisterFlag(&parser, "print_evictions",
+               "Ignored: runtime built without eviction counters.",
+               &ignored_bool);
+  RegisterFlag(&parser, "evict_watch",
+               "Ignored: runtime built without eviction counters.",
+               &ignored_str);
+  RegisterFlag(&parser, "trace_evictions",
+               "Ignored: runtime built without eviction counters.",
+               &ignored_bool);
+#endif
 
 #if TSAN_CONTAINS_UBSAN
   __ubsan::Flags *uf = __ubsan::flags();

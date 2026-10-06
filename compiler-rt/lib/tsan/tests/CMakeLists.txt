@@ -22,6 +22,15 @@ if(COMPILER_RT_TSAN_DEBUG_OUTPUT)
                                    -DTSAN_DEBUG_OUTPUT=2)
 endif()
 
+# These two change the layout of ThreadState/Context, which the unit tests
+# construct; they must see the same definition as the runtime.
+if(COMPILER_RT_TSAN_REX_FILTER)
+  list(APPEND TSAN_UNITTEST_CFLAGS -DTSAN_REX_FILTER=1)
+endif()
+if(COMPILER_RT_TSAN_EVICTION_STATS)
+  list(APPEND TSAN_UNITTEST_CFLAGS -DTSAN_EVICTION_STATS=1)
+endif()
+
 append_list_if(COMPILER_RT_HAS_MSSE4_2_FLAG -msse4.2 TSAN_UNITTEST_CFLAGS)
 
 set(TSAN_TEST_ARCH ${TSAN_SUPPORTED_ARCH})

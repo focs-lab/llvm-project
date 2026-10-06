@@ -1,0 +1,44 @@
+// Shape 46: d->name is what s->name held -- gbuf, stored by cfg_new(), which
+// writer() never saw -- copied by memcpy. The write through it must stay
+// checked against a thread writing gbuf.
+
+// RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-escape-analysis-global && %deflake %run %t 2>&1 | FileCheck %s
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int gbuf[4];
+struct cfg {
+  int *name;
+  long pad[7];
+};
+__attribute__((noinline)) struct cfg *cfg_new(void) {
+  struct cfg *c = malloc(sizeof *c);
+  memset(c, 0, sizeof *c);
+  c->name = gbuf;
+  return c;
+}
+static void *t2(void *a) {
+  usleep(5000);
+  gbuf[0] = 3;
+  return 0;
+}
+__attribute__((noinline)) void writer(void) {
+  struct cfg *s = cfg_new();
+  struct cfg *d = malloc(sizeof *d);
+  memcpy(d, s, sizeof *d);
+  d->name[0] = 1;
+  free(d);
+  free(s);
+}
+int main(void) {
+  pthread_t t;
+  pthread_create(&t, 0, t2, 0);
+  writer();
+  usleep(20000);
+  pthread_join(t, 0);
+  return 0;
+}
+
+// CHECK: WARNING: ThreadSanitizer: data race

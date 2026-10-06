@@ -11,11 +11,17 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Analysis/LockOwnership.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/IR/CFG.h"
 
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SCCIterator.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/TargetParser/Triple.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/PassManager.h"
 
@@ -53,10 +59,15 @@ LockOwnershipInfo::intersectLockStates(LockStateTy MeetState,
         // of control flows
         LLVM_DEBUG(dbgs() << "WARNING: Lock point is unambiguous: " << *Lock
                           << "\n");
-        LLVM_DEBUG(dbgs() << "  Pred lock instr: " << *PredIt->second.LockInstr
-                          << "\n");
-        LLVM_DEBUG(dbgs() << "  Current lock instr: " << *State.LockInstr
-                          << "\n");
+        LLVM_DEBUG({
+          dbgs() << "  Pred lock instr: ";
+          if (PredIt->second.LockInstr)
+            dbgs() << *PredIt->second.LockInstr;
+          dbgs() << "\n  Current lock instr: ";
+          if (State.LockInstr)
+            dbgs() << *State.LockInstr;
+          dbgs() << "\n";
+        });
 
         // NextMeetState[Lock] = {State.IsLocked, nullptr};
         // NextMeetState.erase(Lock);
@@ -102,6 +113,47 @@ LockStateTy LockOwnershipInfo::computeMeet(const BasicBlock *BB,
   return MeetState;
 }
 
+/// The identity of the mutex a lock call names, or null if it cannot be
+/// known.
+///
+/// A mutex is a specific object, not the allocation it sits in. Identifying a
+/// lock by getUnderlyingObject() collapsed every mutex reachable from one base
+/// into a single lock -- the two fields of one struct, the elements of a
+/// striped array -- and accepted a pointer argument or a loaded pointer as an
+/// identity although it names a different mutex on every call. Each of those
+/// let the analysis conclude that two accesses were under the same lock when
+/// they were not, and drop the instrumentation that would have caught the
+/// race (tsan-experiments/tools/tmp-checks/lo-soundness: three lost races).
+///
+/// So a lock is known only when it is a global, or a constant offset into a
+/// global. That is canonicalised to (global, byte offset) and rebuilt as a
+/// uniqued constant GEP, so the same mutex reached through different
+/// instructions in different functions compares equal. Anything else -- an
+/// argument, a load, a variable-index GEP, a local -- is unknown, and an
+/// unknown mutex protects nothing. That forgoes protection through a mutex
+/// handed in by pointer even when every caller passes the same global; that is
+/// the cost of not guessing.
+static const Value *canonicalLockIdentity(const Value *Ptr,
+                                          const DataLayout &DL) {
+  // Lock functions are recognised by name, and some of what that matches
+  // takes an integer first argument (clock_gettime's clockid_t,
+  // __tsan_java_mutex_lock's jptr). An integer names no mutex we can track.
+  if (!Ptr->getType()->isPointerTy())
+    return nullptr;
+  APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+  const Value *Base = Ptr->stripAndAccumulateConstantOffsets(
+      DL, Offset, /*AllowNonInbounds=*/true);
+  const auto *GV = dyn_cast<GlobalVariable>(Base);
+  if (!GV)
+    return nullptr;
+  if (Offset.isZero())
+    return GV;
+  LLVMContext &Ctx = GV->getContext();
+  Value *Idx = ConstantInt::get(Ctx, Offset);
+  return ConstantExpr::getGetElementPtr(Type::getInt8Ty(Ctx),
+                                        const_cast<GlobalVariable *>(GV), Idx);
+}
+
 std::pair<LockOwnershipInfo::LockCallType, const Value *>
 LockOwnershipInfo::getLockCallInfo(const Instruction *I) const {
   if (!I)
@@ -114,10 +166,18 @@ LockOwnershipInfo::getLockCallInfo(const Instruction *I) const {
         (CalledFunc->arg_size() == 0))
       return {LockCallType::NONE, nullptr};
 
-    if (isLockFunc(CalledFunc))
-      return {LockCallType::LOCK, getUnderlyingObject(CB->getArgOperand(0))};
+    // A shared acquisition provides no exclusion, so it is not recorded as
+    // holding anything. A global reached only under reader locks therefore
+    // ends up with an empty lockset and stays instrumented.
+    // The Value is null when the mutex cannot be identified; the caller
+    // decides what an unknown acquisition or release means.
+    if (isLockFunc(CalledFunc) && !isSharedLockFunc(CalledFunc) &&
+        !isTryLockFunc(CalledFunc))
+      return {LockCallType::LOCK, canonicalLockIdentity(CB->getArgOperand(0),
+                                                        M.getDataLayout())};
     if (isUnLockFunc(CalledFunc))
-      return {LockCallType::UNLOCK, getUnderlyingObject(CB->getArgOperand(0))};
+      return {LockCallType::UNLOCK, canonicalLockIdentity(
+                                        CB->getArgOperand(0), M.getDataLayout())};
   }
   return {LockCallType::NONE, nullptr};
 }
@@ -127,11 +187,13 @@ void LockOwnershipInfo::handleLock(LockStateTy &CurrState,
                                    const Value *Lock) {
   LLVM_DEBUG(dbgs() << "\nLOCK Instr: " << Instr << "\n");
   const auto It = CurrState.find(Lock);
-  if (It != CurrState.end()) {
+  if (It != CurrState.end() && It->second.IsLocked && It->second.LockInstr) {
     // Already locked! Potential double lock.
     LLVM_DEBUG(dbgs() << "WARNING: Double lock on mutex: " << *Lock << "\n");
     // Keep tracking the *first* lock instruction for this path
-    // It->second.LockInstr = &Instr;
+  } else if (It != CurrState.end()) {
+    // An entry without a live acquisition is stale; this is a fresh one.
+    It->second = {true, &Instr};
   } else {
     // Not locked or not present, mark as locked
     LLVM_DEBUG(dbgs() << "Lock: " << *Lock << "\n");
@@ -146,19 +208,24 @@ void LockOwnershipInfo::handleUnlock(LockStateTy &CurrState,
 
   const auto It = CurrState.find(Lock);
   if (It != CurrState.end()) {
-    // Was locked, now unlocked. Record the pair.
+    // Was locked, now unlocked. Record the pair only when there is an
+    // acquisition to pair it with; a release with none recorded (the lock was
+    // taken by a caller, or the state was merged away) is not a region. This
+    // used to assert, and memcached's extstore.c and MySQL's thr_mutex.cc
+    // both reach it.
     LLVM_DEBUG(dbgs() << "Lock: " << *Lock << "\n");
-    assert(It->second.LockInstr && "LockInstr should be set");
-    LLVM_DEBUG(dbgs() << "Lock Instr: " << *It->second.LockInstr << "\n\n");
-
-    LockUnlockPairs.insert({It->second.LockInstr, &Instr});
-    // Remove locks, for which we found pairs
+    if (It->second.LockInstr) {
+      LLVM_DEBUG(dbgs() << "Lock Instr: " << *It->second.LockInstr << "\n\n");
+      LockUnlockPairs.insert({It->second.LockInstr, &Instr});
+    }
+    // Released either way.
     CurrState.erase(It);
   } else {
-    // Unlocking a mutex that wasn't locked (or state diverged earlier)
+    // Unlocking a mutex that wasn't locked here: nothing was held, nothing to
+    // record. (A marker entry used to be inserted; it only served to trip the
+    // assertion above on the next acquisition.)
     LLVM_DEBUG(dbgs() << "WARNING: Unlocking a mutex that wasn't locked: "
                       << *Lock << "\n");
-    CurrState[Lock] = {false, nullptr};
   }
 }
 
@@ -173,33 +240,53 @@ bool LockOwnershipInfo::applyTransferFunc(const BasicBlock *BB,
     const auto [CallType, Lock] = getLockCallInfo(&I);
 
     // 1. Process lock acquire and release
-    if (CallType == LockCallType::LOCK && Lock) {
-      handleLock(InState, I, Lock);
+    if (CallType == LockCallType::LOCK) {
+      // Acquiring a mutex we cannot identify adds nothing we can rely on.
+      if (Lock)
+        handleLock(InState, I, Lock);
       continue;
     }
 
-    if (CallType == LockCallType::UNLOCK && Lock) {
-      handleUnlock(InState, I, Lock);
+    if (CallType == LockCallType::UNLOCK) {
+      if (Lock) {
+        handleUnlock(InState, I, Lock);
+      } else {
+        // A release of a mutex we cannot identify may be the release of any
+        // mutex we believe held -- a loaded or passed-in pointer can name the
+        // same global. Nothing is known to be held after it. (A call into a
+        // function without a body is still assumed not to release anything;
+        // that is the pre-existing assumption for external calls and is left
+        // as it was.)
+        LLVM_DEBUG(dbgs() << "Unlock of unidentifiable mutex; clearing state: "
+                          << I << "\n");
+        InState.clear();
+      }
       continue;
     }
 
     // 2. Process calls
     if (const auto *Call = dyn_cast<CallBase>(&I)) {
       const auto *CalledFunc = Call->getCalledFunction();
-      if (!CalledFunc || CalledFunc->isDeclaration())
+      if (CalledFunc && TransparentDecls.contains(CalledFunc))
         continue;
-
-      // Get a function state if it exists
-      const auto FuncStateIt = FuncStates.find(CalledFunc);
-      if (FuncStateIt != FuncStates.end()) {
-        // Update the current state with callee's exit state
-        for (const auto &[Lock, State] : FuncStateIt->second.ExitState) {
+      if (!CalledFunc || CalledFunc->isDeclaration()) {
+        // Indirect, or a body we cannot see: it may release any lock it can
+        // reach, which is every non-private one plus whatever a callback
+        // into this module releases.
+        applyOpaqueCall(InState, I);
+        continue;
+      }
+      // What the callee (transitively) releases takes effect before what it
+      // still holds at its exit; a callee that unlocks and re-locks the same
+      // mutex leaves it held.
+      if (const auto RSIt = ReleaseSummaries.find(CalledFunc);
+          RSIt != ReleaseSummaries.end())
+        applyCalleeReleases(InState, I, RSIt->second);
+      if (const auto FuncStateIt = FuncStates.find(CalledFunc);
+          FuncStateIt != FuncStates.end())
+        for (const auto &[Lock, State] : FuncStateIt->second.ExitState)
           if (State.IsLocked)
             handleLock(InState, I, Lock);
-          else
-            handleUnlock(InState, I, Lock);
-        }
-      }
       continue;
     }
 
@@ -213,7 +300,13 @@ bool LockOwnershipInfo::applyTransferFunc(const BasicBlock *BB,
         if (State.IsLocked)
           HeldLocks.insert(Lock);
       }
-      if (!HeldLocks.empty())
+      // Replace whatever an earlier visit recorded. A block is visited again
+      // when a predecessor's state shrinks, and its held set can shrink to
+      // nothing; skipping the empty set left the earlier, larger record in
+      // place and an unprotected access looked protected.
+      if (HeldLocks.empty())
+        InstrToLockMap.erase(&I);
+      else
         InstrToLockMap[&I] = HeldLocks;
     }
   }
@@ -224,6 +317,234 @@ bool LockOwnershipInfo::applyTransferFunc(const BasicBlock *BB,
     return true;        // State changed
   }
   return false; // State did not change
+}
+
+/// Library functions that take a callback: the callee may call back into
+/// this module and release a lock there, so they are not transparent.
+static const StringSet<> CallbackLibFuncs = {
+    "qsort",       "qsort_r",    "bsearch",       "atexit",   "__cxa_atexit",
+    "on_exit",     "signal",     "sigaction",     "bsd_signal",
+    "pthread_create", "pthread_once", "pthread_atfork", "pthread_key_create",
+    "thrd_create", "call_once",  "tsearch",       "tfind",    "tdelete",
+    "twalk",       "lfind",      "lsearch",       "ftw",      "nftw",
+    "glob",        "scandir",    "dl_iterate_phdr"};
+
+/// Mutex operations that do not acquire or release but are the only other
+/// legitimate uses of a private mutex's address.
+static const StringSet<> MutexAuxNames = {
+    "pthread_mutex_init",    "pthread_mutex_destroy",  "pthread_spin_init",
+    "pthread_spin_destroy",  "pthread_rwlock_init",    "pthread_rwlock_destroy",
+    "pthread_cond_wait",     "pthread_cond_timedwait", "mtx_init",
+    "mtx_destroy",           "cnd_wait",               "cnd_timedwait",
+    "omp_init_lock",         "omp_destroy_lock",       "omp_init_nest_lock",
+    "omp_destroy_nest_lock"};
+
+/// Thread creators whose start routine runs only on the new thread. Not every
+/// known creator qualifies: __kmpc_fork_call and __kmpc_fork_teams run the
+/// microtask on the calling (master) thread as well as on the team, and a
+/// fiber started by __tsan_create_fiber runs on the same OS thread once it is
+/// switched to -- a routine handed to those may release, on the calling
+/// thread, a mutex the caller holds (LO-7).
+static bool startsRoutineOnNewThreadOnly(const Function &Callee) {
+  static const StringSet<> Names = {"pthread_create", "__pthread_create_2_1",
+                                    "thrd_create"};
+  const StringRef Name = Callee.getName();
+  if (Names.contains(Name))
+    return true;
+  return llvm::any_of(ThreadCreatorPrefixes, [&Name](StringRef Prefix) {
+    return Name.starts_with(Prefix);
+  });
+}
+
+/// Whether an opaque call could invoke \p F synchronously on the calling
+/// thread. An externally visible function can be called from anywhere. A
+/// local one only if its address is taken -- except as the start routine of
+/// a thread creator that runs it only on the new thread, which cannot release
+/// a mutex the creating thread holds.
+static bool mayBeCalledBack(const Function &F, StringRef ModuleAsm) {
+  if ((!TsanWholeProgram && !F.hasLocalLinkage()) ||
+      isReachableOutsideIR(F, ModuleAsm))
+    return true;
+  for (const Use &U : F.uses()) {
+    const auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (CB && CB->isCallee(&U))
+      continue;
+    if (CB && CB->isArgOperand(&U)) {
+      const Function *Callee = CB->getCalledFunction();
+      if (Callee && startsRoutineOnNewThreadOnly(*Callee))
+        continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+void LockOwnershipInfo::computeReleaseSummaries() {
+  ReleaseSummaries.clear();
+  TransparentDecls.clear();
+  ReleasedByCallbacks.clear();
+  CallbackMayReleaseUnknown = false;
+  PrivateMutexCache.clear();
+
+  TargetLibraryInfoImpl TLII(Triple(M.getTargetTriple()));
+  TargetLibraryInfo TLI(TLII);
+  for (const Function &F : M) {
+    if (!F.isDeclaration())
+      continue;
+    // Lock and unlock calls are handled by the transfer function itself.
+    if (F.isIntrinsic() || isAnnotationFunc(&F) || isLockFunc(&F) ||
+        isUnLockFunc(&F)) {
+      TransparentDecls.insert(&F);
+      continue;
+    }
+    LibFunc LF;
+    if (TLI.getLibFunc(F, LF) && TLI.has(LF) &&
+        !CallbackLibFuncs.contains(F.getName()))
+      TransparentDecls.insert(&F);
+  }
+
+  // 1. What each body does on its own, and whom it calls.
+  DenseMap<const Function *, SmallPtrSet<const Function *, 8>> Callees;
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    ReleaseSummaryTy &RS = ReleaseSummaries[&F];
+    for (const Instruction &I : instructions(F)) {
+      const auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      const auto [CallType, Lock] = getLockCallInfo(&I);
+      if (CallType == LockCallType::UNLOCK) {
+        if (Lock)
+          RS.MayRelease.insert(Lock);
+        else
+          RS.MayReleaseUnknown = true;
+        continue;
+      }
+      if (CallType == LockCallType::LOCK)
+        continue;
+      const Function *Callee = CB->getCalledFunction();
+      if (!Callee || (Callee->isDeclaration() &&
+                      !TransparentDecls.contains(Callee))) {
+        RS.CallsOpaque = true;
+        continue;
+      }
+      if (!Callee->isDeclaration())
+        Callees[&F].insert(Callee);
+    }
+  }
+
+  // 2. Close over the call graph.
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    for (auto &[F, RS] : ReleaseSummaries) {
+      for (const Function *C : Callees[F]) {
+        const auto CIt = ReleaseSummaries.find(C);
+        if (CIt == ReleaseSummaries.end())
+          continue;
+        const ReleaseSummaryTy &CS = CIt->second;
+        const size_t Before = RS.MayRelease.size();
+        RS.MayRelease.insert(CS.MayRelease.begin(), CS.MayRelease.end());
+        const bool Unknown = RS.MayReleaseUnknown || CS.MayReleaseUnknown;
+        const bool Opaque = RS.CallsOpaque || CS.CallsOpaque;
+        if (RS.MayRelease.size() != Before || Unknown != RS.MayReleaseUnknown ||
+            Opaque != RS.CallsOpaque) {
+          RS.MayReleaseUnknown = Unknown;
+          RS.CallsOpaque = Opaque;
+          Changed = true;
+        }
+      }
+    }
+  }
+
+  // 3. What an opaque call could release by calling back into this module.
+  for (const auto &[F, RS] : ReleaseSummaries) {
+    if (!mayBeCalledBack(*F, moduleAsmText()))
+      continue;
+    ReleasedByCallbacks.insert(RS.MayRelease.begin(), RS.MayRelease.end());
+    CallbackMayReleaseUnknown |= RS.MayReleaseUnknown;
+  }
+  LLVM_DEBUG({
+    dbgs() << "Release summaries:\n";
+    for (const auto &[F, RS] : ReleaseSummaries)
+      dbgs() << "  " << F->getName() << ": " << RS.MayRelease.size()
+             << " lock(s)" << (RS.MayReleaseUnknown ? ", unknown" : "")
+             << (RS.CallsOpaque ? ", opaque" : "") << "\n";
+    dbgs() << "  released by callbacks: " << ReleasedByCallbacks.size()
+           << (CallbackMayReleaseUnknown ? " + unknown" : "") << "\n";
+  });
+}
+
+StringRef LockOwnershipInfo::moduleAsmText() const {
+  if (!AsmText)
+    AsmText.emplace(collectModuleAsm(M));
+  return *AsmText;
+}
+
+bool LockOwnershipInfo::isPrivateMutex(const Value *Lock) const {
+  const auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(Lock));
+  if (!GV || (!TsanWholeProgram && !GV->hasLocalLinkage()) ||
+      GV->isDeclaration())
+    return false;
+  const auto [It, Inserted] = PrivateMutexCache.try_emplace(GV, false);
+  if (!Inserted)
+    return It->second;
+
+  // Reachable in ways that are no use in the IR, which the walk below
+  // cannot see (shape 31).
+  if (isReachableOutsideIR(*GV, moduleAsmText()))
+    return false;
+
+  bool Private = true;
+  SmallVector<const Value *, 8> Work{GV};
+  SmallPtrSet<const Value *, 8> Seen;
+  while (Private && !Work.empty()) {
+    const Value *V = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (const User *U : V->users()) {
+      if (isa<ConstantExpr>(U) || isa<GlobalAlias>(U)) {
+        Work.push_back(U);
+        continue;
+      }
+      const auto *CB = dyn_cast<CallBase>(U);
+      const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+      if (!Callee || CB->getCalledOperand() == V ||
+          !(isLockFunc(Callee) || isUnLockFunc(Callee) ||
+            MutexAuxNames.contains(Callee->getName()))) {
+        Private = false;
+        break;
+      }
+    }
+  }
+  PrivateMutexCache[GV] = Private;
+  return Private;
+}
+
+void LockOwnershipInfo::applyOpaqueCall(LockStateTy &State,
+                                        const Instruction &I) {
+  SmallVector<const Value *, 4> Held;
+  for (const auto &[Lock, LS] : State)
+    if (LS.IsLocked)
+      Held.push_back(Lock);
+  for (const Value *Lock : Held)
+    if (CallbackMayReleaseUnknown || ReleasedByCallbacks.contains(Lock) ||
+        !isPrivateMutex(Lock))
+      handleUnlock(State, I, Lock);
+}
+
+void LockOwnershipInfo::applyCalleeReleases(LockStateTy &State,
+                                            const Instruction &I,
+                                            const ReleaseSummaryTy &RS) {
+  if (RS.MayReleaseUnknown) {
+    State.clear();
+    return;
+  }
+  for (const Value *Lock : RS.MayRelease)
+    handleUnlock(State, I, Lock);
+  if (RS.CallsOpaque)
+    applyOpaqueCall(State, I);
 }
 
 void LockOwnershipInfo::buildSummary(const Function *F, bool InstrToLockFlag) {
@@ -240,13 +561,13 @@ void LockOwnershipInfo::buildSummary(const Function *F, bool InstrToLockFlag) {
 
   std::deque<const BasicBlock *> WorkList;
 
-  if (InstrToLockFlag) {
-    // Here we must iterate through all BBs, so need to add all of them
-    for (const BasicBlock &BB : *F)
-      WorkList.push_back(&BB);
-  } else {
-    WorkList.push_back(&EntryBB);
-  }
+  // Every block once, in reverse post-order, then change-driven. Seeding
+  // with the entry alone never reached the blocks behind one whose state
+  // did not change (the common case: no lock activity), and seeding in
+  // layout order met a block before its forward predecessors and took an
+  // optimistic intermediate state as the meet.
+  for (const BasicBlock *BB : ReversePostOrderTraversal<const Function *>(F))
+    WorkList.push_back(BB);
 
   while (!WorkList.empty()) {
     const BasicBlock *BB = WorkList.front();
@@ -329,31 +650,20 @@ void LockOwnershipInfo::doIPALockOwnershipAnalysis(bool InstrToLockFlag) {
   }
 }
 
-void LockOwnershipInfo::readSummary() {
-  // Clear existing analysis results
-  ProtectedGVs.clear();
-
-  std::ifstream Summary(LockOwnershipSummaryFileName);
-  if (!Summary.is_open()) {
-    errs() << "Error: Could not open file " << LockOwnershipSummaryFileName
-           << " for reading\n";
-    return;
-  }
-  LLVM_DEBUG(dbgs() << "Reading analysis results from "
-                    << LockOwnershipSummaryFileName << "\n");
-
+bool LockOwnershipInfo::loadSummary() {
+  std::ifstream Summary;
+  if (!openSummary(Summary, LockOwnershipSummaryFileName))
+    return false;
   std::string Line;
-
-  while (std::getline(Summary, Line)) {
-    if (const GlobalVariable *GV = M.getGlobalVariable(Line))
-      ProtectedGVs.insert(GV);
-  }
-
-  Summary.close();
+  while (std::getline(Summary, Line))
+    if (const GlobalVariable *GV = M.getGlobalVariable(Line, true))
+      if (!GV->hasLocalLinkage())
+        ProtectedGVs.insert(GV);
+  return true;
 }
 
 void LockOwnershipInfo::writeSummary() const {
-  std::ofstream Summary(LockOwnershipSummaryFileName);
+  std::ofstream Summary(tsanSummaryDir() + "/" + LockOwnershipSummaryFileName);
   if (!Summary.is_open()) {
     errs() << "Error: Could not open file " << LockOwnershipSummaryFileName
            << " for writing\n";
@@ -362,77 +672,166 @@ void LockOwnershipInfo::writeSummary() const {
   LLVM_DEBUG(dbgs() << "Writing analysis results to "
                     << LockOwnershipSummaryFileName << "\n");
 
+  Summary << summaryHeader();
+  std::vector<std::string> Lines;
   for (const GlobalVariable *GV : ProtectedGVs)
-    Summary << GV->getName().str() << "\n";
-
+    if (GV->hasName() && !GV->hasLocalLinkage())
+      Lines.push_back(GV->getName().str());
+  llvm::sort(Lines);
+  for (const auto &L : Lines)
+    Summary << L << "\n";
   Summary.close();
+}
+
+/// True if the module asks TSan to stop tracking synchronization anywhere.
+///
+/// Inside such a region a mutex still excludes, but it no longer establishes
+/// happens-before, so two threads holding the same lock genuinely race and
+/// TSan is expected to say so (compiler-rt/test/tsan/ignore_sync.cpp). No
+/// amount of static lockset reasoning can see that, and concluding a global is
+/// protected would suppress exactly the report the annotation exists to
+/// produce. So in a module that uses it, we conclude nothing.
+static bool moduleIgnoresSync(const Module &M) {
+  // Every match, not just the first: returning on the first candidate answered
+  // "no" whenever that one happened to be unused and a later one was not.
+  for (const Function &F : M.functions()) {
+    const StringRef Name = F.getName();
+    if ((Name.contains("AnnotateIgnoreSyncBegin") ||
+         Name.contains("__tsan_ignore_thread_sync_begin")) &&
+        !F.use_empty())
+      return true;
+  }
+  return false;
 }
 
 LockOwnershipInfo::LockOwnershipInfo(CallGraph &CG_, Module &MM_,
                                      SingleThreadedInfo &STI)
     : M(MM_), CG(&CG_) {
+  if (moduleIgnoresSync(M)) {
+    LLVM_DEBUG(dbgs() << "Module ignores synchronization; lock ownership "
+                         "concludes nothing\n");
+    return;
+  }
+
   if (!findLockUnlockFunctions())
     return;
 
   // Get top-down callgraph list and traverse it
   // const auto SCCList = getTopDownSCCList(CG);
 
+  computeReleaseSummaries();
   doIPALockOwnershipAnalysis(false);
   doIPALockOwnershipAnalysis(true);
 
   findProtectedGlobalVariables(STI);
-  writeSummary();
+  if (TsanUseAnalysisSummaries)
+    SummaryLoaded = loadSummary();
+  // Never over the summary this compile was seeded from.
+  if (TsanUseAnalysisSummaries && !SummaryLoaded)
+    writeSummary();
+}
+
+bool LockOwnershipInfo::isAnnotationFunc(const Function *F) {
+  // The __tsan_mutex_* family are annotations, not operations: whether
+  // __tsan_mutex_pre_lock acquires anything depends on flags passed alongside
+  // it (__tsan_mutex_try_lock, __tsan_mutex_read_lock, and
+  // __tsan_mutex_try_lock_failed on the post_lock call). Their names contain
+  // "lock", so pattern matching took every one of them for an acquisition --
+  // including the pre_unlock ones, and including a try-lock that failed.
+  // Modelling the flags properly is possible; until then they hold nothing.
+  return F && F->getName().starts_with("__tsan_mutex_");
+}
+
+bool LockOwnershipInfo::isTryLockFunc(const Function *F) {
+  if (!F)
+    return false;
+  const StringRef Name = F->getName();
+  // A conditional acquisition: the call returns without the lock on some
+  // path that the program is expected to take. Try-locks fail whenever the
+  // mutex is held; timed and clock variants fail with ETIMEDOUT as part of
+  // their contract. The runtime records the lock only when the call
+  // succeeds, so counting these as held made every access on the failure
+  // path look protected.
+  return Name.contains("trylock") || Name.contains("try_lock") ||
+         Name.contains("tryrdlock") || Name.contains("trywrlock") ||
+         Name.contains("TryLock") || Name.contains("timedlock") ||
+         Name.contains("timedrdlock") || Name.contains("timedwrlock") ||
+         Name.contains("clocklock") || Name.contains("clockrdlock") ||
+         Name.contains("clockwrlock");
+}
+
+bool LockOwnershipInfo::isSharedLockFunc(const Function *F) {
+  if (!F)
+    return false;
+  const StringRef Name = F->getName();
+  // No bare "rlock": pthread_rwlock_w[rlock] contains it, so every rwlock
+  // *writer* acquisition matched and was recorded as holding nothing, which
+  // switched this analysis off for rwlock-based code entirely.
+  static constexpr StringRef SharedPatterns[] = {"rdlock", "lock_shared",
+                                                 "shared_lock", "read_lock"};
+  for (const StringRef Pattern : SharedPatterns)
+    if (Name.contains(Pattern))
+      return true;
+  return false;
 }
 
 bool LockOwnershipInfo::findLockUnlockFunctions() {
-  // Common lock function names and patterns
-  const SmallVector<StringRef> LockNames = {"pthread_mutex_lock",
-                                            "pthread_mutex_trylock",
-                                            "pthread_mutex_timedlock",
-                                            "pthread_spin_lock",
-                                            "pthread_spin_trylock",
-                                            "pthread_rwlock_rdlock",
-                                            "pthread_rwlock_tryrdlock",
-                                            "pthread_rwlock_timedrdlock",
-                                            "pthread_rwlock_wrlock",
-                                            "pthread_rwlock_trywrlock",
-                                            "pthread_rwlock_timedwrlock",
-                                            "mtx_lock",
-                                            "_mutex_lock",
-                                            "spinlock_lock",
-                                            "acquire_lock",
-                                            "rwlock_rdlock",
-                                            "rwlock_wrlock",
-                                            "lock"};
+  // Exact names only. A substring match ("lock") made every function whose
+  // name merely contains it -- flock, memblock_get ("block" contains "lock"),
+  // a user block_alloc -- an acquisition, and if its first argument resolved
+  // to a global it was recorded as a lock held for the rest of the function,
+  // so accesses under it looked protected when nothing was held. The set is
+  // the standard C/C++/POSIX/C11 primitives, matched by full name.
+  static const StringSet<> LockNames = {"pthread_mutex_lock",
+                                        "pthread_mutex_trylock",
+                                        "pthread_mutex_timedlock",
+                                        "pthread_spin_lock",
+                                        "pthread_spin_trylock",
+                                        "pthread_rwlock_rdlock",
+                                        "pthread_rwlock_tryrdlock",
+                                        "pthread_rwlock_timedrdlock",
+                                        "pthread_rwlock_wrlock",
+                                        "pthread_rwlock_trywrlock",
+                                        "pthread_rwlock_timedwrlock",
+                                        "mtx_lock",
+                                        "mtx_trylock",
+                                        "mtx_timedlock",
+                                        "omp_set_lock",
+                                        "omp_set_nest_lock"};
 
-  const SmallVector<StringRef> UnlockNames = {
-      "pthread_mutex_unlock",  "pthread_spin_unlock",
-      "pthread_rwlock_unlock", "mtx_unlock",
-      "_mutex_unlock",         "spinlock_unlock",
-      "release_lock",          "rwlock_unlock", "unlock"};
+  static const StringSet<> UnlockNames = {
+      "pthread_mutex_unlock", "pthread_spin_unlock", "pthread_rwlock_unlock",
+      "mtx_unlock",           "omp_unset_lock",      "omp_unset_nest_lock"};
   auto matchPatterns = [](const Function &F, StringRef CurrFuncName,
-                          const SmallVector<StringRef> &FuncNames,
+                          const StringSet<> &FuncNames,
                           SmallPtrSet<const Function *, 4> &FuncSet) {
-    for (const auto &FuncName : FuncNames) {
-      if (CurrFuncName.contains(FuncName) && F.arg_size() > 0) {
-        FuncSet.insert(&F);
-        LLVM_DEBUG(dbgs() << "Found function matching pattern '" << FuncName
-                          << "': " << F.getName() << "\n");
-        return;
-      }
+    if (F.arg_size() > 0 && FuncNames.contains(CurrFuncName)) {
+      FuncSet.insert(&F);
+      LLVM_DEBUG(dbgs() << "Found lock function: " << F.getName() << "\n");
     }
   };
 
-  // Find all functions that match lock/unlock patterns
+  // Find all functions that match lock/unlock patterns.
+  //
+  // Unlocks are classified first, and a function recognised as one is never
+  // also treated as an acquisition. The lock patterns include the bare
+  // substring "lock", and every unlock name contains it -- "pthread_mutex_
+  // unlock" quite literally has "lock" in it -- so with both sets filled
+  // independently and getLockCallInfo testing the lock set first, releases
+  // were read as acquisitions and the lock was never let go.
   for (const Function &F : M.functions()) {
-    // Fill lock and unlock functions
-    matchPatterns(F, F.getName(), LockNames, LockFuncs);
+    if (isAnnotationFunc(&F))
+      continue;
     matchPatterns(F, F.getName(), UnlockNames, UnlockFuncs);
+    if (!UnlockFuncs.contains(&F))
+      matchPatterns(F, F.getName(), LockNames, LockFuncs);
   }
 
   if (LockFuncs.empty() || UnlockFuncs.empty()) {
-    errs() << "Warning: No lock/unlock functions found in module "
-           << M.getName() << "\n";
+    // Not a warning: most translation units simply do not lock anything, and
+    // this printed to stderr on every one of them.
+    LLVM_DEBUG(dbgs() << "No lock/unlock functions in module " << M.getName()
+                      << "; lock ownership concludes nothing\n");
     return false;
   }
   return true;
@@ -451,11 +850,41 @@ LockOwnershipInfo::getLocksProtecting(const Instruction *I) const {
   return {};
 }
 
+/// True when \p I reads or writes \p GV through its own pointer operand
+/// (possibly via a constant expression), i.e. the access is one this scan
+/// classifies. Any other use of the address is an escape.
+static bool isDirectAccessOf(const Instruction *I, const GlobalVariable *GV) {
+  const Value *Ptr = nullptr;
+  if (const auto *LI = dyn_cast<LoadInst>(I))
+    Ptr = LI->getPointerOperand();
+  else if (const auto *SI = dyn_cast<StoreInst>(I)) {
+    // A store of the global's own address into it publishes the address
+    // (head.next = &head): accesses through the loaded pointer are under no
+    // lock this scan can see (shape 42).
+    if (storesAddressOf(*SI, *GV))
+      return false;
+    Ptr = SI->getPointerOperand();
+  } else
+    return false;
+  return Ptr->stripPointerCastsAndAliases() == GV ||
+         getUnderlyingObject(Ptr) == GV;
+}
+
 void LockOwnershipInfo::findProtectedGlobalVariables(SingleThreadedInfo &STI) {
   LLVM_DEBUG(
       dbgs() << "\n@@@@@@@@@ Finding protected global variables @@@@@@@@@\n");
   for (const GlobalVariable &GV : M.globals()) {
     if (GV.user_empty() || GV.isConstant())
+      continue;
+    // Only a variable this module owns outright can be judged protected: an
+    // external one is accessed by other translation units under locks (or
+    // none) that this module never sees, and a declaration has no accesses
+    // here at all. Same rule as the single-writer analysis.
+    if ((!TsanWholeProgram && !GV.hasLocalLinkage()) || GV.isDeclaration())
+      continue;
+    // Local, but accessible from code this unit's IR does not show, under
+    // locks it cannot see (shape 31).
+    if (isReachableOutsideIR(GV, moduleAsmText()))
       continue;
 
     LLVM_DEBUG(dbgs() << "\nChecking GV: " << GV.getName() << "\n");
@@ -463,11 +892,16 @@ void LockOwnershipInfo::findProtectedGlobalVariables(SingleThreadedInfo &STI) {
     bool IsFirstAccess = true;
     bool AllAccessesProtected = true;
 
-    for (const User *U : GV.users()) {
-      const Instruction *I = dyn_cast<Instruction>(U);
-      if (!I)
-        continue;
+    SmallVector<const Instruction *, 8> Accesses;
+    SmallPtrSet<const Value *, 8> VisitedUsers;
+    // Its address in another global's initializer: accessed through a loaded
+    // pointer, under no lock this scan can see.
+    if (!collectAccessingInstrs(&GV, Accesses, VisitedUsers)) {
+      LLVM_DEBUG(dbgs() << "\tAddress is in a constant initializer\n");
+      AllAccessesProtected = false;
+    }
 
+    for (const Instruction *I : Accesses) {
       // Don't consider accesses in single-threaded functions
       if (STI.isSingleThreaded(I->getFunction())) {
         LLVM_DEBUG(dbgs() << "  Function: " << I->getFunction()->getName()
@@ -478,6 +912,16 @@ void LockOwnershipInfo::findProtectedGlobalVariables(SingleThreadedInfo &STI) {
                         << " MT\n");
 
       LLVM_DEBUG(dbgs() << "\tAccess: " << *I << "\n");
+      // The address of the variable leaving through anything other than the
+      // pointer operand of a load or store -- passed to a call, stored into
+      // another object, cast to an integer, merged in a phi -- means it is
+      // read and written through paths this scan does not see, under
+      // whatever lock they please. That is an escape, not an access.
+      if (!isDirectAccessOf(I, &GV)) {
+        LLVM_DEBUG(dbgs() << "\t\tAddress escapes here\n");
+        AllAccessesProtected = false;
+        break;
+      }
       const auto LocksForCurrentAccess = getLocksProtecting(I);
 
       if (LocksForCurrentAccess.empty()) {
@@ -508,10 +952,12 @@ void LockOwnershipInfo::findProtectedGlobalVariables(SingleThreadedInfo &STI) {
       }
     }
 
-    if (AllAccessesProtected && (IsFirstAccess || !CommonLocksForGV.empty())) {
-      // All accesses are protected, and there is at least one common lock.
-      // GV.user_empty() was already checked at the beginning.
-      // isFirstAccess must be false if there were users.
+    // Requiring IsFirstAccess to be false is the point: without it, a global
+    // whose accesses were all skipped above -- every one in a single-threaded
+    // function, or previously every one behind a ConstantExpr -- was declared
+    // protected on the strength of having been looked at, not of any lock
+    // having been found.
+    if (AllAccessesProtected && !IsFirstAccess && !CommonLocksForGV.empty()) {
       LLVM_DEBUG(
           dbgs()
           << "\t\tAll accesses are protected, adding GV to protected list\n");
@@ -626,13 +1072,6 @@ void LockOwnershipInfo::print(raw_ostream &OS) const {
 AnalysisKey LockOwnership::Key;
 
 LockOwnership::Result LockOwnership::run(Module &M, ModuleAnalysisManager &AM) {
-  if (std::ifstream SummaryFile(LockOwnershipSummaryFileName);
-      SummaryFile.good()) {
-    dbgs() << "Found existing summary file for LockOwnership Analysis. Loading "
-              "results.\n";
-    SummaryFile.close();
-    return LockOwnershipInfo(M);
-  }
   auto &CG = AM.getResult<CallGraphAnalysis>(M);
   return LockOwnershipInfo(CG, M, AM.getResult<SingleThreaded>(M));
 }

@@ -445,9 +445,30 @@ public:
   static bool doesArgEscape(LibFunc F, unsigned ArgNo);
   static bool isReturnValueEscaping(LibFunc F);
 
+  /// True when a call to \p F returns either null or a pointer into the
+  /// memory its argument \p ArgNo points to -- strchr, strcpy, memcpy,
+  /// fgets, realloc, ... -- and never into anything else. The escape
+  /// analysis then treats the result as an alias of that argument at an
+  /// unknown offset rather than as an object of its own. Not listed: a
+  /// function whose result may also lie in a static buffer or in memory an
+  /// earlier call was given (strtok, ctermid, realpath with a null buffer).
+  static bool returnsPointerIntoArg(LibFunc F, unsigned &ArgNo);
+
+  /// True when a call to \p F stores a pointer into the memory its argument
+  /// \p SrcArg points to through its argument \p DstArg -- strtol's end
+  /// pointer: `*end = s + k`. For the escape analysis that is the store
+  /// `*DstArg = SrcArg`, so what DstArg names now points into SrcArg's
+  /// object and publishing it publishes the object.
+  static bool storesArgThroughArg(LibFunc F, unsigned &SrcArg,
+                                  unsigned &DstArg);
+
   static bool isLockAcquireFunction(const Function &F);
   static bool isLockReleaseFunction(const Function &F);
 
+  /// Whether the library function \p F is known not to synchronise with other
+  /// threads: no lock, no descriptor or stream, no callback into the program.
+  /// Answered from an explicit list; a function the list does not name is
+  /// reported as if it synchronises.
   bool isSyncFree(LibFunc F) const;
 
   StringRef getName(LibFunc F) const {

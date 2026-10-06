@@ -114,7 +114,6 @@ struct OnCreatedArgs {
 };
 
 Tid ThreadCreate(ThreadState *thr, uptr pc, uptr uid, bool detached) {
-  Printf("Thread created\n");
   atomic_fetch_add(&__tsan_active_thread_count, 1, memory_order_seq_cst);
 
   // The main thread and GCD workers don't have a parent thread.
@@ -253,8 +252,6 @@ void ThreadFinish(ThreadState *thr) {
   SlotDetach(thr);
   ctx->thread_registry.FinishThread(thr->tid);
   thr->~ThreadState();
-
-  atomic_fetch_sub(&__tsan_active_thread_count, 1, memory_order_seq_cst);
 }
 
 void ThreadContext::OnFinished() {
@@ -279,6 +276,16 @@ void ThreadContext::OnFinished() {
   // From now on replay will use trace->final_pos.
   trace.final_pos = (Event *)atomic_load_relaxed(&thr->trace_pos);
   atomic_store_relaxed(&thr->trace_pos, 0);
+#if TSAN_EVICTION_STATS
+  // Hand this thread's eviction counts to the process totals: three atomic
+  // adds per thread lifetime instead of one per eviction. Under the registry
+  // lock, so Finalize's walk over live threads cannot count them twice.
+  atomic_fetch_add(&ctx->evict_total, thr->evict_total, memory_order_relaxed);
+  atomic_fetch_add(&ctx->evict_concurrent_foreign,
+                   thr->evict_concurrent_foreign, memory_order_relaxed);
+  atomic_fetch_add(&ctx->evict_concurrent_foreign_plain,
+                   thr->evict_concurrent_foreign_plain, memory_order_relaxed);
+#endif
   thr->tctx = nullptr;
   thr = nullptr;
 }
@@ -300,14 +307,37 @@ struct JoinArg {
 void ThreadJoin(ThreadState *thr, uptr pc, Tid tid) {
   CHECK_GT(tid, 0);
   DPrintf("#%d: ThreadJoin tid=%d\n", thr->tid, tid);
+
   JoinArg arg = {};
   ctx->thread_registry.JoinThread(tid, &arg);
+  bool acquired = false;
   if (!thr->ignore_sync) {
     SlotLocker locker(thr);
-    if (arg.sync_epoch == ctx->global_epoch)
+    if (arg.sync_epoch == ctx->global_epoch && arg.sync) {
       thr->clock.Acquire(arg.sync);
+      acquired = true;
+    }
   }
   Free(arg.sync);
+
+  // The counter guards instrumentation that is skipped while the program is
+  // single-threaded, so it must not drop until the joined thread's accesses
+  // can no longer race with ours -- that is, after the acquire above has
+  // ordered them. A thread that has merely finished still has its accesses in
+  // shadow memory, unordered with respect to this one, so decrementing in
+  // ThreadFinish let the count fall back to 1 while a genuine race with the
+  // finished thread was still reportable.
+  //
+  // A detached thread is never joined and so never decrements. That only
+  // leaves the count too high, which costs elimination rather than reports.
+  //
+  // And only if that acquire ran. A join inside an ignore-sync region, or of
+  // a thread that finished with sync ignored (it released nothing), orders
+  // nothing: the joined thread's accesses stay racy with ours, and dropping
+  // the count skipped exactly the checks that report them (shape 36). The
+  // count then stays too high, which again costs only elimination.
+  if (acquired)
+    atomic_fetch_sub(&__tsan_active_thread_count, 1, memory_order_seq_cst);
 }
 
 void ThreadContext::OnJoined(void *ptr) {

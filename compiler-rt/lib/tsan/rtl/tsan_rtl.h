@@ -49,8 +49,10 @@
 #include "tsan_trace.h"
 #include "tsan_vector_clock.h"
 
-// Needed for DenseMap
-#include "sanitizer_common/sanitizer_placement_new.h"
+#if TSAN_REX_FILTER
+// DenseMap, for the ReX filter's per-thread lockset below.
+#include "sanitizer_common/sanitizer_dense_map.h"
+#endif
 
 // Variable to track ST/MT context in runtime
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE volatile __sanitizer::atomic_uint32_t
@@ -163,23 +165,25 @@ struct TidSlot {
   TidSlot();
 } ALIGNED(SANITIZER_CACHE_LINE_SIZE);
 
-// ReX redundancy filter implementation - lockset optimization
+#if TSAN_REX_FILTER
+// ReX redundancy filter implementation - lockset optimization.
+//
+// The methods are deliberately out of line. Defining them here instantiated
+// DenseMap's internals in every translation unit that includes this header,
+// which in turn needed sanitizer_placement_new.h here -- and that header says,
+// in as many words, not to include it from a header. Doing so redeclared
+// operator new without noexcept and broke every build that also sees
+// libstdc++'s <new>, the TSan unit tests among them.
 struct LocksetContext {
-  void process_lock(uptr addr) {
-    ++internal_ctx[addr];
-  }
+  LocksetContext();
+  ~LocksetContext();
 
-  void process_unlock(uptr addr) {
-    auto *bucket = internal_ctx.find(addr);
-    if (bucket) {
-      bucket->second--;
-      if (bucket->second == 0)
-        internal_ctx.erase(bucket);
-    }
-  }
+  void process_lock(uptr addr);
+  void process_unlock(uptr addr);
 
   DenseMap<uptr, int> internal_ctx;
 };
+#endif
 
 // This struct is stored in TLS.
 struct ThreadState {
@@ -261,8 +265,16 @@ struct ThreadState {
 
   explicit ThreadState(Tid tid);
 
-  // ReX filter implementation
+#if TSAN_EVICTION_STATS
+  // Evictions by this thread: plain counters written only by the owner on
+  // the eviction branch of CheckRaces, added into Context in OnFinished.
+  u64 evict_total;
+  u64 evict_concurrent_foreign;
+  u64 evict_concurrent_foreign_plain;
+#endif
+#if TSAN_REX_FILTER
   LocksetContext filter_ctx;
+#endif
 } ALIGNED(SANITIZER_CACHE_LINE_SIZE);
 
 #if !SANITIZER_GO
@@ -406,6 +418,27 @@ struct Context {
 #if SANITIZER_GO
   uptr mapped_shadow_begin;
   uptr mapped_shadow_end;
+#endif
+#if TSAN_EVICTION_STATS
+  // Shadow-cell evictions: every time CheckRaces found no empty or
+  // rewritable slot and overwrote a random one, and the subset where the
+  // overwritten access belonged to another thread and was not ordered
+  // before the current one -- the case that can hide a later race. Threads
+  // count in their ThreadState and hand the totals over here when they
+  // finish (ThreadContext::OnFinished); Finalize adds the live threads'.
+  atomic_uint64_t evict_total;
+  atomic_uint64_t evict_concurrent_foreign;
+  atomic_uint64_t evict_concurrent_foreign_plain;
+  // True when the out-of-line part of NoteEviction has work to do
+  // (evict_watch or trace_evictions); set once in Initialize.
+  bool evict_slow;
+  // Per-granule counters for the addresses named in evict_watch.
+  static const int kEvictWatchMax = 8;
+  uptr evict_watch_addr[kEvictWatchMax];
+  int evict_watch_n;
+  atomic_uint64_t evict_watch_total[kEvictWatchMax];
+  atomic_uint64_t evict_watch_foreign[kEvictWatchMax];
+  atomic_uint64_t evict_watch_plain[kEvictWatchMax];
 #endif
 };
 

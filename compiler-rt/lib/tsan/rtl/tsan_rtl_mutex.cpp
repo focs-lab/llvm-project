@@ -13,8 +13,9 @@
 #include <sanitizer_common/sanitizer_deadlock_detector_interface.h>
 #include <sanitizer_common/sanitizer_stackdepot.h>
 
+#if TSAN_REX_FILTER
 #include "tsan_filter.h"
-
+#endif
 #include "tsan_flags.h"
 #include "tsan_platform.h"
 #include "tsan_report.h"
@@ -213,9 +214,10 @@ void MutexPostLock(ThreadState *thr, uptr pc, uptr addr, u32 flagz, int rec) {
     Callback cb(thr, pc);
     ReportDeadlock(thr, pc, ctx->dd->GetReport(&cb));
   }
-
-  // Redundancy 'ReX' filter
-  thr->filter_ctx.process_lock(addr);
+#if TSAN_REX_FILTER
+  if (g_filter)
+    thr->filter_ctx.process_lock(addr);
+#endif
 }
 
 int MutexUnlock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
@@ -257,11 +259,10 @@ int MutexUnlock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
     }
     if (released) {
       IncrementEpoch(thr);
-      // 'ReX' filter: add mutex to the thread context
-      // if (g_filter)
-        // thr->filter_context.PushBack(addr);
+#if TSAN_REX_FILTER
       if (g_filter)
         thr->filter_ctx.process_unlock(addr);
+#endif
     }
   }
   if (report_bad_unlock)
@@ -330,9 +331,10 @@ void MutexPostReadLock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
     Callback cb(thr, pc);
     ReportDeadlock(thr, pc, ctx->dd->GetReport(&cb));
   }
-
-  // Redundancy 'ReX' filter
-  thr->filter_ctx.process_lock(addr);
+#if TSAN_REX_FILTER
+  if (g_filter)
+    thr->filter_ctx.process_lock(addr);
+#endif
 }
 
 void MutexReadUnlock(ThreadState *thr, uptr pc, uptr addr) {
@@ -366,9 +368,10 @@ void MutexReadUnlock(ThreadState *thr, uptr pc, uptr addr) {
     }
     if (released) {
       IncrementEpoch(thr);
-      // 'ReX' filter: add mutex to the thread context
+#if TSAN_REX_FILTER
       if (g_filter)
         thr->filter_ctx.process_unlock(addr);
+#endif
     }
   }
   if (report_bad_unlock)
@@ -424,9 +427,10 @@ void MutexReadOrWriteUnlock(ThreadState *thr, uptr pc, uptr addr) {
     }
     if (released) {
       IncrementEpoch(thr);
-      // 'ReX' filter: add mutex to the thread context
+#if TSAN_REX_FILTER
       if (g_filter)
         thr->filter_ctx.process_unlock(addr);
+#endif
     }
   }
   if (report_bad_unlock)
