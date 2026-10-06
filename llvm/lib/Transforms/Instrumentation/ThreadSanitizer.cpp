@@ -564,6 +564,24 @@ static cl::opt<bool> ClPhaseGuardStrict(
     cl::desc("Phase guard: make a failed check a compile error instead of a "
              "warning and a run-time latch"),
     cl::Hidden);
+static cl::opt<bool> ClPhaseDerive(
+    "tsan-phase-derive", cl::init(false),
+    cl::desc("Phase guard, AUTO-BIO: in tsan-phase-summary (-tsan-whole-program), "
+             "derive spec lines over the whole program and write them into the "
+             "record; in each unit's compile (-tsan-use-analysis-summaries), "
+             "read them into the spec, refusing without them"),
+    cl::Hidden);
+static cl::opt<bool> ClPhaseDeriveReport(
+    "tsan-phase-derive-report", cl::init(false),
+    cl::desc("tsan-phase-summary: print the phase-guard spec lines the "
+             "whole-program rules derive on top of the spec given (AUTO-BIO), "
+             "and write nothing"),
+    cl::Hidden);
+static cl::opt<bool> ClPhaseContainerReport(
+    "tsan-phase-container-report", cl::init(false),
+    cl::desc("Print the role the config-table proof's container check gives "
+             "each dict.c function it checks (P-DICT as a check)"),
+    cl::Hidden);
 static cl::opt<bool> ClPhaseConfigTableProof(
     "tsan-phase-config-table-proof", cl::init(false),
     cl::desc("Phase guard: a config table's module refuses the table unless "
@@ -2044,27 +2062,47 @@ struct PhaseSpec {
   std::string Error;
 };
 
-/// The spec named by -tsan-phase-guard-spec, read once; nullptr without one.
-const PhaseSpec *phaseSpec() {
-  static std::optional<PhaseSpec> Spec;
-  if (ClPhaseGuardSpec.empty())
-    return nullptr;
-  if (Spec)
-    return &*Spec;
-  Spec.emplace();
-  auto Buf = MemoryBuffer::getFile(ClPhaseGuardSpec);
-  if (!Buf) {
-    Spec->Error = "cannot read " + ClPhaseGuardSpec;
-    return &*Spec;
+/// AUTO-BIO's derivation (phaseDeriveSpec): the candidate spec it is trying,
+/// in place of the file's, and what the checks refused or asked for while it
+/// tries one, in place of refusing.
+static const PhaseSpec *PhaseSpecOverride = nullptr;
+struct PhaseDeriveState {
+  std::vector<std::string> Refusals;
+  /// A lock-scoped list passed to a function at an argument index.
+  SmallVector<std::pair<std::string, unsigned>, 4> HelperCands;
+  /// A function a fresh check needed as fresh: a slot's value, or a callee
+  /// of a fresh function's allocation.
+  StringSet<> FreshCands;
+  /// A function a startup helper calls that is defined in the program.
+  StringSet<> HelperCallCands;
+};
+static PhaseDeriveState *PhaseDerive = nullptr;
+
+/// The module's assembler text, once per module while AUTO-BIO's derivation
+/// runs (it asks for every global, many times over); computed afresh
+/// otherwise, as before.
+static const std::string &phaseModuleAsm(const Module &M) {
+  static const Module *For = nullptr;
+  static std::string Asm;
+  if (!PhaseDerive || For != &M) {
+    Asm = collectModuleAsm(M);
+    For = PhaseDerive ? &M : nullptr;
   }
+  return Asm;
+}
+
+/// Parses a spec's text (the file's, and under AUTO-BIO the derived lines
+/// after it).
+static PhaseSpec phaseParseSpecText(const std::string &Text) {
+  PhaseSpec Out;
   // The runtime compares the modules' hashes; 0 means "no spec".
-  Spec->Hash = xxh3_64bits((*Buf)->getBuffer()) | 1;
+  Out.Hash = xxh3_64bits(Text) | 1;
   auto Ref = [](StringRef S) {
     auto [G, F] = S.split('.');
     return PhaseSpec::ObjRef{G.str(), F.str(), std::nullopt};
   };
   SmallVector<StringRef, 32> Lines;
-  (*Buf)->getBuffer().split(Lines, '\n');
+  StringRef(Text).split(Lines, '\n');
   for (unsigned N = 0; N < Lines.size(); ++N) {
     StringRef L = Lines[N].split('#').first.trim();
     if (L.empty())
@@ -2072,40 +2110,40 @@ const PhaseSpec *phaseSpec() {
     SmallVector<StringRef, 4> W;
     L.split(W, ' ', -1, /*KeepEmpty=*/false);
     if (W[0] == "park-atomic" && W.size() == 2)
-      Spec->Atomics.push_back(Ref(W[1]));
+      Out.Atomics.push_back(Ref(W[1]));
     else if (W[0] == "park-mutex" && W.size() == 2)
-      Spec->Mutexes.push_back(Ref(W[1]));
+      Out.Mutexes.push_back(Ref(W[1]));
     else if (W[0] == "park-cond" && W.size() == 3)
-      Spec->Conds.push_back({Ref(W[1]), Ref(W[2])});
+      Out.Conds.push_back({Ref(W[1]), Ref(W[2])});
     else if (W[0] == "start-routine" && W.size() == 2)
-      Spec->StartRoutines.insert(W[1]);
+      Out.StartRoutines.insert(W[1]);
     else if (W[0] == "park-function") {
       // The park-region design is retired (audit A43); a spec that still
       // names park functions was written for it.
-      Spec->Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
+      Out.Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
                      ": park-function is retired; name a thread start routine "
                      "the runtime should count from its first release with "
                      "start-routine")
                         .str();
-      return &*Spec;
+      return Out;
     }
     else if (W[0] == "latch-function" && W.size() == 2)
-      Spec->LatchFunctions.insert(W[1]);
+      Out.LatchFunctions.insert(W[1]);
     else if (W[0] == "lock-scoped-helper" && W.size() == 3) {
       unsigned Idx;
       if (W[2].getAsInteger(10, Idx)) {
-        Spec->Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
+        Out.Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
                        ": expected an argument index, got '" + W[2] + "'")
                           .str();
-        return &*Spec;
+        return Out;
       }
-      Spec->LockScopedHelpers[W[1]].push_back(Idx);
+      Out.LockScopedHelpers[W[1]].push_back(Idx);
     } else if (W[0] == "startup-helper" && W.size() == 2)
-      Spec->StartupHelpers.insert(W[1]);
+      Out.StartupHelpers.insert(W[1]);
     else if (W[0] == "fresh" && W.size() == 2)
-      Spec->Fresh.insert(W[1]);
+      Out.Fresh.insert(W[1]);
     else if (W[0] == "config-table" && (W.size() == 2 || W.size() == 3))
-      Spec->ConfigTables[W[1]] = W.size() == 3 ? W[2].str() : "";
+      Out.ConfigTables[W[1]] = W.size() == 3 ? W[2].str() : "";
     else if (W[0] == "frozen" && (W.size() == 2 || W.size() == 3)) {
       PhaseSpec::ObjRef R = Ref(W[1]);
       if (W.size() == 3) {
@@ -2113,19 +2151,19 @@ const PhaseSpec *phaseSpec() {
         uint64_t Off, Size;
         if (!W[2].starts_with("@") || O.getAsInteger(0, Off) ||
             Z.getAsInteger(0, Size)) {
-          Spec->Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
+          Out.Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
                          ": expected @OFFSET:SIZE, got '" + W[2] + "'")
                             .str();
-          return &*Spec;
+          return Out;
         }
         R.At = {Off, Size};
       }
-      Spec->Frozen.push_back(R);
+      Out.Frozen.push_back(R);
     }
     else if (W[0] == "handler" && W.size() == 2)
-      Spec->Handlers.insert(W[1]);
+      Out.Handlers.insert(W[1]);
     else if (W[0] == "lock-scoped" && W.size() == 3)
-      Spec->LockScoped[W[1]] = W[2].str();
+      Out.LockScoped[W[1]] = W[2].str();
     else if ((W[0] == "exclude-all" || W[0] == "exclude-writes") &&
              (W.size() == 2 || W.size() == 3)) {
       PhaseSpec::ObjRef R = Ref(W[1]);
@@ -2134,21 +2172,80 @@ const PhaseSpec *phaseSpec() {
         uint64_t Off, Size;
         if (!W[2].starts_with("@") || O.getAsInteger(0, Off) ||
             Z.getAsInteger(0, Size)) {
-          Spec->Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
+          Out.Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
                          ": expected @OFFSET:SIZE, got '" + W[2] + "'")
                             .str();
-          return &*Spec;
+          return Out;
         }
         R.At = {Off, Size};
       }
-      Spec->Excluded.push_back({R, W[0] == "exclude-all"});
+      Out.Excluded.push_back({R, W[0] == "exclude-all"});
     } else {
-      Spec->Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
+      Out.Error = (Twine(ClPhaseGuardSpec) + ":" + Twine(N + 1) +
                      ": cannot parse '" + L + "'")
                         .str();
-      return &*Spec;
+      return Out;
     }
   }
+  return Out;
+}
+
+/// The spec named by -tsan-phase-guard-spec, read once; nullptr without one.
+const PhaseSpec *phaseSpec() {
+  if (PhaseSpecOverride)
+    return PhaseSpecOverride;
+  static std::optional<PhaseSpec> Spec;
+  if (ClPhaseGuardSpec.empty())
+    return nullptr;
+  if (Spec)
+    return &*Spec;
+  auto Buf = MemoryBuffer::getFile(ClPhaseGuardSpec);
+  if (!Buf) {
+    Spec.emplace();
+    Spec->Error = "cannot read " + ClPhaseGuardSpec;
+    return &*Spec;
+  }
+  // AUTO-BIO: the lines the whole-program pass derived, from the record, after
+  // the file's (each checked here as the file's are). Every unit that reads
+  // them reads the same lines, and they are part of the hash, so a unit
+  // compiled with another spec fails the runtime's hash check.
+  std::string Text = (*Buf)->getBuffer().str();
+  if (ClPhaseDerive && !ClPhaseConfigTableProof)
+    report_fatal_error("tsan phase guard: -tsan-phase-derive needs "
+                       "-tsan-phase-config-table-proof",
+                       /*gen_crash_diag=*/false);
+  if (ClPhaseDerive && !TsanWholeProgram) {
+    std::ifstream In;
+    std::string Derived, Line;
+    std::optional<std::string> Want, WantBase;
+    if (TsanUseAnalysisSummaries && openSummary(In, "phase_summary.txt"))
+      while (std::getline(In, Line)) {
+        if (StringRef(Line).starts_with("phase-derived-spec "))
+          Want = Line.substr(19);
+        else if (StringRef(Line).starts_with("phase-derived-base "))
+          WantBase = Line.substr(19);
+        else if (StringRef(Line).starts_with("phase-derived "))
+          Derived += Line.substr(14) + "\n";
+      }
+    // The lines were derived on top of a base spec: this unit's must be it
+    // (A60 L3).
+    if (WantBase && *WantBase != utohexstr(xxh3_64bits((*Buf)->getBuffer()))) {
+      Spec.emplace();
+      Spec->Error = "-tsan-phase-derive: the whole-program record was derived "
+                    "on top of another spec file";
+      return &*Spec;
+    }
+    if (!Want || !WantBase || *Want != utohexstr(xxh3_64bits(Derived))) {
+      Spec.emplace();
+      Spec->Error = Want ? "-tsan-phase-derive: the whole-program record's "
+                           "derived lines do not match their digest"
+                         : "-tsan-phase-derive: no derived spec in the "
+                           "whole-program record";
+      return &*Spec;
+    }
+    Text += "\n" + Derived;
+  }
+  Spec = phaseParseSpecText(Text);
   return &*Spec;
 }
 
@@ -2725,8 +2822,23 @@ private:
   unsigned phaseStartRegion(Function &F, bool Latches);
   /// The instructions that ended the last start region walked.
   SmallVector<Instruction *, 4> PhaseRegionEnds;
+  /// AUTO-BIO's derivation: each instruction of a start region that fails its
+  /// check, and whether it is a startup helper's argument (a latch only when
+  /// the argument is not null).
+  std::vector<std::pair<Instruction *, bool>> *PhaseFailsOut = nullptr;
   void phaseStartRoutine(Function &F);
   void phaseInsertCondLatches();
+
+public:
+  /// AUTO-BIO: the spec lines a whole-program rule derives for the linked
+  /// module Mod, on top of the spec given (phaseDeriveSpec).
+  std::vector<std::string> phaseDeriveSpec(Module &Mod);
+  std::vector<std::string>
+  phaseDeriveRound(Module &Mod, StringSet<> &NoRoutine,
+                   std::set<std::pair<std::string, std::string>> &NoLs,
+                   StringSet<> &NoExcl, bool &Again);
+
+private:
   /// -tsan-de-no-assumed-finite, post-dominance: the current function's loop
   /// counts computed without assumed finiteness.
   DenseMap<const Loop *, std::pair<bool, bool>> NoAssumedFiniteCounts;
@@ -3022,6 +3134,10 @@ FunctionCallee phaseEntry(Module &M, StringRef Name, Type *Ret,
 /// warning and a call to __tsan_phase_latch_off in the module's phase
 /// constructor, which turns the guard off for the whole process.
 void phaseRefuse(Module &M, const Twine &Why) {
+  if (PhaseDerive) {
+    PhaseDerive->Refusals.push_back(Why.str());
+    return;
+  }
   if (ClPhaseGuardStrict)
     report_fatal_error("tsan phase guard refused: " + Why,
                        /*gen_crash_diag=*/false);
@@ -3338,7 +3454,7 @@ void phaseCheckEscapes(Module &M, const PhaseSpec &Spec) {
       return false;
     return phaseInConfigTableAt(C, At, M, Spec);
   };
-  const std::string Asm = collectModuleAsm(M);
+  const std::string &Asm = phaseModuleAsm(M);
   for (const Member &Mb : Members) {
     // A spec object in a named section or named by module asm has uses the
     // IR does not show (A48b L2, as A47b M5 for admitted ones).
@@ -3458,7 +3574,7 @@ static std::optional<unsigned> phaseAdmissible(const GlobalVariable &G) {
   // A global in a named section (__start_/__stop_) or named by module asm
   // has uses the IR does not show (A47b M5).
   if (G.hasSection() ||
-      isReachableOutsideIR(G, collectModuleAsm(*G.getParent())))
+      isReachableOutsideIR(G, phaseModuleAsm(*G.getParent())))
     return std::nullopt;
   bool Bad = false;
   const unsigned Uses = phaseAddressUses(G, Bad);
@@ -3725,9 +3841,12 @@ phaseMemberPtrUses(const Value *V0, SmallPtrSetImpl<const Argument *> &Params,
 /// stored through, compared, or passed to a function of this module whose
 /// parameter obeys the same. A pointer to the field itself may only be loaded
 /// from or stored through. Stores through a member pointer keep their checks
-/// (phaseExcluded's config-module rule). Anything else refuses.
+/// (phaseExcluded's config-module rule). Anything else refuses. On a linked
+/// module (the derivation), OnlyUnit: the table's own unit's functions only, as
+/// its own compile sees them.
 void phaseCheckConfigTable(Module &M, const PhaseSpec &Spec,
-                           SmallPtrSetImpl<const Value *> &Checked) {
+                           SmallPtrSetImpl<const Value *> &Checked,
+                           bool OnlyUnit = false) {
   const DataLayout &DL = M.getDataLayout();
   for (const auto &E : Spec.ConfigTables) {
     GlobalVariable *G = M.getGlobalVariable(E.getKey(), true);
@@ -3735,7 +3854,7 @@ void phaseCheckConfigTable(Module &M, const PhaseSpec &Spec,
       continue;
     // A table in a named section, or one module asm names, has uses the IR
     // does not show (A53 M2, as for the spec's other objects).
-    if (G->hasSection() || isReachableOutsideIR(*G, collectModuleAsm(M)))
+    if (G->hasSection() || isReachableOutsideIR(*G, phaseModuleAsm(M)))
       return phaseRefuse(M, "config-table " + E.getKey() +
                                 " is reachable outside this module's IR");
     const StringRef Field = E.getValue();
@@ -3765,8 +3884,9 @@ void phaseCheckConfigTable(Module &M, const PhaseSpec &Spec,
     // pointer): proved by the whole-program record, or a premise. Under
     // -tsan-phase-config-table-proof only the record will do.
     // The record's line must name this table's own source by its checksum
-    // (A57 L2), so a definition without one cannot be matched.
-    {
+    // (A57 L2), so a definition without one cannot be matched. The
+    // derivation (OnlyUnit) runs the proof itself.
+    if (!OnlyUnit) {
       bool Proved = false;
       std::string Program;
       const StringRef Own = phaseUnitSum(phaseUnitOf(*G));
@@ -3852,6 +3972,21 @@ void phaseCheckConfigTable(Module &M, const PhaseSpec &Spec,
     // phis and selects are followed (a phi of the field and another address
     // counts as the field). A GEP moving off the field is another member's
     // address. Anything else refuses (A48b H1).
+    const DIScope *CU = nullptr;
+    if (OnlyUnit) {
+      SmallVector<DIGlobalVariableExpression *, 1> GVEs;
+      G->getDebugInfo(GVEs);
+      if (!GVEs.empty())
+        CU = GVEs[0]->getVariable()->getScope();
+    }
+    // Whether an instruction lies outside the unit the check stands for.
+    auto Elsewhere = [&](const User *Usr) {
+      const auto *I = dyn_cast<Instruction>(Usr);
+      if (!OnlyUnit || !I)
+        return false;
+      const DISubprogram *SP = I->getFunction()->getSubprogram();
+      return !CU || !SP || SP->getUnit() != CU;
+    };
     auto FieldUses = [&](const Value *FP) -> std::optional<std::string> {
       SmallVector<const Value *, 8> Work{FP};
       SmallPtrSet<const Value *, 16> Seen;
@@ -3861,6 +3996,8 @@ void phaseCheckConfigTable(Module &M, const PhaseSpec &Spec,
           continue;
         for (const Use &U : V->uses()) {
           const User *Usr = U.getUser();
+          if (Elsewhere(Usr))
+            continue;
           if (const auto *LI = dyn_cast<LoadInst>(Usr)) {
             if (!LI->getType()->isPointerTy())
               return std::string("is loaded as something other than a "
@@ -3935,6 +4072,9 @@ void phaseCheckConfigTable(Module &M, const PhaseSpec &Spec,
     for (Function &F : M) {
       if (F.isDeclaration())
         continue;
+      if (OnlyUnit && (!CU || !F.getSubprogram() ||
+                       F.getSubprogram()->getUnit() != CU))
+        continue; // as Elsewhere
       for (Instruction &I : instructions(F)) {
         if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && IsField(GEP)) {
           if (auto Bad = FieldUses(GEP))
@@ -5206,7 +5346,7 @@ static bool allLoadsAcquire(const GlobalVariable *G) {
     return false; // address taken, GEP, call: readers we cannot see
   }
   // Last: it reads all of the module's assembler text.
-  return !isReachableOutsideIR(*G, collectModuleAsm(*G->getParent()));
+  return !isReachableOutsideIR(*G, phaseModuleAsm(*G->getParent()));
 }
 
 // The escape sites of an access's object that lie on paths after the access,
@@ -9118,6 +9258,491 @@ static bool phaseFreesOnly(const Function &F, unsigned No, unsigned Depth = 0) {
   return true;
 }
 
+/// P-DICT checked (p-dict-check-design.md): the container unit U (dict.c, the
+/// one beside the config table's source) on the linked program. Kinds come from
+/// DWARF: D (dict *), E (dictEntry *), I (dictIterator *), Y (dictType *), T (a
+/// table: dictEntry **), V and K (the values and keys U is handed: void *
+/// parameters, the entry's v and key members), F (memory U allocates), C (a
+/// callback loaded from a Y; its member names it) and P (a callback that is a
+/// parameter). Every function of U the proof's walk calls, and every function of
+/// U they call, must keep:
+///  C1 a V is never dereferenced, nor given to anything but the type's valDup or
+///     valDestructor (argument 1, the dict at 0) or to U's own functions;
+///  C2 a stored D, E, I, T, V, K or F goes only into D, E, I, T or F memory, a
+///     local, or an out-parameter (a caller's slot, recorded);
+///  C3 a D, E, I, T, K or F goes only to U's own functions, the type's callbacks
+///     (the dict at argument 0, a key where the member takes one), a function
+///     that only frees, or a callback parameter (the dict alone, recorded);
+///  C4 a Y is stored only into a D that U allocates (the creating function, or
+///     a static one every call of which passes such a D), and is used only to
+///     load callbacks from or to compare.
+/// Each such function also gets its role (C5) from what it returns, adds and
+/// hands out, for the proof's dispatch: "create", "find" and "next" (an entry),
+/// "fetch" (a value), "iter", "add" (stores argument 2 as a value), "empty"
+/// (hands the dict to a callback parameter), "inert"; anything else has none,
+/// which the proof refuses. Why: the first failure, with the instruction.
+struct PhaseContainer {
+  std::map<const Function *, std::string> Roles;
+};
+static bool phaseCheckContainer(Module &M, const DebugInfoFinder &DIF,
+                                const std::string &UnitDir,
+                                const SmallVectorImpl<const Function *> &Roots,
+                                PhaseContainer &Out, std::string &Why) {
+  // S: the address of a slot that holds an entry (a table slot, an
+  // iterator's entry members, an entry's next).
+  enum Kind { None, Dk, Ek, Ik, Yk, Tk, Vk, Kk, Fk, Ck, Pk, Ok, Sk };
+  auto Name = [](Kind K) {
+    static const char *N[] = {"none", "a dict",  "an entry", "an iterator",
+                              "a dict type", "a table", "a value", "a key",
+                              "U's memory", "a type callback",
+                              "a callback parameter", "an opaque pointer",
+                              "an entry slot"};
+    return std::string(N[K]);
+  };
+  auto InU = [&](const Function *F) {
+    const DIFile *U = F && !F->isDeclaration() ? phaseUnitOf(*F) : nullptr;
+    return U && phaseUnitName(U) == "dict.c" && phaseUnitDir(U) == UnitDir;
+  };
+  auto Off = [&](StringRef S, StringRef Mb) {
+    auto O = phaseDIMemberOffset(DIF, S, Mb);
+    return O ? int64_t(*O) : int64_t(-1);
+  };
+  const int64_t DType = Off("dict", "type"), DTab = Off("dict", "ht_table");
+  const int64_t EKey = Off("dictEntry", "key"), EVal = Off("dictEntry", "v"),
+                ENext = Off("dictEntry", "next");
+  const int64_t ID = Off("dictIterator", "d"),
+                IEntry = Off("dictIterator", "entry"),
+                INext = Off("dictIterator", "nextEntry");
+  std::map<int64_t, std::string> YMembers;
+  for (StringRef Mb : {"hashFunction", "keyDup", "valDup", "keyCompare",
+                       "keyDestructor", "valDestructor", "expandAllowed",
+                       "dictEntryMetadataBytes"})
+    if (int64_t O = Off("dictType", Mb); O >= 0)
+      YMembers[O] = Mb.str();
+  if (DType < 0 || DTab < 0 || EKey < 0 || EVal < 0 || ENext < 0) {
+    Why = "the debug info has no single layout of dict and dictEntry";
+    return false;
+  }
+  // A DWARF type's kind: a pointer to dict, dictEntry, dictIterator or
+  // dictType; a pointer to a dictEntry pointer; void *; a function pointer.
+  std::function<Kind(const DIType *)> KindOf = [&](const DIType *T) -> Kind {
+    auto Strip = [](const DIType *T) {
+      while (const auto *DT = dyn_cast_or_null<DIDerivedType>(T)) {
+        auto Tag = DT->getTag();
+        if (Tag != dwarf::DW_TAG_typedef && Tag != dwarf::DW_TAG_const_type &&
+            Tag != dwarf::DW_TAG_volatile_type &&
+            Tag != dwarf::DW_TAG_restrict_type)
+          break;
+        T = DT->getBaseType();
+      }
+      return T;
+    };
+    T = Strip(T);
+    const auto *P = dyn_cast_or_null<DIDerivedType>(T);
+    if (!P || P->getTag() != dwarf::DW_TAG_pointer_type)
+      return None;
+    const DIType *B = Strip(P->getBaseType());
+    if (!B)
+      return Ok; // void *
+    if (isa<DISubroutineType>(B))
+      return Pk;
+    if (const auto *CT = dyn_cast<DICompositeType>(B)) {
+      StringRef N = CT->getName();
+      if (N == "dict")
+        return Dk;
+      if (N == "dictEntry")
+        return Ek;
+      if (N == "dictIterator")
+        return Ik;
+      if (N == "dictType")
+        return Yk;
+      return None;
+    }
+    if (const auto *PP = dyn_cast<DIDerivedType>(B);
+        PP && PP->getTag() == dwarf::DW_TAG_pointer_type)
+      if (const auto *CT = dyn_cast_or_null<DICompositeType>(Strip(PP->getBaseType()));
+          CT && CT->getName() == "dictEntry")
+        return Tk;
+    return None;
+  };
+  auto ParamKind = [&](const Function &F, unsigned No) -> Kind {
+    const DISubprogram *SP = F.getSubprogram();
+    if (!SP || !SP->getType())
+      return None;
+    auto Ts = SP->getType()->getTypeArray();
+    return No + 1 < Ts.size() ? KindOf(Ts[No + 1]) : None;
+  };
+  auto RetKind = [&](const Function &F) -> Kind {
+    const DISubprogram *SP = F.getSubprogram();
+    if (!SP || !SP->getType() || SP->getType()->getTypeArray().size() == 0)
+      return None;
+    return KindOf(SP->getType()->getTypeArray()[0]);
+  };
+  // The functions to check: the roots and U's functions they call.
+  std::vector<const Function *> Fns;
+  DenseSet<const Function *> InFns;
+  for (const Function *R : Roots)
+    if (InU(R) && InFns.insert(R).second)
+      Fns.push_back(R);
+  for (size_t I = 0; I < Fns.size(); ++I)
+    for (const Instruction &In : instructions(*Fns[I]))
+      if (const auto *CB = dyn_cast<CallBase>(&In))
+        if (const Function *C = CB->getCalledFunction();
+            C && InU(C) && InFns.insert(C).second)
+          Fns.push_back(C);
+  auto IsAlloc = [](const Function *C) {
+    if (!C)
+      return false;
+    StringRef N = C->getName();
+    return N == "malloc" || N == "calloc" || N == "zmalloc" ||
+           N == "zcalloc" || N == "ztrymalloc" || N == "ztrycalloc";
+  };
+  // A function's void * parameters that become values: stored into a value
+  // slot or container memory, or given to U at such a position (fixpoint).
+  DenseMap<const Function *, std::set<unsigned>> ValueParams;
+  // The kind of a value in F (V: an opaque pointer from a value parameter).
+  std::function<Kind(const Value *, unsigned)> KindIn;
+  auto Fail = [&](const Instruction &I, const Twine &What) {
+    std::string Txt;
+    raw_string_ostream OS(Txt);
+    I.print(OS);
+    Why = "dict.c, " + I.getFunction()->getName().str() + ": " + What.str() +
+          " (" + StringRef(Txt).trim().substr(0, 100).str() + ")";
+    return false;
+  };
+  // The base kind and constant offset of a pointer.
+  // A variable index (a table slot, or an array member such as ht_table[i])
+  // sets Var and is stepped over: O is then the constant offset of the
+  // array's start.
+  auto BaseOf = [&](const Value *P, int64_t &O, bool &Var) -> const Value * {
+    O = 0;
+    Var = false;
+    const Value *B = P;
+    for (unsigned I = 0; I < 8; ++I) {
+      APInt A(64, 0);
+      B = B->stripAndAccumulateConstantOffsets(M.getDataLayout(), A, true);
+      O += A.getSExtValue();
+      const auto *GEP = dyn_cast<GEPOperator>(B);
+      if (!GEP)
+        break;
+      Var = true;
+      B = GEP->getPointerOperand();
+    }
+    return B->stripPointerCasts();
+  };
+  // Fresh memory joined with a struct kind is that kind (it is one).
+  auto Join = [&](Kind A, Kind B) -> Kind {
+    if (A == None || A == B)
+      return B;
+    if (B == None)
+      return A;
+    if (A == Fk && (B == Dk || B == Ek || B == Ik))
+      return B;
+    if (B == Fk && (A == Dk || A == Ek || A == Ik))
+      return A;
+    if ((A == Sk && B == Tk) || (A == Tk && B == Sk))
+      return Sk;
+    return Ok;
+  };
+  DenseMap<const Value *, Kind> Memo;
+  KindIn = [&](const Value *V, unsigned Depth) -> Kind {
+    V = V->stripPointerCasts();
+    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V) || Depth > 24)
+      return None;
+    if (auto It = Memo.find(V); It != Memo.end())
+      return It->second;
+    Memo[V] = None; // a cycle: judged by its other inputs
+    Kind K = None;
+    if (const auto *A = dyn_cast<Argument>(V)) {
+      K = ParamKind(*A->getParent(), A->getArgNo());
+      if (K == Ok && ValueParams.lookup(A->getParent()).count(A->getArgNo()))
+        K = Vk;
+    } else if (const auto *LI = dyn_cast<LoadInst>(V)) {
+      int64_t O;
+      bool Var;
+      const Value *B = BaseOf(LI->getPointerOperand(), O, Var);
+      Kind BK = KindIn(B, Depth + 1);
+      if (BK == Dk && O == DType)
+        K = Yk;
+      else if (BK == Dk && (O == DTab || O == DTab + 8))
+        K = Tk;
+      else if (BK == Tk || BK == Sk)
+        K = Ek;
+      else if (BK == Ek && O == ENext)
+        K = Ek;
+      else if (BK == Ek && O == EKey)
+        K = Kk;
+      else if (BK == Ek && O == EVal && LI->getType()->isPointerTy())
+        K = Vk;
+      else if (BK == Ik && O == ID)
+        K = Dk;
+      else if (BK == Ik && (O == IEntry || O == INext))
+        K = Ek;
+      else if (BK == Yk && YMembers.count(O))
+        K = Ck;
+      else if (BK == Vk)
+        K = Ok; // judged by C1 at the load
+      else if (LI->getType()->isPointerTy() && BK != None && BK != Fk)
+        K = Ok;
+    } else if (const auto *CB = dyn_cast<CallBase>(V)) {
+      const Function *C = CB->getCalledFunction();
+      if (IsAlloc(C))
+        K = Fk;
+      else if (C && InU(C))
+        K = RetKind(*C) == Ok ? Ok : RetKind(*C);
+    } else if (const auto *Phi = dyn_cast<PHINode>(V)) {
+      for (const Value *In : Phi->incoming_values())
+        K = Join(K, KindIn(In, Depth + 1));
+    } else if (const auto *Sel = dyn_cast<SelectInst>(V)) {
+      K = Join(KindIn(Sel->getTrueValue(), Depth + 1),
+               KindIn(Sel->getFalseValue(), Depth + 1));
+    } else if (const auto *GEP = dyn_cast<GEPOperator>(V)) {
+      // A member's address: its object's kind (the offset is the access's),
+      // or a slot that holds an entry.
+      int64_t O;
+      bool Var;
+      const Value *B = BaseOf(GEP, O, Var);
+      Kind BK = KindIn(B, Depth + 1);
+      if ((BK == Ik && (O == IEntry || O == INext)) || (BK == Ek && O == ENext))
+        K = Sk;
+      else
+        K = BK;
+    } else if (const auto *AI = dyn_cast<AllocaInst>(V)) {
+      // A local given to U where an entry slot is taken (dictAddRaw's
+      // existing): a slot holding an entry, as a table's.
+      for (const Use &U : AI->uses())
+        if (const auto *CB = dyn_cast<CallBase>(U.getUser()))
+          if (const Function *C = CB->getCalledFunction();
+              C && InU(C) && CB->isArgOperand(&U) &&
+              ParamKind(*C, CB->getArgOperandNo(&U)) == Tk)
+            K = Tk;
+    }
+    Memo[V] = K;
+    return K;
+  };
+  // Every pointer U is handed or holds: values and keys alike (an opaque
+  // pointer is a value or a key whose role is not known).
+  auto Tracked = [](Kind K) {
+    return K == Dk || K == Ek || K == Ik || K == Tk || K == Vk || K == Kk ||
+           K == Fk || K == Yk || K == Ok || K == Sk;
+  };
+  auto Opaque = [](Kind K) { return K == Vk || K == Kk || K == Ok; };
+  // Value parameters: a fixpoint over stores into value slots and container
+  // memory, and over calls within U.
+  for (bool Grew = true; Grew;) {
+    Grew = false;
+    Memo.clear();
+    for (const Function *F : Fns)
+      for (const Instruction &I : instructions(*F)) {
+        auto Mark = [&](const Value *X) {
+          if (const auto *A = dyn_cast<Argument>(X->stripPointerCasts());
+              A && ParamKind(*A->getParent(), A->getArgNo()) == Ok)
+            Grew |= ValueParams[A->getParent()].insert(A->getArgNo()).second;
+        };
+        if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+          int64_t O;
+          bool Var;
+          const Value *B = BaseOf(SI->getPointerOperand(), O, Var);
+          Kind BK = KindIn(B, 0);
+          if ((BK == Ek || BK == Fk) && O == EVal)
+            Mark(SI->getValueOperand());
+        } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          const Function *C = CB->getCalledFunction();
+          if (C && InU(C))
+            for (unsigned A : ValueParams.lookup(C))
+              if (A < CB->arg_size())
+                Mark(CB->getArgOperand(A));
+          // The type's valDup and valDestructor take a value at argument 1.
+          if (!C && KindIn(CB->getCalledOperand(), 0) == Ck && CB->arg_size() > 1) {
+            int64_t O;
+            bool Var;
+            const auto *L = dyn_cast<LoadInst>(CB->getCalledOperand()->stripPointerCasts());
+            if (L) {
+              BaseOf(L->getPointerOperand(), O, Var);
+              if (YMembers.count(O) && (YMembers[O] == "valDup" ||
+                                        YMembers[O] == "valDestructor"))
+                Mark(CB->getArgOperand(1));
+            }
+          }
+        }
+      }
+  }
+  Memo.clear();
+  // The checks.
+  DenseMap<const Function *, std::set<unsigned>> OutParams, DictToParamCb;
+  for (const Function *F : Fns)
+    for (const Instruction &I : instructions(*F)) {
+      if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+        int64_t O;
+        bool Var;
+        if (Kind BK = KindIn(BaseOf(LI->getPointerOperand(), O, Var), 0);
+            Opaque(BK))
+          return Fail(I, Name(BK) + " is dereferenced (C1)");
+        continue;
+      }
+      if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+        int64_t O;
+        bool Var;
+        const Value *B = BaseOf(SI->getPointerOperand(), O, Var);
+        Kind BK = KindIn(B, 0);
+        if (Opaque(BK))
+          return Fail(I, Name(BK) + " is dereferenced (C1)");
+        Kind VK = KindIn(SI->getValueOperand(), 0);
+        if (VK == Yk && !(BK == Fk || (BK == Dk && isa<Argument>(B))))
+          return Fail(I, "a dict type is stored other than into a new dict (C4)");
+        // The type member of an existing dict is written only where it is
+        // set up (below), whatever is stored.
+        if (BK == Dk && O == DType && VK != Yk)
+          return Fail(I, "a dict's type is rewritten (C4)");
+        if ((VK == Yk && BK == Dk) || (BK == Dk && O == DType)) {
+          // A static function every call of which passes U's new memory.
+          const auto *A = cast<Argument>(B);
+          const Function *PF = A->getParent();
+          if (!PF->hasLocalLinkage() || PF->hasAddressTaken())
+            return Fail(I, "a dict type is stored into a dict the function did "
+                           "not allocate (C4)");
+          for (const User *U : PF->users()) {
+            const auto *CB = dyn_cast<CallBase>(U);
+            if (!CB || !InU(CB->getFunction()) ||
+                KindIn(CB->getArgOperand(A->getArgNo()), 0) != Fk)
+              return Fail(I, "a dict type is stored into a dict not newly "
+                             "allocated by every caller (C4)");
+          }
+        }
+        if (!Tracked(VK))
+          continue;
+        // A dictEntry ** parameter is a caller's slot (dictAddRaw's
+        // existing), not the dict's table: an out-parameter.
+        if (const auto *A = dyn_cast<Argument>(B);
+            A && (BK == Tk || BK == None || BK == Ok)) {
+          OutParams[F].insert(A->getArgNo());
+          continue;
+        }
+        if (BK == Dk || BK == Ek || BK == Ik || BK == Tk || BK == Fk ||
+            BK == Sk || isa<AllocaInst>(B))
+          continue;
+        return Fail(I, Name(VK) + " is stored outside the dict's own memory (C2)");
+      }
+      if (const auto *MI = dyn_cast<MemIntrinsic>(&I)) {
+        int64_t O;
+        bool Var;
+        if (Opaque(KindIn(BaseOf(MI->getDest(), O, Var), 0)))
+          return Fail(I, "an opaque pointer is written through (C1)");
+        if (const auto *MT = dyn_cast<MemTransferInst>(MI))
+          if (Opaque(KindIn(BaseOf(MT->getSource(), O, Var), 0)))
+            return Fail(I, "an opaque pointer is read through (C1)");
+        continue;
+      }
+      const auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || isa<DbgInfoIntrinsic>(CB) || CB->isLifetimeStartOrEnd())
+        continue;
+      const Function *C = CB->getCalledFunction();
+      if (C && InU(C))
+        continue; // judged in C
+      std::string Member;
+      Kind CK = C ? None : KindIn(CB->getCalledOperand(), 0);
+      if (CK == Ck)
+        if (const auto *L =
+                dyn_cast<LoadInst>(CB->getCalledOperand()->stripPointerCasts())) {
+          int64_t O;
+          bool Var;
+          BaseOf(L->getPointerOperand(), O, Var);
+          Member = YMembers.count(O) ? YMembers[O] : "";
+        }
+      for (unsigned A = 0; A < CB->arg_size(); ++A) {
+        Kind AK = KindIn(CB->getArgOperand(A), 0);
+        if (!Tracked(AK))
+          continue;
+        if (CK == Ck) {
+          const bool KeyMember = Member == "hashFunction" || Member == "keyDup" ||
+                                 Member == "keyCompare" ||
+                                 Member == "keyDestructor";
+          const bool ValMember = Member == "valDup" || Member == "valDestructor";
+          bool OK = (A == 0 && AK == Dk && Member != "hashFunction") ||
+                    ((AK == Kk || AK == Ok) && KeyMember &&
+                     (Member == "hashFunction" ? A == 0 : A >= 1)) ||
+                    ((AK == Vk || AK == Ok) && ValMember && A == 1);
+          if (!OK)
+            return Fail(I, Name(AK) + " is given to the type's " +
+                               (Member.empty() ? "callback" : Member) +
+                               " at argument " + Twine(A) + " (C3)");
+          continue;
+        }
+        if (CK == Pk) {
+          if (AK != Dk)
+            return Fail(I, Name(AK) + " is given to a callback parameter (C3)");
+          if (const auto *PA = dyn_cast<Argument>(
+                  CB->getCalledOperand()->stripPointerCasts()))
+            DictToParamCb[F].insert(PA->getArgNo());
+          continue;
+        }
+        if (Opaque(AK))
+          return Fail(I, Name(AK) + " is given to " +
+                             (C ? C->getName().str() : "an indirect call") +
+                             " (C1)");
+        if (C && phaseFreesOnly(*C, A))
+          continue;
+        return Fail(I, Name(AK) + " is given to " +
+                           (C ? C->getName().str() : "an indirect call") +
+                           " (C3)");
+      }
+      if (!C && CK != Ck && CK != Pk)
+        return Fail(I, "an indirect call that is no type callback (C3)");
+    }
+  // C5: roles.
+  for (const Function *F : Fns) {
+    std::vector<Kind> Ps;
+    for (unsigned A = 0; A < F->arg_size(); ++A) {
+      Kind K = ParamKind(*F, A);
+      if (K == Ok && ValueParams.lookup(F).count(A))
+        K = Vk;
+      Ps.push_back(K);
+    }
+    Kind R = RetKind(*F);
+    // The returned values must be of the declared kind (or null).
+    bool Consistent = true, Fresh = false;
+    for (const Instruction &I : instructions(*F))
+      if (const auto *RI = dyn_cast<ReturnInst>(&I))
+        if (const Value *RV = RI->getReturnValue();
+            RV && RV->getType()->isPointerTy()) {
+          Kind K = KindIn(RV, 0);
+          Fresh |= K == Fk;
+          if (K != None && K != R &&
+              !(K == Fk && (R == Dk || R == Ek || R == Ik)) &&
+              !(R == Ok && K == Vk))
+            Consistent = false;
+          if (R == Ok && K != Vk && K != None)
+            Consistent = false;
+        }
+    std::string Role;
+    const bool OutP = OutParams.lookup(F).size() > 0;
+    const bool Adds = ValueParams.lookup(F).count(2) && Ps.size() >= 3 &&
+                      Ps[0] == Dk;
+    if (!Consistent || OutP)
+      Role = "";
+    else if (R == Dk && Fresh && Ps.size() >= 1 && Ps[0] == Yk)
+      Role = "create";
+    else if (R == Ek && Ps.size() >= 1 && Ps[0] == Dk && !Adds)
+      Role = "find";
+    else if (R == Ek && Ps.size() == 1 && Ps[0] == Ik)
+      Role = "next";
+    else if (R == Ok && Ps.size() >= 1 && Ps[0] == Dk && !Adds)
+      Role = "fetch";
+    else if (R == Ik && Ps.size() >= 1 && Ps[0] == Dk)
+      Role = "iter";
+    else if (Adds && (R == None))
+      Role = "add";
+    else if (R == None && Ps.size() >= 2 && Ps[0] == Dk &&
+             DictToParamCb.lookup(F).count(1))
+      Role = "empty";
+    else if (R == None && Ps.size() >= 1 && (Ps[0] == Dk || Ps[0] == Ik) &&
+             ValueParams.lookup(F).empty() && DictToParamCb.lookup(F).empty())
+      Role = Ps[0] == Dk ? "inert" : "release-iterator";
+    Out.Roles[F] = Role;
+  }
+  return true;
+}
+
 /// CFG-TABLE by a check rather than a premise (cfg-table-proof.md), on the
 /// linked program (-tsan-whole-program): whether the bytes of the config table
 /// G's entries (D: the member-pointer field's offset, S: the entry size), and
@@ -9144,9 +9769,9 @@ static bool phaseFreesOnly(const Function &F, unsigned No, unsigned Depth = 0) {
 /// stores it) or a local, and passed only to the dict functions that store,
 /// find, iterate, delete and free; no other dict has its type, and the unit
 /// reads only its integer counters. A value read back from it (an entry's
-/// value slot, dictFetchValue) is a capability again. dict.c itself is trusted
-/// not to dereference a value or keep the dict, its entries or values but in
-/// its own tables: the premise P-DICT, far narrower than CFG-TABLE.
+/// value slot, dictFetchValue) is a capability again. What dict.c does with
+/// them is checked on its IR (phaseCheckContainer: P-DICT as a check), and the
+/// dict functions' roles come from that check, not from their names.
 static bool phaseProveConfigTable(Module &M, GlobalVariable &G, uint64_t D,
                                   uint64_t S, std::string &Why) {
   const DataLayout &DL = M.getDataLayout();
@@ -9332,12 +9957,45 @@ static bool phaseProveConfigTable(Module &M, GlobalVariable &G, uint64_t D,
   // dict.c: the one beside the table's source, not another file of that name
   // (A57 L2).
   const std::string TUDir = phaseUnitDir(TU);
+  // dict.c's functions that G's unit calls are checked as a container unit
+  // (P-DICT as a check); the proof dispatches on their roles, named as the
+  // functions that play them in Redis.
+  PhaseContainer Container;
+  {
+    SmallVector<const Function *, 16> Roots;
+    for (const Function &F : M)
+      if (!F.isDeclaration() && phaseUnitOf(F) == TU)
+        for (const Instruction &I : instructions(F))
+          if (const auto *CB = dyn_cast<CallBase>(&I))
+            if (const Function *C = CB->getCalledFunction();
+                C && !C->isDeclaration() && !is_contained(Roots, C))
+              Roots.push_back(C);
+    std::string CWhy;
+    const bool CheckOK = phaseCheckContainer(M, DIF, TUDir, Roots, Container, CWhy);
+    if (ClPhaseContainerReport) {
+      for (auto &[F, R] : Container.Roles)
+        errs() << "tsan phase guard: container role: " << F->getName() << " "
+               << (R.empty() ? std::string("(none)") : R) << "\n";
+      if (!CheckOK)
+        errs() << "tsan phase guard: container refused: " << CWhy << "\n";
+    }
+    if (!CheckOK) {
+      Why = CWhy;
+      return false;
+    }
+  }
   auto DictCallee = [&](const CallBase *CB) -> StringRef {
     const Function *F = CB->getCalledFunction();
-    const DIFile *U = F && !F->isDeclaration() ? phaseUnitOf(*F) : nullptr;
-    return U && phaseUnitName(U) == "dict.c" && phaseUnitDir(U) == TUDir
-               ? F->getName()
-               : StringRef();
+    auto It = F ? Container.Roles.find(F) : Container.Roles.end();
+    if (It == Container.Roles.end())
+      return StringRef();
+    static const StringMap<StringRef> Names = {
+        {"create", "dictCreate"},   {"find", "dictFind"},
+        {"next", "dictNext"},       {"fetch", "dictFetchValue"},
+        {"iter", "dictGetIterator"}, {"add", "dictAdd"},
+        {"empty", "dictEmpty"},     {"inert", "dictDelete"},
+        {"release-iterator", "dictReleaseIterator"}};
+    return Names.lookup(It->second);
   };
   // The dict type T a capability dict is created with: no valDup, a
   // valDestructor that only frees, and no callback that uses the dict it is
@@ -10554,6 +11212,60 @@ PreservedAnalyses PhaseSummaryPass::run(Module &M, ModuleAnalysisManager &) {
   // by its own unit (its name may have been renamed by the link).
   if (!TsanWholeProgram)
     return PreservedAnalyses::all();
+  if (ClPhaseDeriveReport) {
+    ThreadSanitizer TS;
+    for (const std::string &L : TS.phaseDeriveSpec(M))
+      outs() << L << "\n";
+    return PreservedAnalyses::all();
+  }
+  // AUTO-BIO: the derived lines go into the record, sorted as the record is,
+  // with the digest each unit checks; the rest of this pass (the config-table
+  // proof) works with the spec they complete.
+  std::vector<std::string> DerivedLines;
+  std::optional<PhaseSpec> Full;
+  // A derived config table must be proved, never rest on CFG-TABLE (A60 M1,
+  // A60b C1): the derivation drops one it cannot prove, and the units refuse a
+  // table without the record's proof line.
+  if (ClPhaseDerive && !ClPhaseConfigTableProof)
+    report_fatal_error("tsan phase guard: -tsan-phase-derive needs "
+                       "-tsan-phase-config-table-proof",
+                       /*gen_crash_diag=*/false);
+  if (ClPhaseDerive && phaseSpec() && phaseSpec()->Error.empty()) {
+    ThreadSanitizer TS;
+    std::vector<std::string> Derived;
+    // A derivation that did not settle, or whose final spec a check it runs
+    // refuses, writes no digest: every unit then refuses (A60 M2, L4).
+    bool Failed = false;
+    for (const std::string &L : TS.phaseDeriveSpec(M)) {
+      if (StringRef(L).starts_with("# error: ")) {
+        errs() << "warning: tsan phase guard: no derived spec: " << L.substr(9)
+               << "\n";
+        Failed = true;
+      }
+      if (!StringRef(L).starts_with("#"))
+        Derived.push_back(L);
+    }
+    llvm::sort(Derived);
+    std::string Text;
+    for (const std::string &L : Derived) {
+      DerivedLines.push_back("phase-derived " + L);
+      Text += L + "\n";
+    }
+    auto Buf = MemoryBuffer::getFile(ClPhaseGuardSpec);
+    if (!Failed) {
+      DerivedLines.push_back("phase-derived-spec " + utohexstr(xxh3_64bits(Text)));
+      DerivedLines.push_back("phase-derived-base " +
+                             utohexstr(xxh3_64bits(Buf ? (*Buf)->getBuffer() : StringRef())));
+    }
+    Full = phaseParseSpecText((Buf ? (*Buf)->getBuffer().str() : std::string()) +
+                              "\n" + Text);
+    if (!Full->Error.empty())
+      report_fatal_error("tsan phase guard: the derived spec does not parse: " +
+                             Twine(Full->Error),
+                         /*gen_crash_diag=*/false);
+    PhaseSpecOverride = &*Full;
+  }
+  auto ClearOverride = make_scope_exit([&] { PhaseSpecOverride = nullptr; });
   if (ClPhasePrintProgramDigest) {
     outs() << phaseProgramSum(M) << "\n";
     return PreservedAnalyses::all();
@@ -10582,6 +11294,7 @@ PreservedAnalyses PhaseSummaryPass::run(Module &M, ModuleAnalysisManager &) {
                << (Why.empty() ? "the table or its field is not found here" : Why)
                << "\n";
     }
+  llvm::append_range(Lines, DerivedLines);
   llvm::sort(Lines);
   sys::fs::create_directories(tsanSummaryDir());
   std::ofstream Out(tsanSummaryDir() + "/" + PhaseSummaryFileName);
@@ -12267,6 +12980,11 @@ static const Value *phaseElementIndex(const Value *Ptr,
   if (!GV)
     return nullptr;
   G = GV;
+  // Only an array has elements: every address into another global is its
+  // element 0, however it is spelled (a struct field's index and a byte
+  // offset name the same object, A60 H1).
+  if (!isa<ArrayType>(GV->getValueType()))
+    return nullptr;
   Type *Arr = GV->getValueType();
   Type *Elem = isa<ArrayType>(Arr) ? Arr->getArrayElementType() : Arr;
   const uint64_t ElemSize = DL.getTypeAllocSize(Elem);
@@ -12381,8 +13099,12 @@ static bool phaseFreshDefinition(const Function &F, const PhaseSpec &Spec,
         Work.push_back(Sel->getFalseValue());
         continue;
       }
-      if (!phaseFreshCall(V, Spec, Visiting))
+      if (!phaseFreshCall(V, Spec, Visiting)) {
+        if (const auto *CB = dyn_cast<CallBase>(V); PhaseDerive && CB)
+          if (const Function *C = CB->getCalledFunction(); C && !C->isDeclaration())
+            PhaseDerive->FreshCands.insert(C->getName());
         return false;
+      }
       Allocs.insert(V);
     }
   }
@@ -12431,6 +13153,19 @@ static bool phaseContainsPointer(Type *T) {
   return false;
 }
 
+/// One mutex, or an array of them: an element the size of glibc's
+/// pthread_mutex_t, so it holds one mutex and the lock scope's element index
+/// names one mutex, however the address is spelled (A60 H1). A struct of two
+/// mutexes, or a mutex with other members, is refused.
+static bool phaseMutexType(Type *T, const DataLayout &DL) {
+  if (auto *AT = dyn_cast<ArrayType>(T))
+    T = AT->getElementType();
+  if (!T->isSized())
+    return false;
+  const uint64_t Mutex = DL.getPointerSize() == 8 ? 40 : 24;
+  return DL.getTypeAllocSize(T).getFixedValue() == Mutex;
+}
+
 /// The lock scope (bio's job lists): a global that only its module can touch
 /// (static), guarded by the mutex of the same index. A direct access outside
 /// that mutex keeps its check in front of the skip. A pointer slot holds null
@@ -12457,13 +13192,18 @@ void ThreadSanitizer::phaseLockScope(Function &F) {
     if (!Mx)
       return phaseRefuse(*M, "the mutex " + E.getValue() + " of lock-scoped " +
                                  E.getKey() + " is not in its module");
+    if (!phaseMutexType(Mx->getValueType(), M->getDataLayout()))
+      return phaseRefuse(*M, "the mutex " + E.getValue() + " of lock-scoped " +
+                                 E.getKey() +
+                                 " is not one pthread_mutex_t or an array of "
+                                 "them");
     if (!Mx->hasLocalLinkage())
       return phaseRefuse(*M, "the mutex " + E.getValue() + " of lock-scoped " +
                                  E.getKey() +
                                  " is not static: other modules could "
                                  "unlock it");
     // Static, but reachable through a named section or module asm (A47b M5).
-    const std::string Asm = collectModuleAsm(*M);
+    const std::string &Asm = phaseModuleAsm(*M);
     for (const GlobalVariable *V : {G, Mx})
       if (V->hasSection() || isReachableOutsideIR(*V, Asm))
         return phaseRefuse(*M, "lock-scoped " + E.getKey() + " or its mutex " +
@@ -12836,12 +13576,17 @@ void ThreadSanitizer::phaseLockScope(Function &F) {
             SmallPtrSet<const Function *, 4> Visiting;
             if (!(isa<Constant>(V) && cast<Constant>(V)->isNullValue()) &&
                 !(V->getType()->isPointerTy() && V->hasOneUse() &&
-                  phaseFreshCall(V, *Spec, Visiting)))
+                  phaseFreshCall(V, *Spec, Visiting))) {
+              if (const auto *CB = dyn_cast<CallBase>(V); PhaseDerive && CB)
+                if (const Function *C = CB->getCalledFunction();
+                    C && !C->isDeclaration())
+                  PhaseDerive->FreshCands.insert(C->getName());
               return phaseRefuse(*M, F.getName() + ": a slot of lock-scoped " +
                                          G->getName() +
                                          " gets a pointer other than null or "
                                          "a fresh allocation used for nothing "
                                          "else");
+            }
           }
         }
         if (const auto Ls = HeaderLocks(Ptr); !Ls.empty()) {
@@ -12864,10 +13609,13 @@ void ThreadSanitizer::phaseLockScope(Function &F) {
           const auto It = Callee ? Spec->LockScopedHelpers.find(Callee->getName())
                                  : Spec->LockScopedHelpers.end();
           if (It == Spec->LockScopedHelpers.end() ||
-              !llvm::is_contained(It->second, A))
+              !llvm::is_contained(It->second, A)) {
+            if (PhaseDerive && Callee && !Callee->isDeclaration())
+              PhaseDerive->HelperCands.push_back({Callee->getName().str(), A});
             return phaseRefuse(*M, F.getName() +
                                        ": a lock-scoped list is passed to a "
                                        "function not declared as its helper");
+          }
           if (!HoldsAll(Held, Ls))
             return phaseRefuse(*M, F.getName() +
                                        ": a lock-scoped list is passed outside "
@@ -13048,6 +13796,8 @@ void ThreadSanitizer::phaseCheckHelpers(Function &F) {
                                          Callee->getName());
         continue;
       }
+      if (PhaseDerive && Callee && !Callee->isDeclaration())
+        PhaseDerive->HelperCallCands.insert(Callee->getName());
       return phaseRefuse(*M, "startup helper " + F.getName() + " calls " +
                                  (Callee ? Callee->getName()
                                          : StringRef("through a pointer")));
@@ -13119,6 +13869,8 @@ unsigned ThreadSanitizer::phaseStartRegion(Function &F, bool Latches) {
   unsigned Fails = 0;
   auto Fail = [&](Instruction *I) {
     ++Fails;
+    if (PhaseFailsOut)
+      PhaseFailsOut->push_back({I, false});
     if (Latches)
       IRBuilder<>(I).CreateCall(Latch);
   };
@@ -13174,6 +13926,8 @@ unsigned ThreadSanitizer::phaseStartRegion(Function &F, bool Latches) {
       for (const Value *A : phaseCallPtrArgs(*CB))
         if (!phaseStackLocal(A) && !phaseConstData(A)) {
           ++Fails;
+          if (PhaseFailsOut)
+            PhaseFailsOut->push_back({CB, true});
           if (Latches)
             PhaseCondLatches.push_back({CB, const_cast<Value *>(A)});
         }
@@ -13221,6 +13975,786 @@ void ThreadSanitizer::phaseStartRoutine(Function &F) {
       IRBuilder<>(I).CreateCall(End);
     phaseAttest(*M, 1, F, phaseProgramHash());
   }
+}
+
+/// The source name of a global or function (its debug info's; the linked
+/// module may have renamed a static).
+static std::string phaseSourceName(const GlobalValue &V) {
+  if (const auto *F = dyn_cast<Function>(&V))
+    if (const DISubprogram *SP = F->getSubprogram())
+      return SP->getName().str();
+  if (const auto *G = dyn_cast<GlobalVariable>(&V)) {
+    SmallVector<DIGlobalVariableExpression *, 1> GVEs;
+    G->getDebugInfo(GVEs);
+    if (!GVEs.empty())
+      return GVEs[0]->getVariable()->getName().str();
+  }
+  return V.getName().str();
+}
+
+/// The member path holding bytes [Off, Off+Size) of G's element (G an array:
+/// of any element), by G's debug info: "member.sub", or "" when the bytes lie
+/// in no single member. ElemOff: the offset in the element.
+static std::string phaseMemberPath(const GlobalVariable &G, uint64_t Off,
+                                   uint64_t Size) {
+  SmallVector<DIGlobalVariableExpression *, 1> GVEs;
+  G.getDebugInfo(GVEs);
+  if (GVEs.empty())
+    return "";
+  DIType *T = stripPhaseDIType(GVEs[0]->getVariable()->getType());
+  if (auto *CT = dyn_cast_or_null<DICompositeType>(T);
+      CT && CT->getTag() == dwarf::DW_TAG_array_type) {
+    T = stripPhaseDIType(CT->getBaseType());
+    const uint64_t ES = T ? T->getSizeInBits() / 8 : 0;
+    if (!ES)
+      return "";
+    Off %= ES;
+  }
+  std::string Path;
+  for (;;) {
+    auto *CT = dyn_cast_or_null<DICompositeType>(T);
+    if (!CT || (CT->getTag() != dwarf::DW_TAG_structure_type &&
+                CT->getTag() != dwarf::DW_TAG_union_type))
+      break;
+    DIDerivedType *In = nullptr;
+    for (DINode *E : CT->getElements())
+      if (auto *D = dyn_cast<DIDerivedType>(E);
+          D && D->getTag() == dwarf::DW_TAG_member && !D->getName().empty()) {
+        const uint64_t MO = D->getOffsetInBits() / 8;
+        const uint64_t MS = divideCeil(D->getSizeInBits(), 8);
+        if (MO <= Off && Off + Size <= MO + MS) {
+          In = D;
+          break;
+        }
+      }
+    if (!In)
+      break;
+    Path += (Path.empty() ? "" : ".") + In->getName().str();
+    Off -= In->getOffsetInBits() / 8;
+    T = stripPhaseDIType(In->getBaseType());
+    // Stop at the member whose bytes are exactly those read.
+    if (Off == 0 && divideCeil(In->getSizeInBits(), 8) == Size)
+      break;
+  }
+  return Path;
+}
+
+/// Whether a derived line may name V (A60 L1, L6): V has a unit (debug info
+/// naming its source file), and its IR name is its source name, so the line
+/// binds in the defining unit to V. A function-local static, a C++ name, an
+/// asm label or a static renamed by the link is not named.
+static bool phaseDeriveNameOk(const GlobalValue &V) {
+  const DIFile *U = nullptr;
+  if (const auto *F = dyn_cast<Function>(&V))
+    U = phaseUnitOf(*F);
+  else if (const auto *G = dyn_cast<GlobalVariable>(&V))
+    U = phaseUnitOf(*G);
+  return U && phaseSourceName(V) == V.getName();
+}
+
+std::vector<std::string> ThreadSanitizer::phaseDeriveSpec(Module &Mod) {
+  // Rounds: a routine without a clean start (no path from its entry to a
+  // release free of failures) is left to the automatic rule, and a lock scope
+  // under which no access lands is dropped; each such decision starts the
+  // derivation again without it, so nothing derived only for it remains.
+  StringSet<> NoRoutine, NoExcl;
+  std::set<std::pair<std::string, std::string>> NoLs;
+  // The notes of the rounds before the last, which say why a routine, a lock
+  // scope, an exclusion or a table was dropped.
+  std::vector<std::string> Earlier;
+  for (unsigned Round = 0;; ++Round) {
+    bool Again = false;
+    std::vector<std::string> Out =
+        phaseDeriveRound(Mod, NoRoutine, NoLs, NoExcl, Again);
+    // Unsettled: its candidates are not all validated (A60 L4).
+    if (Again && Round == 16)
+      Out.push_back("# error: the derivation did not settle in 16 rounds");
+    if (!Again || Round == 16) {
+      for (const std::string &N : Earlier)
+        if (!is_contained(Out, N))
+          Out.push_back(N);
+      return Out;
+    }
+    for (const std::string &L : Out)
+      if (StringRef(L).starts_with("# note: ") && !is_contained(Earlier, L))
+        Earlier.push_back(L);
+  }
+}
+
+std::vector<std::string>
+ThreadSanitizer::phaseDeriveRound(Module &Mod, StringSet<> &NoRoutine,
+                                  std::set<std::pair<std::string, std::string>> &NoLs,
+                                  StringSet<> &NoExcl, bool &Again) {
+  M = &Mod;
+  const DataLayout &DL = Mod.getDataLayout();
+  const PhaseSpec *Given = phaseSpec();
+  PhaseSpec S = Given ? *Given : PhaseSpec();
+  const PhaseSpec Base = S;
+  PhaseDeriveState St;
+  PhaseDerive = &St;
+  auto Done = make_scope_exit([&] {
+    PhaseDerive = nullptr;
+    PhaseSpecOverride = nullptr;
+    PhaseFailsOut = nullptr;
+  });
+  // Every routine the program starts a thread with (pthread_create's third
+  // argument, a function defined here and not replaceable at link time).
+  SmallVector<Function *, 4> Routines;
+  for (Function &F : Mod) {
+    if (F.isDeclaration() || F.isInterposable() || !F.hasExactDefinition())
+      continue;
+    for (const User *U : F.users())
+      if (const auto *CB = dyn_cast<CallBase>(U))
+        if (const Function *C = CB->getCalledFunction();
+            C && C->getName() == "pthread_create" && CB->arg_size() >= 3 &&
+            CB->getArgOperand(2)->stripPointerCasts() == &F) {
+          if (NoRoutine.contains(F.getName()) || !phaseDeriveNameOk(F))
+            break;
+          Routines.push_back(&F);
+          S.StartRoutines.insert(F.getName());
+          break;
+        }
+  }
+  // Static default mutex arrays (or scalars) per unit: lock-scope candidates.
+  DenseMap<const DIFile *, SmallVector<GlobalVariable *, 4>> UnitMutexes;
+  for (Function &F : Mod)
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (const Function *C = CB->getCalledFunction();
+            C && C->getName() == "pthread_mutex_lock" && CB->arg_size() == 1)
+          if (auto *G = dyn_cast<GlobalVariable>(
+                  getUnderlyingObject(CB->getArgOperand(0)));
+              G && G->hasLocalLinkage() && G->hasInitializer() &&
+              G->getInitializer()->isNullValue() &&
+              phaseMutexType(G->getValueType(), DL) && phaseDeriveNameOk(*G)) {
+            auto &V = UnitMutexes[phaseUnitOf(*G)];
+            if (!is_contained(V, G))
+              V.push_back(G);
+          }
+  StringSet<> BadHelpers, BadFresh, BadLsHelpers;
+  std::set<std::pair<std::string, std::string>> TriedLs, BadLs;
+  // Every static, non-constant global of a unit with such a mutex, with the
+  // unit's first mutex not yet ruled out for it (the plan's program-wide rule:
+  // the mutex held at its accesses; those outside keep their checks).
+  // Only in the units of the routines derived for (the quiet threads' own
+  // units), and never a global the program admits as a park object (a cond,
+  // a mutex, an atomic word: registered, every access checked).
+  SmallPtrSet<const DIFile *, 4> RoutineUnits;
+  for (Function *R : Routines)
+    RoutineUnits.insert(phaseUnitOf(*R));
+  SmallPtrSet<const GlobalVariable *, 32> AdmittedG;
+  for (GlobalVariable &G : Mod.globals())
+    if (!G.isDeclaration() && !G.isConstant() && phaseAdmissible(G))
+      AdmittedG.insert(&G);
+  StringSet<> Validated;
+  auto ProposeLs = [&] {
+    bool Any = false;
+    for (GlobalVariable &G : Mod.globals()) {
+      if (G.isDeclaration() || G.isConstant() || !G.hasLocalLinkage() ||
+          S.LockScoped.count(G.getName()) || AdmittedG.contains(&G) ||
+          !RoutineUnits.contains(phaseUnitOf(G)) || !phaseDeriveNameOk(G))
+        continue;
+      for (GlobalVariable *Mx : UnitMutexes.lookup(phaseUnitOf(G))) {
+        const std::pair<std::string, std::string> Cand{G.getName().str(),
+                                                       Mx->getName().str()};
+        if (Mx == &G || is_contained(UnitMutexes.lookup(phaseUnitOf(G)), &G) ||
+            TriedLs.count(Cand) || NoLs.count(Cand))
+          continue;
+        TriedLs.insert(Cand);
+        S.LockScoped[G.getName()] = Mx->getName().str();
+        Any = true;
+        break;
+      }
+    }
+    return Any;
+  };
+  ProposeLs();
+  // Region reads already turned into exclusions: (global, offset, size).
+  std::set<std::tuple<std::string, uint64_t, uint64_t>> Excl;
+  std::vector<std::string> Notes;
+
+  auto Setup = [&] {
+    PhaseSpecOverride = &S;
+    PhaseExcl.clear();
+    PhaseMutexLocs.clear();
+    for (const auto &[R, All] : S.Excluded) {
+      std::string Why;
+      const PhaseLoc L = resolvePhaseRef(Mod, R, Why);
+      if (Why.empty() && L.G)
+        PhaseExcl.push_back({L, All});
+    }
+    // Every global the whole program admits (static or extern: the linked
+    // module sees every use), as the per-unit compiles and the record do.
+    for (GlobalVariable &G : Mod.globals()) {
+      if (G.isDeclaration() || G.isConstant() || isNamedOutsideProgram(G))
+        continue;
+      std::optional<unsigned> K = phaseAdmissible(G);
+      if (!K)
+        continue;
+      PhaseLoc L;
+      L.G = &G;
+      L.Size = G.isInterposable() || !G.getValueType()->isSized()
+                   ? (uint64_t(1) << 62)
+                   : DL.getTypeAllocSize(G.getValueType()).getFixedValue();
+      L.Stride = L.Size;
+      L.Whole = true;
+      PhaseExcl.push_back({L, true});
+      if (*K == 2)
+        PhaseMutexLocs.push_back(L);
+    }
+  };
+
+  bool Settled = false;
+  for (unsigned Iter = 0; Iter < 32; ++Iter) {
+    bool Changed = false;
+    Setup();
+    // The claims about functions, each checked where it is defined.
+    StringSet<> Claimed;
+    for (const auto &E : S.StartupHelpers)
+      Claimed.insert(E.getKey());
+    for (const auto &E : S.Fresh)
+      Claimed.insert(E.getKey());
+    for (const auto &E : S.LockScopedHelpers)
+      Claimed.insert(E.getKey());
+    for (const auto &E : Claimed) {
+      Function *F = Mod.getFunction(E.getKey());
+      if (!F || F->isDeclaration())
+        continue;
+      St.Refusals.clear();
+      St.FreshCands.clear();
+      St.HelperCallCands.clear();
+      phaseCheckHelpers(*F);
+      if (St.Refusals.empty())
+        continue;
+      bool Asked = false;
+      auto NameOk = [&](StringRef N) {
+        const Function *F = Mod.getFunction(N);
+        return F && phaseDeriveNameOk(*F);
+      };
+      for (const auto &C : St.FreshCands)
+        if (!S.Fresh.contains(C.getKey()) && !BadFresh.contains(C.getKey()) &&
+            NameOk(C.getKey())) {
+          S.Fresh.insert(C.getKey());
+          Asked = Changed = true;
+        }
+      if (S.StartupHelpers.contains(E.getKey()))
+        for (const auto &C : St.HelperCallCands)
+          if (!S.StartupHelpers.contains(C.getKey()) &&
+              !BadHelpers.contains(C.getKey()) && NameOk(C.getKey())) {
+            S.StartupHelpers.insert(C.getKey());
+            Asked = Changed = true;
+          }
+      if (Asked)
+        continue;
+      Notes.push_back("dropped " + E.getKey().str() + ": " + St.Refusals.front());
+      if (S.StartupHelpers.erase(E.getKey()))
+        BadHelpers.insert(E.getKey());
+      if (S.Fresh.erase(E.getKey()))
+        BadFresh.insert(E.getKey());
+      if (S.LockScopedHelpers.erase(E.getKey()))
+        BadLsHelpers.insert(E.getKey());
+      Changed = true;
+    }
+    // Lock scope over every function that touches a lock-scoped global.
+    if (!S.LockScoped.empty())
+      for (Function &F : Mod) {
+        if (F.isDeclaration())
+          continue;
+        St.Refusals.clear();
+        St.HelperCands.clear();
+        St.FreshCands.clear();
+        PhaseLsInsts.clear();
+        PhaseNoSkipInsts.clear();
+        phaseLockScope(F);
+        if (St.Refusals.empty())
+          continue;
+        bool Asked = false;
+        auto NameOk = [&](StringRef N) {
+          const Function *Fn = Mod.getFunction(N);
+          return Fn && phaseDeriveNameOk(*Fn);
+        };
+        for (const auto &[C, A] : St.HelperCands)
+          if (!BadLsHelpers.contains(C) && NameOk(C) &&
+              !is_contained(S.LockScopedHelpers[C], A)) {
+            S.LockScopedHelpers[C].push_back(A);
+            Asked = true;
+          }
+        for (const auto &C : St.FreshCands)
+          if (!S.Fresh.contains(C.getKey()) && !BadFresh.contains(C.getKey()) &&
+              NameOk(C.getKey())) {
+            S.Fresh.insert(C.getKey());
+            Asked = true;
+          }
+        if (Asked) {
+          Changed = true;
+          continue;
+        }
+        // Refused for another reason: the lock-scoped global F touches whose
+        // scope alone makes the refusal; failing one, all F touches.
+        const std::string Why = St.Refusals.front();
+        SmallVector<std::string, 4> Touched;
+        for (Instruction &I : instructions(F))
+          for (const Value *Op : I.operands())
+            if (auto *G = dyn_cast<GlobalVariable>(getUnderlyingObject(Op));
+                G && S.LockScoped.count(G->getName()) &&
+                !is_contained(Touched, G->getName().str()))
+              Touched.push_back(G->getName().str());
+        SmallVector<std::string, 4> Culprits;
+        for (const std::string &G : Touched) {
+          const std::string Mx = S.LockScoped[G];
+          S.LockScoped.erase(G);
+          St.Refusals.clear();
+          phaseLockScope(F);
+          const bool Clears = St.Refusals.empty();
+          S.LockScoped[G] = Mx;
+          if (Clears)
+            Culprits.push_back(G);
+        }
+        // No single culprit: the candidates not yet through a whole pass go
+        // first; all of them only if every one had been.
+        if (Culprits.empty())
+          for (const std::string &G : Touched)
+            if (!Validated.contains(G))
+              Culprits.push_back(G);
+        if (Culprits.empty())
+          Culprits = Touched;
+        for (const std::string &G : Culprits) {
+          Notes.push_back("lock scope of " + G + " dropped in " +
+                          F.getName().str() + ": " + Why);
+          BadLs.insert({G, S.LockScoped[G]});
+          NoLs.insert({G, S.LockScoped[G]});
+          S.LockScoped.erase(G);
+        }
+        Changed = true;
+      }
+    if (Changed)
+      continue;
+    for (const auto &E : S.LockScoped)
+      Validated.insert(E.getKey());
+    if (ProposeLs())
+      continue;
+    // The start regions.
+    for (Function *R : Routines) {
+      St.Refusals.clear();
+      PhaseLsInsts.clear();
+      PhaseNoSkipInsts.clear();
+      phaseLockScope(*R);
+      std::vector<std::pair<Instruction *, bool>> Fails;
+      PhaseFailsOut = &Fails;
+      phaseStartRegion(*R, /*Latches=*/false);
+      PhaseFailsOut = nullptr;
+      // The region's blocks, those holding a failure other than a read of a
+      // global (which an exclusion may yet admit) or a helper's argument, and
+      // those holding a release.
+      SmallPtrSet<const BasicBlock *, 32> Bad, Ends;
+      for (Instruction *I : PhaseRegionEnds)
+        Ends.insert(I->getParent());
+      auto GlobalRead = [&](Instruction *I, GlobalVariable *&G, int64_t &Off,
+                            uint64_t &Size) {
+        auto *LI = dyn_cast<LoadInst>(I);
+        if (!LI)
+          return false;
+        APInt O(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+        G = dyn_cast<GlobalVariable>(
+            LI->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, O, true));
+        Off = O.getSExtValue();
+        Size = DL.getTypeStoreSize(LI->getType());
+        return G && !G->isDeclaration() && Off >= 0;
+      };
+      for (const auto &[I, Cond] : Fails) {
+        GlobalVariable *G;
+        int64_t Off;
+        uint64_t Size;
+        if (!Cond && !GlobalRead(I, G, Off, Size))
+          Bad.insert(I->getParent());
+      }
+      // A read is excluded only on a path from the entry to a release that no
+      // other failure blocks: one an error path alone reaches stays a latch.
+      auto Clean = [&](const BasicBlock *B) {
+        if (Bad.contains(B))
+          return false;
+        SmallPtrSet<const BasicBlock *, 32> Fwd{B}, Back{B};
+        SmallVector<const BasicBlock *, 16> W{B};
+        bool ReachesEnd = Ends.contains(B);
+        while (!W.empty() && !ReachesEnd) {
+          const BasicBlock *X = W.pop_back_val();
+          for (const BasicBlock *Y : successors(X))
+            if (!Bad.contains(Y) && Fwd.insert(Y).second) {
+              if (Ends.contains(Y))
+                ReachesEnd = true;
+              W.push_back(Y);
+            }
+        }
+        if (!ReachesEnd)
+          return false;
+        W = {B};
+        while (!W.empty()) {
+          const BasicBlock *X = W.pop_back_val();
+          if (X->isEntryBlock())
+            return true;
+          for (const BasicBlock *Y : predecessors(X))
+            if (!Bad.contains(Y) && !Ends.contains(Y) && Back.insert(Y).second)
+              W.push_back(Y);
+        }
+        return false;
+      };
+      for (const auto &[I, Cond] : Fails) {
+        if (Cond)
+          continue;
+        // A call to a function defined here: a startup-helper candidate.
+        if (auto *CB = dyn_cast<CallBase>(I)) {
+          const Function *C = CB->getCalledFunction();
+          if (C && !C->isDeclaration() && !C->isIntrinsic() &&
+              !BadHelpers.contains(C->getName()) &&
+              !S.StartupHelpers.contains(C->getName()) && phaseDeriveNameOk(*C)) {
+            S.StartupHelpers.insert(C->getName());
+            Changed = true;
+          }
+          continue;
+        }
+        // An access to a static global of the routine's unit, possibly under
+        // a static mutex of that unit: a lock-scope candidate.
+        if (const Value *Ptr = getLoadStorePointerOperand(I)) {
+          const GlobalVariable *EG;
+          (void)phaseElementIndex(Ptr, EG, DL);
+          auto *G = const_cast<GlobalVariable *>(EG);
+          bool Tried = false;
+          if (G && G->hasLocalLinkage() && !G->isConstant() &&
+              !S.LockScoped.count(G->getName()) && !AdmittedG.contains(G))
+            for (GlobalVariable *Mx : UnitMutexes.lookup(phaseUnitOf(*G))) {
+              const std::pair<std::string, std::string> Cand{
+                  G->getName().str(), Mx->getName().str()};
+              if (Mx == G || TriedLs.count(Cand) || NoLs.count(Cand))
+                continue;
+              TriedLs.insert(Cand);
+              S.LockScoped[G->getName()] = Mx->getName().str();
+              Tried = Changed = true;
+              break;
+            }
+          if (Tried)
+            continue;
+        }
+        GlobalVariable *G;
+        int64_t Off;
+        uint64_t Size;
+        if (!GlobalRead(I, G, Off, Size) || !Clean(I->getParent()) ||
+            !phaseDeriveNameOk(*G))
+          continue;
+        const std::string Path = phaseMemberPath(*G, Off, Size);
+        if (NoExcl.contains(phaseSourceName(*G) + "." + Path))
+          continue;
+        const auto Key = std::make_tuple(phaseSourceName(*G), uint64_t(Off), Size);
+        if (Excl.count(Key))
+          continue;
+        Excl.insert(Key);
+        PhaseSpec::ObjRef Ref{phaseSourceName(*G), Path, std::nullopt};
+        if (!Path.empty()) {
+          // The member as the spec names it, at the place it was read.
+          std::string Why;
+          const PhaseLoc L = resolvePhaseRef(Mod, Ref, Why);
+          if (!Why.empty() || !L.G) {
+            Notes.push_back("no exclusion for " + Ref.Global + "." + Path + ": " + Why);
+            continue;
+          }
+          Ref.At = {L.Offset, L.Size};
+        }
+        S.Excluded.push_back({Ref, false});
+        Changed = true;
+      }
+    }
+    if (!Changed) {
+      Settled = true;
+      break;
+    }
+  }
+  // A lock scope under which no access lands (every access outside the
+  // mutex) gives nothing: drop it, and derive again without it.
+  Setup();
+  StringMap<unsigned> LsUses;
+  for (Function &F : Mod) {
+    if (F.isDeclaration())
+      continue;
+    PhaseLsInsts.clear();
+    PhaseNoSkipInsts.clear();
+    St.Refusals.clear();
+    phaseLockScope(F);
+    for (const Instruction *I : PhaseLsInsts) {
+      const GlobalVariable *G = nullptr;
+      if (const Value *Ptr = getLoadStorePointerOperand(I))
+        (void)phaseElementIndex(Ptr, G, DL);
+      if (G)
+        ++LsUses[G->getName()];
+    }
+  }
+  for (const auto &E : S.LockScoped)
+    if (!LsUses.lookup(E.getKey())) {
+      NoLs.insert({E.getKey().str(), E.getValue()});
+      Again = true;
+    }
+  // A routine is named (latches in front of what fails) only if some path
+  // from its entry to a release passes no failure but a helper's argument:
+  // one that fails on every start would turn the guard off every run.
+  for (Function *R : Routines) {
+    PhaseLsInsts.clear();
+    PhaseNoSkipInsts.clear();
+    St.Refusals.clear();
+    phaseLockScope(*R);
+    std::vector<std::pair<Instruction *, bool>> Fails;
+    PhaseFailsOut = &Fails;
+    phaseStartRegion(*R, /*Latches=*/false);
+    PhaseFailsOut = nullptr;
+    SmallPtrSet<const BasicBlock *, 32> Bad, Ends;
+    for (Instruction *I : PhaseRegionEnds)
+      Ends.insert(I->getParent());
+    for (const auto &[I, Cond] : Fails)
+      if (!Cond)
+        Bad.insert(I->getParent());
+    bool Clean = false;
+    SmallPtrSet<const BasicBlock *, 32> Seen{&R->getEntryBlock()};
+    SmallVector<const BasicBlock *, 16> W{&R->getEntryBlock()};
+    while (!W.empty() && !Clean) {
+      const BasicBlock *X = W.pop_back_val();
+      if (Bad.contains(X))
+        continue;
+      if (Ends.contains(X)) {
+        Clean = true;
+        break;
+      }
+      for (const BasicBlock *Y : successors(X))
+        if (Seen.insert(Y).second)
+          W.push_back(Y);
+    }
+    if (!Clean) {
+      NoRoutine.insert(R->getName());
+      Again = true;
+      Notes.push_back("start-routine " + R->getName().str() +
+                      " left to the automatic rule: no clean start");
+    }
+  }
+
+  // Config tables: a global whose initializer holds the address of an
+  // excluded member, at a constant field of its entries.
+  StringMap<SmallVector<std::string, 2>> TableExcl;
+  for (const auto &RA : S.Excluded) {
+    const PhaseSpec::ObjRef &R = RA.first;
+    std::string Why;
+    const PhaseLoc L = resolvePhaseRef(Mod, R, Why);
+    if (!Why.empty() || !L.G)
+      continue;
+    for (GlobalVariable &T : Mod.globals()) {
+      if (!T.hasInitializer() || &T == L.G)
+        continue;
+      bool Holds = false;
+      // Walk the initializer for a pointer into [Offset, Offset+Size) of L.G.
+      std::function<void(const Constant *, uint64_t)> Walk =
+          [&](const Constant *C, uint64_t At) {
+            if (Holds)
+              return;
+            if (C->getType()->isPointerTy()) {
+              APInt O(DL.getIndexTypeSizeInBits(C->getType()), 0);
+              const Value *B = C->stripAndAccumulateConstantOffsets(DL, O, true);
+              if (B == L.G && O.getZExtValue() >= L.Offset &&
+                  O.getZExtValue() < L.Offset + L.Size) {
+                uint64_t Stride, Count;
+                std::string W;
+                if (!phaseTableLayout(T, Stride, Count, W) || !Stride)
+                  return;
+                const std::string Field =
+                    phaseMemberPath(T, (At % Stride), DL.getPointerSize());
+                const std::string Top = StringRef(Field).split('.').first.str();
+                if (!Top.empty() && !S.ConfigTables.count(phaseSourceName(T)))
+                  S.ConfigTables[phaseSourceName(T)] = Top;
+                TableExcl[phaseSourceName(T)].push_back(R.Global + "." + R.Field);
+                Holds = true;
+              }
+              return;
+            }
+            if (const auto *CS = dyn_cast<ConstantStruct>(C)) {
+              const StructLayout *SL = DL.getStructLayout(CS->getType());
+              for (unsigned K = 0; K < CS->getNumOperands(); ++K)
+                Walk(CS->getOperand(K), At + SL->getElementOffset(K));
+            } else if (const auto *CA = dyn_cast<ConstantArray>(C)) {
+              const uint64_t ES = DL.getTypeAllocSize(CA->getType()->getElementType());
+              for (unsigned K = 0; K < CA->getNumOperands(); ++K)
+                Walk(CA->getOperand(K), At + K * ES);
+            }
+          };
+      Walk(T.getInitializer(), 0);
+    }
+  }
+
+  // A derived table is kept only if every unit's use check accepts it (the
+  // check config.c's compile runs, over the whole program here) and, under
+  // -tsan-phase-config-table-proof, the whole-program proof proves it (A60
+  // M1). Otherwise the exclusions that named it are dropped (their reads keep
+  // their latches) and the derivation starts again.
+  for (const auto &E : S.ConfigTables) {
+    if (Base.ConfigTables.count(E.getKey()))
+      continue;
+    PhaseSpec One;
+    One.ConfigTables[E.getKey()] = E.getValue();
+    St.Refusals.clear();
+    SmallPtrSet<const Value *, 16> Checked;
+    phaseCheckConfigTable(Mod, One, Checked, /*OnlyUnit=*/true);
+    std::string Why = St.Refusals.empty() ? "" : St.Refusals.front();
+    if (Why.empty() && ClPhaseConfigTableProof) {
+      GlobalVariable *TG = Mod.getGlobalVariable(E.getKey(), true);
+      const auto F = TG ? phaseConfigField(Mod, S, E.getKey()) : std::nullopt;
+      if (!TG || !F ||
+          !phaseProveConfigTable(Mod, *TG, F->first, F->second, Why))
+        Why = "not proved over the whole program: " +
+              (Why.empty() ? std::string("the table or its field is not found")
+                           : Why);
+    }
+    if (Why.empty())
+      continue;
+    for (const std::string &X : TableExcl.lookup(E.getKey()))
+      NoExcl.insert(X);
+    Notes.push_back("config-table " + E.getKey().str() +
+                    " dropped with its exclusions: " + Why);
+    Again = true;
+  }
+  // The checks the derivation does not iterate on, over the final spec: the
+  // escapes of every spec object, every claim and every lock scope (A60 M2).
+  // A refusal a single derived exclusion or lock scope causes drops it and
+  // starts again; any other leaves no derived spec.
+  bool Refused = false;
+  std::string RefusedWhy;
+  if (!Again) {
+    auto Validate = [&] {
+      Setup();
+      St.Refusals.clear();
+      phaseCheckEscapes(Mod, S);
+      SmallPtrSet<const Value *, 16> Checked;
+      phaseCheckConfigTable(Mod, S, Checked, /*OnlyUnit=*/true);
+      for (Function &F : Mod) {
+        if (F.isDeclaration())
+          continue;
+        PhaseLsInsts.clear();
+        PhaseNoSkipInsts.clear();
+        phaseCheckHelpers(F);
+        phaseLockScope(F);
+      }
+      return St.Refusals.empty() ? std::string() : St.Refusals.front();
+    };
+    if (std::string Why = Validate(); !Why.empty()) {
+      bool Found = false;
+      for (size_t K = 0; K < S.Excluded.size() && !Found; ++K) {
+        const PhaseSpec::ObjRef &R = S.Excluded[K].first;
+        if (none_of(Base.Excluded, [&](const auto &E) {
+              return E.first.Global == R.Global && E.first.Field == R.Field;
+            })) {
+          const auto Saved = S.Excluded[K];
+          S.Excluded.erase(S.Excluded.begin() + K);
+          if (Validate().empty()) {
+            NoExcl.insert(Saved.first.Global + "." + Saved.first.Field);
+            Notes.push_back("exclusion " + Saved.first.Global + "." +
+                            Saved.first.Field + " dropped: " + Why);
+            Found = true;
+          }
+          S.Excluded.insert(S.Excluded.begin() + K, Saved);
+        }
+      }
+      for (auto It = S.LockScoped.begin(); It != S.LockScoped.end() && !Found;
+           ++It) {
+        if (Base.LockScoped.count(It->getKey()))
+          continue;
+        const std::string G = It->getKey().str(), Mx = It->getValue();
+        S.LockScoped.erase(G);
+        if (Validate().empty()) {
+          NoLs.insert({G, Mx});
+          Notes.push_back("lock scope of " + G + " dropped: " + Why);
+          Found = true;
+        }
+        S.LockScoped[G] = Mx;
+        if (Found)
+          break;
+        It = S.LockScoped.find(G);
+      }
+      if (Found)
+        Again = true;
+      else {
+        Refused = true;
+        RefusedWhy = Why;
+      }
+    }
+  }
+
+  // The derived lines, in the spec's syntax.
+  std::vector<std::string> Out;
+  if (!Settled)
+    Out.push_back("# error: the derivation did not settle in 32 iterations");
+  if (Refused)
+    Out.push_back("# error: the derived spec is refused: " + RefusedWhy);
+  auto Fn = [&](StringRef IRName) {
+    const Function *F = Mod.getFunction(IRName);
+    return F ? phaseSourceName(*F) : IRName.str();
+  };
+  auto GV = [&](StringRef IRName) {
+    const GlobalVariable *G = Mod.getGlobalVariable(IRName, true);
+    return G ? phaseSourceName(*G) : IRName.str();
+  };
+  for (const auto &E : S.StartRoutines)
+    if (!Base.StartRoutines.contains(E.getKey()))
+      Out.push_back("start-routine " + Fn(E.getKey()));
+  for (const auto &E : S.StartupHelpers)
+    if (!Base.StartupHelpers.contains(E.getKey()))
+      Out.push_back("startup-helper " + Fn(E.getKey()));
+  for (const auto &RA : S.Excluded) {
+    const PhaseSpec::ObjRef &R = RA.first;
+    const bool All = RA.second;
+    if (none_of(Base.Excluded, [&](const auto &E) {
+          return E.first.Global == R.Global && E.first.Field == R.Field &&
+                 E.second == All;
+        }))
+      Out.push_back(std::string(All ? "exclude-all " : "exclude-writes ") +
+                    R.Global + (R.Field.empty() ? "" : "." + R.Field) +
+                    (R.At ? " @" + std::to_string(R.At->first) + ":" +
+                                std::to_string(R.At->second)
+                          : ""));
+  }
+  for (const auto &E : S.ConfigTables)
+    if (!Base.ConfigTables.count(E.getKey()))
+      Out.push_back("config-table " + E.getKey().str() +
+                    (E.getValue().empty() ? "" : " " + E.getValue()));
+  for (const auto &E : S.LockScoped)
+    if (!Base.LockScoped.count(E.getKey()))
+      Out.push_back("lock-scoped " + GV(E.getKey()) + " " + GV(E.getValue()));
+  for (const auto &E : S.LockScopedHelpers)
+    for (unsigned A : E.getValue())
+      Out.push_back("lock-scoped-helper " + Fn(E.getKey()) + " " +
+                    std::to_string(A));
+  for (const auto &E : S.Fresh)
+    if (!Base.Fresh.contains(E.getKey()))
+      Out.push_back("fresh " + Fn(E.getKey()));
+  // The latches each routine's region keeps under the derived spec.
+  Setup();
+  for (Function *R : Routines) {
+    PhaseLsInsts.clear();
+    PhaseNoSkipInsts.clear();
+    St.Refusals.clear();
+    phaseLockScope(*R);
+    std::vector<std::pair<Instruction *, bool>> Fails;
+    PhaseFailsOut = &Fails;
+    const unsigned N = phaseStartRegion(*R, /*Latches=*/false);
+    PhaseFailsOut = nullptr;
+    Out.push_back("# " + phaseSourceName(*R) + ": " + std::to_string(N) +
+                  " latch(es)");
+    for (const auto &[I, Cond] : Fails) {
+      std::string Txt;
+      raw_string_ostream OS(Txt);
+      I->print(OS);
+      const DebugLoc &DLoc = I->getDebugLoc();
+      Out.push_back("#   " + std::string(Cond ? "if-nonnull " : "") +
+                    (DLoc ? (DLoc->getFilename() + ":" + Twine(DLoc.getLine()) +
+                             " ").str()
+                          : std::string()) +
+                    StringRef(Txt).trim().substr(0, 110).str());
+    }
+  }
+  for (const std::string &N : Notes)
+    Out.push_back("# note: " + N);
+  return Out;
 }
 
 /// A signal handler that returns (spec "handler"), and any function such a

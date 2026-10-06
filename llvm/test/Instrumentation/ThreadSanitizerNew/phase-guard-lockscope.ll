@@ -18,6 +18,15 @@
 ;   index other than the held one.
 ; - The mutex: static, and a default one (an error-checking mutex returns from
 ;   a second lock without taking it).
+; - Element indices (A60 H1): the lock-scoped global and the mutex are arrays
+;   (or one mutex), so an index names one element however the address is
+;   spelled. A struct of two mutexes (mx-pair), or a struct of two lists
+;   (jobs-struct), each derived from good.ll by its global's type alone,
+;   refuses. A struct of two lists read through a typed field GEP under the
+;   mutex element of the same number (jobs-field: field 1 under mx[1]) refuses,
+;   since the whole struct is element 0; the code before the fix read the field
+;   index as the element and accepted it. Its byte twin (jobs-byte: the list at
+;   byte 8 under mx[0]) is element 0 under mx[0] and is accepted.
 
 ; RUN: rm -rf %t && split-file %s %t
 ; RUN: opt < %t/good.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S 2>&1 | FileCheck %s --check-prefix=GOOD --implicit-check-not='phase guard refused'
@@ -33,6 +42,14 @@
 ; RUN: opt < %t/callback.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S -o /dev/null 2>&1 | FileCheck %s --check-prefix=CALLBACK
 ; RUN: opt < %t/callback-static.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S 2>&1 | FileCheck %s --check-prefix=CBSTATIC --implicit-check-not='phase guard refused'
 ; RUN: opt < %t/errorcheck.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERRCHK
+; RUN: sed -e 's/^@mx = internal global \[2 x \[40 x i8\]\]/@mx = internal global %%struct.pair/' %t/good.ll > %t/mx-pair.ll
+; RUN: not diff %t/good.ll %t/mx-pair.ll > /dev/null
+; RUN: opt < %t/mx-pair.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S -o /dev/null 2>&1 | FileCheck %s --check-prefix=MXPAIR
+; RUN: sed -e 's/^@jobs = internal global \[2 x ptr\]/@jobs = internal global %%struct.jp/' %t/good.ll > %t/jobs-struct.ll
+; RUN: not diff %t/good.ll %t/jobs-struct.ll > /dev/null
+; RUN: opt < %t/jobs-struct.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S -o /dev/null 2>&1 | FileCheck %s --check-prefix=JOBSSTRUCT
+; RUN: opt < %t/jobs-field.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S -o /dev/null 2>&1 | FileCheck %s --check-prefix=JOBSFIELD
+; RUN: opt < %t/jobs-byte.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S 2>&1 | FileCheck %s --check-prefix=JOBSBYTE --implicit-check-not='phase guard refused'
 ; RUN: opt < %t/mx-extern.ll -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-skip-single=fs -tsan-phase-guard-spec=%t/ls.spec -S -o /dev/null 2>&1 | FileCheck %s --check-prefix=MXEXTERN
 
 ; good.ll: the fresh list goes into its slot; under the mutex, the header is
@@ -65,6 +82,12 @@
 ; CBSTATIC-LABEL: define i64 @after_external(
 ; CBSTATIC:         call void @__tsan_phase_ls_read(ptr %lenp, i64 8)
 ; ERRCHK: warning: tsan phase guard refused: the mutex mx of a lock-scoped global is not a default mutex
+; MXPAIR: warning: tsan phase guard refused: the mutex mx of lock-scoped jobs is not one pthread_mutex_t or an array of them
+; JOBSSTRUCT: warning: tsan phase guard refused: {{.*}}: a lock-scoped list is {{touched|passed}} outside its mutex
+; JOBSFIELD: warning: tsan phase guard refused: peek: a lock-scoped list is touched outside its mutex
+; JOBSBYTE-LABEL: define i64 @peek(
+; JOBSBYTE:         call void @__tsan_phase_ls_read(ptr getelementptr inbounds (i8, ptr @jobs, i64 8), i64 8)
+; JOBSBYTE:         call void @__tsan_phase_ls_read(ptr %lenp, i64 8)
 ; MXEXTERN: warning: tsan phase guard refused: the mutex mx of lock-scoped jobs is not static: other modules could unlock it
 
 ;--- ls.spec
@@ -76,6 +99,9 @@ fresh listCreate
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 %struct.list = type { ptr, ptr, i64 }
+; Unused here; the H1 twins give jobs or mx these types.
+%struct.jp = type { ptr, ptr }
+%struct.pair = type { [40 x i8], [40 x i8] }
 @jobs = internal global [2 x ptr] zeroinitializer, align 8
 @mx = internal global [2 x [40 x i8]] zeroinitializer, align 16
 declare i32 @pthread_mutex_init(ptr, ptr) nounwind
@@ -371,4 +397,52 @@ target triple = "x86_64-unknown-linux-gnu"
 define void @init() sanitize_thread {
   store ptr null, ptr @jobs, align 8
   ret void
+}
+
+;--- jobs-field.ll
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+%struct.list = type { ptr, ptr, i64 }
+%struct.jp = type { ptr, ptr }
+@jobs = internal global %struct.jp zeroinitializer, align 8
+@mx = internal global [2 x [40 x i8]] zeroinitializer, align 16
+declare i32 @pthread_mutex_lock(ptr) nounwind
+declare i32 @pthread_mutex_unlock(ptr) nounwind
+declare ptr @listCreate() nounwind
+define void @init() sanitize_thread {
+  %l = call ptr @listCreate()
+  store ptr %l, ptr getelementptr inbounds (%struct.jp, ptr @jobs, i64 0, i32 1), align 8
+  ret void
+}
+define i64 @peek() sanitize_thread {
+  %r0 = call i32 @pthread_mutex_lock(ptr getelementptr inbounds ([2 x [40 x i8]], ptr @mx, i64 0, i64 1))
+  %l = load ptr, ptr getelementptr inbounds (%struct.jp, ptr @jobs, i64 0, i32 1), align 8
+  %lenp = getelementptr inbounds %struct.list, ptr %l, i64 0, i32 2
+  %n = load i64, ptr %lenp, align 8
+  %r1 = call i32 @pthread_mutex_unlock(ptr getelementptr inbounds ([2 x [40 x i8]], ptr @mx, i64 0, i64 1))
+  ret i64 %n
+}
+
+;--- jobs-byte.ll
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+%struct.list = type { ptr, ptr, i64 }
+%struct.jp = type { ptr, ptr }
+@jobs = internal global %struct.jp zeroinitializer, align 8
+@mx = internal global [2 x [40 x i8]] zeroinitializer, align 16
+declare i32 @pthread_mutex_lock(ptr) nounwind
+declare i32 @pthread_mutex_unlock(ptr) nounwind
+declare ptr @listCreate() nounwind
+define void @init() sanitize_thread {
+  %l = call ptr @listCreate()
+  store ptr %l, ptr getelementptr inbounds (i8, ptr @jobs, i64 8), align 8
+  ret void
+}
+define i64 @peek() sanitize_thread {
+  %r0 = call i32 @pthread_mutex_lock(ptr @mx)
+  %l = load ptr, ptr getelementptr inbounds (i8, ptr @jobs, i64 8), align 8
+  %lenp = getelementptr inbounds %struct.list, ptr %l, i64 0, i32 2
+  %n = load i64, ptr %lenp, align 8
+  %r1 = call i32 @pthread_mutex_unlock(ptr @mx)
+  ret i64 %n
 }

@@ -20,7 +20,9 @@
 ;   M7   a load across part of the member pointer
 ;   M8   an interface function of another unit
 ;   M9   a dict type with a valDup
-;   M10  the dict passed to a dict.c function outside the list
+;   M10  the dict passed to a dict.c function without a role (dictScan, which
+;        hands entries to a callback parameter); dictGetRandomKey, which returns
+;        an entry of the dict, has the role of dictFind and is accepted (M60)
 ;   M11  a member pointer passed to another unit
 ;   M12  an entry built in config.c with an interface function of another unit (addModule*Config's shape)
 ;   M13  the same, copied into the dict by a helper (registerConfigValue's shape)
@@ -63,6 +65,15 @@
 ;   M51  A57c N1b, a local's field read through an address made before its lifetime starts
 ;   M52  A57c N1c, an entry moved onto itself
 ;   M53  A57c N1d, an entry's name stored from a select with an undef arm
+; dict.c is checked as a container unit (P-DICT as a check: C1-C5); each of
+; these refuses it, and so the proof:
+;   M54  dictAdd reads the bytes of the value it is given (C1)
+;   M55  dictAdd stores the value into a global (C2)
+;   M56  dictAdd hands the entry to a function of another unit (C3)
+;   M57  dictAdd hands the dict to a callback that is not the type's (C3)
+;   M58  dictExpand rewrites the dict's type (C4)
+;   M59  dictFetchValue returns an entry: its kind no longer fits the role the
+;        proof uses it in (C5)
 ; The record's line names the table's source by its checksum and the program
 ; by a digest of its sources. The table's own module then reports the proof
 ; when its source's checksum matches, or rests on the premise, or refuses
@@ -123,6 +134,13 @@
 ; RUN: sed -E -e 's/^;M51 //' -e '/;-(M[0-9]+ )*M51( M[0-9]+)*$/d' %t/base.ll > %t/m51.ll
 ; RUN: sed -E -e 's/^;M52 //' -e '/;-(M[0-9]+ )*M52( M[0-9]+)*$/d' %t/base.ll > %t/m52.ll
 ; RUN: sed -E -e 's/^;M53 //' -e '/;-(M[0-9]+ )*M53( M[0-9]+)*$/d' %t/base.ll > %t/m53.ll
+; RUN: sed -E -e 's/^;M54 //' -e '/;-(M[0-9]+ )*M54( M[0-9]+)*$/d' %t/base.ll > %t/m54.ll
+; RUN: sed -E -e 's/^;M55 //' -e '/;-(M[0-9]+ )*M55( M[0-9]+)*$/d' %t/base.ll > %t/m55.ll
+; RUN: sed -E -e 's/^;M56 //' -e '/;-(M[0-9]+ )*M56( M[0-9]+)*$/d' %t/base.ll > %t/m56.ll
+; RUN: sed -E -e 's/^;M57 //' -e '/;-(M[0-9]+ )*M57( M[0-9]+)*$/d' %t/base.ll > %t/m57.ll
+; RUN: sed -E -e 's/^;M58 //' -e '/;-(M[0-9]+ )*M58( M[0-9]+)*$/d' %t/base.ll > %t/m58.ll
+; RUN: sed -E -e 's/^;M59 //' -e '/;-(M[0-9]+ )*M59( M[0-9]+)*$/d' %t/base.ll > %t/m59.ll
+; RUN: sed -E -e 's/^;M60 //' -e '/;-(M[0-9]+ )*M60( M[0-9]+)*$/d' %t/base.ll > %t/m60.ll
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s1 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m1.ll 2>&1 | FileCheck %s --check-prefix=M1
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s2 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m2.ll 2>&1 | FileCheck %s --check-prefix=M2
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s3 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m3.ll 2>&1 | FileCheck %s --check-prefix=M3
@@ -175,6 +193,14 @@
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s51 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m51.ll 2>&1 | FileCheck %s --check-prefix=M51
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s52 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m52.ll 2>&1 | FileCheck %s --check-prefix=M52
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s53 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m53.ll 2>&1 | FileCheck %s --check-prefix=M53
+; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s54 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m54.ll 2>&1 | FileCheck %s --check-prefix=M54
+; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s55 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m55.ll 2>&1 | FileCheck %s --check-prefix=M55
+; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s56 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m56.ll 2>&1 | FileCheck %s --check-prefix=M56
+; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s57 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m57.ll 2>&1 | FileCheck %s --check-prefix=M57
+; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s58 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m58.ll 2>&1 | FileCheck %s --check-prefix=M58
+; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s59 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m59.ll 2>&1 | FileCheck %s --check-prefix=M59
+; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s60 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m60.ll 2>&1 | FileCheck %s --check-prefix=M60 --allow-empty
+; RUN: FileCheck %s --check-prefix=OK < %t/s60/phase_summary.txt
 ; RUN: cat %t/s1/phase_summary.txt %t/s2/phase_summary.txt %t/s3/phase_summary.txt %t/s4/phase_summary.txt %t/s5/phase_summary.txt %t/s6/phase_summary.txt %t/s7/phase_summary.txt %t/s8/phase_summary.txt %t/s9/phase_summary.txt %t/s10/phase_summary.txt %t/s11/phase_summary.txt %t/s12/phase_summary.txt %t/s13/phase_summary.txt %t/s14/phase_summary.txt %t/s15/phase_summary.txt %t/s16/phase_summary.txt %t/s17/phase_summary.txt %t/s18/phase_summary.txt %t/s19/phase_summary.txt %t/s20/phase_summary.txt %t/s21/phase_summary.txt %t/s22/phase_summary.txt %t/s23/phase_summary.txt %t/s24/phase_summary.txt %t/s25/phase_summary.txt %t/s26/phase_summary.txt %t/s27/phase_summary.txt %t/s28/phase_summary.txt %t/s29/phase_summary.txt %t/s30/phase_summary.txt %t/s31/phase_summary.txt %t/s32/phase_summary.txt %t/s33/phase_summary.txt %t/s34/phase_summary.txt %t/s35/phase_summary.txt %t/s36/phase_summary.txt %t/s37/phase_summary.txt %t/s38/phase_summary.txt %t/s39/phase_summary.txt %t/s40/phase_summary.txt %t/s41/phase_summary.txt %t/s49/phase_summary.txt %t/s51/phase_summary.txt %t/s52/phase_summary.txt %t/s53/phase_summary.txt | FileCheck %s --check-prefix=NONE
 ; RUN: cat %t/s42/phase_summary.txt %t/s43/phase_summary.txt %t/s44/phase_summary.txt %t/s45/phase_summary.txt %t/s46/phase_summary.txt %t/s47/phase_summary.txt %t/s48/phase_summary.txt | FileCheck %s --check-prefix=NONEV
 ; The table's module, per unit: with the proof, without it, and required; and
@@ -209,7 +235,8 @@
 ; M7: warning: tsan phase guard: config-table T is not proved over the whole program: a load covers part of the member-pointer field in lookupData (config.c)
 ; M8: warning: tsan phase guard: config-table T is not proved over the whole program: an entry is passed to serverInit through its interface in {{[a-zA-Z]+}} (config.c)
 ; M9: warning: tsan phase guard: config-table T is not proved over the whole program: configs gets something other than a dict created with a type that never reads values in initConfigValues (config.c)
-; M10: warning: tsan phase guard: config-table T is not proved over the whole program: a config dict, iterator or entry is passed to dictGetRandomKey in lookupData (config.c)
+; M10: warning: tsan phase guard: config-table T is not proved over the whole program: dict.c, dictScan: an entry is given to a callback parameter (C3)
+; M60-NOT: not proved
 ; M11: warning: tsan phase guard: config-table T is not proved over the whole program: a member pointer is passed to serverUseMember in lookupData (config.c)
 ; M12: warning: tsan phase guard: config-table T is not proved over the whole program: an entry is passed to serverInit through its interface in {{[a-zA-Z]+}} (config.c)
 ; M13: warning: tsan phase guard: config-table T is not proved over the whole program: an entry is passed to serverInit through its interface in {{[a-zA-Z]+}} (config.c)
@@ -252,6 +279,12 @@
 ; M51: warning: tsan phase guard: config-table T is not proved over the whole program: an entry may be read from memory the unit allocates before anything writes it (bytes {{[0-9]+}}..{{[0-9]+}}, read in {{[a-zA-Z]+}}) in localCfg (config.c)
 ; M52: warning: tsan phase guard: config-table T is not proved over the whole program: an entry may be read from memory the unit allocates before anything writes it (bytes {{[0-9]+}}..{{[0-9]+}}, read in {{[a-zA-Z]+}}) in addModuleCfg (config.c)
 ; M53: warning: tsan phase guard: config-table T is not proved over the whole program: an entry may be read from memory the unit allocates before anything writes it (bytes 0..8, read in {{[a-zA-Z]+}}) in addModuleCfg (config.c)
+; M54: warning: tsan phase guard: config-table T is not proved over the whole program: dict.c, dictAdd: a value is dereferenced (C1)
+; M55: warning: tsan phase guard: config-table T is not proved over the whole program: dict.c, dictAdd: a value is stored outside the dict's own memory (C2)
+; M56: warning: tsan phase guard: config-table T is not proved over the whole program: dict.c, dictAdd: {{U's memory|an entry}} is given to serverUse (C3)
+; M57: warning: tsan phase guard: config-table T is not proved over the whole program: dict.c, dictAdd: a dict is given to an indirect call (C3)
+; M58: warning: tsan phase guard: config-table T is not proved over the whole program: dict.c, dictExpand: a dict's type is rewritten (C4)
+; M59: warning: tsan phase guard: config-table T is not proved over the whole program: a config dict, iterator or entry is passed to {{a function outside dict.c's list|dictFetchValue}}
 ; NONE-NOT: config-table T proved
 ; NONEV-NOT: config-table V proved
 ; UOK: remark: tsan phase guard: config-table T: read only by its own unit (proved over the whole program, sources {{[0-9A-F]+}})
@@ -430,7 +463,8 @@ define void @lookupData(ptr %name, i64 %off) !dbg !102 {
 ;M6  %gv = load i8, ptr %g, align 1
 ;M7  %h = getelementptr inbounds i8, ptr %v, i64 20
 ;M7  %hv = load i32, ptr %h, align 4
-;M10  %rk = call ptr @dictGetRandomKey(ptr %dd), !dbg !1102
+;M10  %rk = call i64 @dictScan(ptr %dd, i64 0, ptr @serverFn), !dbg !1102
+;M60  %rk2 = call ptr @dictGetRandomKey(ptr %dd), !dbg !1102
 ;M11  call void @serverUseMember(ptr %m), !dbg !1102
   %it = call ptr @dictGetIterator(ptr %dd), !dbg !1102
   %e2 = call ptr @dictNext(ptr %it), !dbg !1102
@@ -642,15 +676,27 @@ define ptr @dictCreate(ptr %type) !dbg !200 {
 }
 ; It keeps the value, as dict.c's does: a dictAdd of another file is no free.
 define i32 @dictAdd(ptr %d, ptr %k, ptr %v) !dbg !201 {
-  %slot = getelementptr inbounds i8, ptr %d, i64 8
-  store ptr %v, ptr %slot, align 8
+  %e = call ptr @malloc(i64 24), !dbg !1201
+  store ptr %k, ptr %e, align 8
+  %vs = getelementptr inbounds i8, ptr %e, i64 8
+  store ptr %v, ptr %vs, align 8
+  %tp = getelementptr inbounds i8, ptr %d, i64 8
+  %t = load ptr, ptr %tp, align 8
+  store ptr %e, ptr %t, align 8
+;M54  %peek = load i8, ptr %v, align 1
+;M55  store ptr %v, ptr @stash, align 8
+;M56  call void @serverUse(ptr %e), !dbg !1201
+;M57  %f = load ptr, ptr @stash, align 8
+;M57  call void %f(ptr %d), !dbg !1201
   ret i32 0
 }
 define ptr @dictFind(ptr %d, ptr %k) !dbg !202 {
   ret ptr null
 }
 define ptr @dictGetIterator(ptr %d) !dbg !203 {
-  ret ptr %d
+  %it = call ptr @malloc(i64 48), !dbg !1203
+  store ptr %d, ptr %it, align 8
+  ret ptr %it
 }
 define ptr @dictNext(ptr %it) !dbg !204 {
   ret ptr null
@@ -658,16 +704,35 @@ define ptr @dictNext(ptr %it) !dbg !204 {
 define void @dictReleaseIterator(ptr %it) !dbg !205 {
   ret void
 }
+; Hands each entry to its callback: no role.
+define i64 @dictScan(ptr %d, i64 %c, ptr %fn) !dbg !210 {
+  %tp = getelementptr inbounds i8, ptr %d, i64 8
+  %t = load ptr, ptr %tp, align 8
+  %e = load ptr, ptr %t, align 8
+  call void %fn(ptr %e), !dbg !1210
+  ret i64 0
+}
 define ptr @dictGetRandomKey(ptr %d) !dbg !206 {
   ret ptr null
 }
 define i32 @dictExpand(ptr %d, i64 %n) !dbg !207 {
+;M58  store ptr null, ptr %d, align 8
   ret i32 0
 }
 define ptr @dictFetchValue(ptr %d, ptr %k) !dbg !208 {
-  ret ptr null
+;M59  %tp = getelementptr inbounds i8, ptr %d, i64 8
+;M59  %t = load ptr, ptr %tp, align 8
+;M59  %e = load ptr, ptr %t, align 8
+;M59  ret ptr %e
+  ret ptr null ;-M59
 }
 define void @dictEmpty(ptr %d, ptr %cb) !dbg !209 {
+  %has = icmp ne ptr %cb, null
+  br i1 %has, label %call, label %done
+call:
+  call void %cb(ptr %d), !dbg !1209
+  br label %done
+done:
   ret void
 }
 
@@ -769,8 +834,8 @@ declare void @llvm.lifetime.end.p0(i64, ptr)
 !43 = distinct !DIGlobalVariable(name: "stash", scope: !3, file: !12, line: 2, type: !15, isLocal: false, isDefinition: true)
 !44 = !DIGlobalVariableExpression(var: !45, expr: !DIExpression())
 !45 = distinct !DIGlobalVariable(name: "cfgType", scope: !3, file: !12, line: 3, type: !15, isLocal: false, isDefinition: true)
-!50 = !{!51, !55, !70} ;-M40
-;M40 !50 = !{!51, !55, !70, !80}
+!50 = !{!51, !55, !70, !502} ;-M40
+;M40 !50 = !{!51, !55, !70, !502, !80}
 ; Under M40 a second dictEntry, its value slot elsewhere.
 !80 = !DICompositeType(tag: DW_TAG_structure_type, name: "dictEntry", file: !12, size: 256, elements: !81)
 !81 = !{!82, !83}
@@ -817,16 +882,20 @@ declare void @llvm.lifetime.end.p0(i64, ptr)
 !116 = distinct !DISubprogram(name: "vAddModule", scope: !10, file: !10, type: !16, unit: !1, spFlags: DISPFlagDefinition)
 !117 = distinct !DISubprogram(name: "vLookup", scope: !10, file: !10, type: !16, unit: !1, spFlags: DISPFlagDefinition)
 !118 = distinct !DISubprogram(name: "vDefault", scope: !10, file: !10, type: !16, unit: !1, spFlags: DISPFlagDefinition)
-!200 = distinct !DISubprogram(name: "dictCreate", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!201 = distinct !DISubprogram(name: "dictAdd", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!202 = distinct !DISubprogram(name: "dictFind", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!203 = distinct !DISubprogram(name: "dictGetIterator", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!204 = distinct !DISubprogram(name: "dictNext", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!205 = distinct !DISubprogram(name: "dictReleaseIterator", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!206 = distinct !DISubprogram(name: "dictGetRandomKey", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!207 = distinct !DISubprogram(name: "dictExpand", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!208 = distinct !DISubprogram(name: "dictFetchValue", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
-!209 = distinct !DISubprogram(name: "dictEmpty", scope: !11, file: !11, type: !16, unit: !2, spFlags: DISPFlagDefinition)
+!200 = distinct !DISubprogram(name: "dictCreate", scope: !11, file: !11, type: !510, unit: !2, spFlags: DISPFlagDefinition)
+!201 = distinct !DISubprogram(name: "dictAdd", scope: !11, file: !11, type: !511, unit: !2, spFlags: DISPFlagDefinition)
+!202 = distinct !DISubprogram(name: "dictFind", scope: !11, file: !11, type: !512, unit: !2, spFlags: DISPFlagDefinition)
+!203 = distinct !DISubprogram(name: "dictGetIterator", scope: !11, file: !11, type: !513, unit: !2, spFlags: DISPFlagDefinition)
+!204 = distinct !DISubprogram(name: "dictNext", scope: !11, file: !11, type: !514, unit: !2, spFlags: DISPFlagDefinition)
+!205 = distinct !DISubprogram(name: "dictReleaseIterator", scope: !11, file: !11, type: !515, unit: !2, spFlags: DISPFlagDefinition)
+!206 = distinct !DISubprogram(name: "dictGetRandomKey", scope: !11, file: !11, type: !516, unit: !2, spFlags: DISPFlagDefinition)
+!207 = distinct !DISubprogram(name: "dictExpand", scope: !11, file: !11, type: !517, unit: !2, spFlags: DISPFlagDefinition)
+!208 = distinct !DISubprogram(name: "dictFetchValue", scope: !11, file: !11, type: !518, unit: !2, spFlags: DISPFlagDefinition)
+!209 = distinct !DISubprogram(name: "dictEmpty", scope: !11, file: !11, type: !519, unit: !2, spFlags: DISPFlagDefinition)
+!210 = distinct !DISubprogram(name: "dictScan", scope: !11, file: !11, type: !530, unit: !2, spFlags: DISPFlagDefinition)
+!530 = !DISubroutineType(types: !{!17, !500, !17, !531})
+!531 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !532, size: 64)
+!532 = !DISubroutineType(types: !{null, !501})
 !300 = distinct !DISubprogram(name: "dictVanillaFree", scope: !12, file: !12, type: !16, unit: !3, spFlags: DISPFlagDefinition)
 !301 = distinct !DISubprogram(name: "serverUse", scope: !12, file: !12, type: !16, unit: !3, spFlags: DISPFlagDefinition)
 !302 = distinct !DISubprogram(name: "serverInit", scope: !12, file: !12, type: !16, unit: !3, spFlags: DISPFlagDefinition)
@@ -852,6 +921,34 @@ declare void @llvm.lifetime.end.p0(i64, ptr)
 !1117 = !DILocation(line: 1, scope: !117)
 !1118 = !DILocation(line: 1, scope: !118)
 !1200 = !DILocation(line: 1, scope: !200)
+!1201 = !DILocation(line: 1, scope: !201)
+!1203 = !DILocation(line: 1, scope: !203)
+!1209 = !DILocation(line: 1, scope: !209)
+!1210 = !DILocation(line: 1, scope: !210)
+; The dict.c functions' types (the container check reads their kinds), and
+; struct dictIterator: d (0), entry (24), nextEntry (32).
+!500 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !70, size: 64)
+!501 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !51, size: 64)
+!502 = !DICompositeType(tag: DW_TAG_structure_type, name: "dictIterator", file: !11, size: 384, elements: !520)
+!520 = !{!521, !522, !523}
+!521 = !DIDerivedType(tag: DW_TAG_member, name: "d", scope: !502, file: !11, baseType: !500, size: 64, offset: 0)
+!522 = !DIDerivedType(tag: DW_TAG_member, name: "entry", scope: !502, file: !11, baseType: !501, size: 64, offset: 192)
+!523 = !DIDerivedType(tag: DW_TAG_member, name: "nextEntry", scope: !502, file: !11, baseType: !501, size: 64, offset: 256)
+!503 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !502, size: 64)
+!504 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !55, size: 64)
+!505 = !DISubroutineType(types: !{null, !500})
+!506 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !505, size: 64)
+!507 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!510 = !DISubroutineType(types: !{!500, !504})
+!511 = !DISubroutineType(types: !{!507, !500, !15, !15})
+!512 = !DISubroutineType(types: !{!501, !500, !15})
+!513 = !DISubroutineType(types: !{!503, !500})
+!514 = !DISubroutineType(types: !{!501, !503})
+!515 = !DISubroutineType(types: !{null, !503})
+!516 = !DISubroutineType(types: !{!501, !500})
+!517 = !DISubroutineType(types: !{!507, !500, !17})
+!518 = !DISubroutineType(types: !{!15, !500, !15})
+!519 = !DISubroutineType(types: !{null, !500, !506})
 !1300 = !DILocation(line: 1, scope: !300)
 !1305 = !DILocation(line: 1, scope: !305)
 !1400 = !DILocation(line: 1, scope: !400)
