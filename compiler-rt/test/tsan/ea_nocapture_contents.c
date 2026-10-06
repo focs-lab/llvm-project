@@ -4,6 +4,8 @@
 // Reproducer by the paper lane (paper-lane-evidence/ea-memcpy-through-caller-box).
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-escape-analysis-global && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdio.h>
@@ -21,9 +23,8 @@ int main(void) {
   publish(box);
   sem_post(&go);
   local = 1;
+// CHECK: ea_nocapture_contents.c:[[@LINE-1]]{{[: ]}}
   pthread_join(t, 0);
   printf("%d\n", local);
   return 0;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race

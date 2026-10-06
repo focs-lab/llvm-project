@@ -4,6 +4,8 @@
 // took the mutex in between.
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-dominance-analysis && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <stddef.h>
@@ -28,6 +30,7 @@ __attribute__((noinline)) size_t writer(const char *s) {
   x = 1;
   size_t n = strlen(s); // acquires and releases m inside
   x = 2;
+// CHECK: dominance_defined_library_name.c:[[@LINE-1]]{{[: ]}}
   return n;
 }
 int main(int argc, char **argv) {
@@ -38,5 +41,3 @@ int main(int argc, char **argv) {
   pthread_join(t, 0);
   return 0;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race

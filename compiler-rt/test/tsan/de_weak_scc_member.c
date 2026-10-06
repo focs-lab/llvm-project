@@ -14,6 +14,8 @@
 // the store's check, and with the weak member it stays.
 // RUN: %clang_tsan_stock -O2 -DSTRONG -S -emit-llvm %s -o - -mllvm -tsan-use-dominance-analysis-dom | FileCheck %s --check-prefix=ELIDED
 // RUN: %clang_tsan_stock -O2 -S -emit-llvm %s -o - -mllvm -tsan-use-dominance-analysis-dom | FileCheck %s --check-prefix=KEPT
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <unistd.h>
@@ -70,6 +72,7 @@ __attribute__((noinline)) void body(void) {
   *(volatile long *)&x = 1; // the cover
   g(1);                     // the helper's h unlocks m
   *(volatile long *)&x = 2; // races with the other thread's write
+// CHECK: de_weak_scc_member.c:[[@LINE-1]]{{[: ]}}
 }
 
 static void *other(void *arg) {
@@ -87,7 +90,5 @@ int main() {
   pthread_join(t, 0);
   return 0;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race
 
 #endif

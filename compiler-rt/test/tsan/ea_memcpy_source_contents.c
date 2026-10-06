@@ -3,6 +3,8 @@
 // checked against a thread writing gbuf.
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-escape-analysis-global && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -29,6 +31,7 @@ __attribute__((noinline)) void writer(void) {
   struct cfg *d = malloc(sizeof *d);
   memcpy(d, s, sizeof *d);
   d->name[0] = 1;
+// CHECK: ea_memcpy_source_contents.c:[[@LINE-1]]{{[: ]}}
   free(d);
   free(s);
 }
@@ -40,5 +43,3 @@ int main(void) {
   pthread_join(t, 0);
   return 0;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race

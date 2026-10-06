@@ -4,12 +4,15 @@
 // the two.
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-escape-analysis-global && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <stdatomic.h>
 #include <unistd.h>
 _Atomic(int *) g;
 __attribute__((noinline)) static void helper(int *p) { *p = 1; }
+// CHECK: ea_top_down_later_publication.c:[[@LINE-1]]{{[: ]}}
 static void *t2(void *a) {
   int *q;
   while (!(q = atomic_load_explicit(&g, memory_order_relaxed))) ;
@@ -28,5 +31,3 @@ int main(int argc, char **argv) {
   pthread_join(t, 0);
   return x == 3;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race

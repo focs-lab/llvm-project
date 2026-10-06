@@ -106,6 +106,13 @@ void __tsan_read_range(void *addr, unsigned long size);
 SANITIZER_INTERFACE_ATTRIBUTE
 void __tsan_write_range(void *addr, unsigned long size);
 
+// Like __tsan_read_range/__tsan_write_range, but every granule is checked and
+// recorded even after one of them reports a race (the compiler's loop ranges).
+SANITIZER_INTERFACE_ATTRIBUTE
+void __tsan_read_range_all(void *addr, unsigned long size);
+SANITIZER_INTERFACE_ATTRIBUTE
+void __tsan_write_range_all(void *addr, unsigned long size);
+
 SANITIZER_INTERFACE_ATTRIBUTE
 void __tsan_read_range_pc(void *addr, unsigned long size, void *pc);
 SANITIZER_INTERFACE_ATTRIBUTE

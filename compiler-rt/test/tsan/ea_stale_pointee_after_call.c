@@ -3,6 +3,8 @@
 // pointee and elided it, losing the race with a thread writing g.
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-escape-analysis-global && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <unistd.h>
@@ -14,6 +16,7 @@ __attribute__((noinline)) static int f(void) {
   int *p = &loc;
   set(&p);
   *p = 1;
+// CHECK: ea_stale_pointee_after_call.c:[[@LINE-1]]{{[: ]}}
   return loc;
 }
 int main(void) {
@@ -25,5 +28,3 @@ int main(void) {
   pthread_join(t, 0);
   return 0;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race

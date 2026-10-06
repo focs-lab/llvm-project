@@ -15,6 +15,10 @@
 // RUN: %clang_tsan_stock -O2 -DRETURNS -S -emit-llvm %s -o - -mllvm -tsan-use-dominance-analysis-postdom | FileCheck %s --check-prefix=CONTROL
 // RUN: %clang_tsan_stock -O2 -DSPIN -S -emit-llvm %s -o - -mllvm -tsan-use-dominance-analysis-postdom | FileCheck %s --check-prefix=KEPT
 // RUN: %clang_tsan_stock -O2 -DRECURSION -S -emit-llvm %s -o - -mllvm -tsan-use-dominance-analysis-postdom | FileCheck %s --check-prefix=KEPT
+//
+// CHECK: WARNING: ThreadSanitizer: data race
+// CHECK: Write of size 8
+// CHECK: Previous read of size 4
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -74,6 +78,7 @@ __attribute__((noinline)) int wait_for_flag(volatile int *f, int c0) {
 // KEPT-NEXT:       load i32, ptr @x
 __attribute__((noinline)) void load_call_store(int c0) {
   int r = *(int *)&x; // races with the other thread's write
+// CHECK: postdom_callee_never_returns.c:[[@LINE-1]]{{[: ]}}
   wait_for_flag(flag, c0 + r);
   x = 2; // never reached
 }
@@ -91,7 +96,3 @@ int main(int argc, char **argv) {
   load_call_store(argc > 0);
   return 0;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race
-// CHECK: Write of size 8
-// CHECK: Previous read of size 4

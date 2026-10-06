@@ -9,6 +9,10 @@
 ; optimizer leaves them).
 
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-dom -S | FileCheck %s
+; The directional summary has its own loop over the cycle, with the same
+; guard; with and without the judging of declarations it feeds on.
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-dom -tsan-sfi-directional -S | FileCheck %s
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-dom -tsan-sfi-judge-calls -tsan-sfi-directional -S | FileCheck %s
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"

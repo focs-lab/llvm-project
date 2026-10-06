@@ -60,7 +60,11 @@
 #include "llvm/Transforms/Utils/LoopPeel.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
+#include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/AliasAnalysis.h>
@@ -249,6 +253,98 @@ static cl::opt<bool> ClUseDominanceAnalysisPostDom(
     cl::desc("Eliminate duplicating instructions which "
              "post-dominates given instruction"),
     cl::Hidden);
+static cl::opt<bool> ClDECycleCut(
+    "tsan-de-cycle-cut", cl::init(false),
+    cl::desc("Dominance-based elimination: when the removed access lies on a "
+             "cycle, scan only the cycles that avoid its cover's block"),
+    cl::Hidden);
+static cl::opt<bool> ClSFIJudgeCalls(
+    "tsan-sfi-judge-calls", cl::init(false),
+    cl::desc("Sync-free summaries: judge a call to a function without a body "
+             "as the scan between two accesses does (library table, "
+             "intrinsic properties, attributes), and a call as returning when "
+             "it or its callee is willreturn"),
+    cl::Hidden);
+static cl::opt<bool> ClSFIDirectional(
+    "tsan-sfi-directional", cl::init(false),
+    cl::desc("Sync-free summaries record which way a callee may synchronize, "
+             "so that dominance crosses a call that may only acquire and "
+             "post-dominance one that may only release; with "
+             "-tsan-sfi-judge-calls, as the summary sees lock calls only then"),
+    cl::Hidden);
+static cl::opt<bool> ClDEFenceNoSync(
+    "tsan-de-fence-nosync", cl::init(false),
+    cl::desc("Dominance-based elimination: take a fence as not "
+             "synchronizing, as the runtime does nothing for one"),
+    cl::Hidden);
+static cl::opt<bool> ClDEPureAsmNoSync(
+    "tsan-de-pure-asm-nosync", cl::init(false),
+    cl::desc("Dominance-based elimination: inline assembly without side "
+             "effects that touches no memory does not synchronize"),
+    cl::Hidden);
+static cl::opt<bool> ClDERelaxedAtomicNoSync(
+    "tsan-de-relaxed-atomic-nosync", cl::init(false),
+    cl::desc("Dominance and post-dominance elimination, the loop guard and "
+             "the sync-free summaries: a relaxed (monotonic) atomic load, "
+             "store, read-modify-write or compare-exchange that the pass "
+             "lowers to the runtime does not synchronize, as the runtime moves "
+             "no clock for one (with its default force_seq_cst_atomics=0)"),
+    cl::Hidden);
+static cl::opt<bool> ClLoopGuard(
+    "tsan-loop-guard", cl::init(false),
+    cl::desc("Check an access whose address is the same in every iteration "
+             "of its loop only until it has been checked, and again after "
+             "anything in the loop that may synchronize has run"),
+    cl::Hidden);
+static cl::opt<unsigned> ClLoopGuardMaxLoop(
+    "tsan-loop-guard-max-loop", cl::init(20),
+    cl::desc("Guard only loops with at most this many checked accesses, inner "
+             "loops included (0: no limit): in a large loop body the guards' "
+             "state costs more registers than the skipped checks save"),
+    cl::Hidden);
+static cl::opt<bool> ClLoopGuardSkipSyncEveryIteration(
+    "tsan-loop-guard-skip-sync-every-iteration", cl::init(true),
+    cl::desc("Do not guard a loop in which something that may synchronize "
+             "runs in every iteration: its guards would never skip a check"),
+    cl::Hidden);
+enum class LoopGuardControl { None, NoGen, NoSync };
+static cl::opt<LoopGuardControl> ClLoopGuardUnsoundControl(
+    "tsan-loop-guard-unsound-control", cl::init(LoopGuardControl::None),
+    cl::desc("Negative-test controls only, UNSOUND"),
+    cl::values(clEnumValN(LoopGuardControl::None, "none", "sound (default)"),
+               clEnumValN(LoopGuardControl::NoGen, "nogen",
+                          "ignore the runtime's shadow generation"),
+               clEnumValN(LoopGuardControl::NoSync, "nosync",
+                          "ignore the loop's synchronizing instructions")),
+    cl::Hidden);
+static cl::opt<bool> ClConstantDataUnderlying(
+    "tsan-constant-data-underlying", cl::init(false),
+    cl::desc("Skip a read whose address is based only on constant globals, "
+             "however it is computed from them (not just one GEP deep)"),
+    cl::Hidden);
+static cl::opt<bool> ClDEMerge(
+    "tsan-de-merge", cl::init(false),
+    cl::desc("After dominance-based elimination, check adjacent accesses of "
+             "one kind in the same block with one wider call"),
+    cl::Hidden);
+static cl::opt<bool> ClDELoopRanges(
+    "tsan-de-loop-ranges", cl::init(false),
+    cl::desc("After dominance-based elimination, check the accesses of a "
+             "sync-free counted innermost loop that sweep one contiguous "
+             "extent with one range call per exit edge"),
+    cl::Hidden);
+static cl::opt<bool> ClDELoopRangesRequireNuw(
+    "tsan-de-loop-ranges-require-nuw", cl::init(false),
+    cl::desc("With -tsan-de-loop-ranges: only address recurrences scalar "
+             "evolution marks <nuw>"),
+    cl::Hidden);
+static cl::opt<bool> ClPeelSelective(
+    "tsan-peel-selective", cl::init(false),
+    cl::desc("With -tsan-use-loop-peeling: peel only a loop whose peeled "
+             "iteration can cover something -- sync-free under the dominance "
+             "mask, with an access at a loop-invariant address that runs in "
+             "every iteration"),
+    cl::Hidden);
 static cl::opt<bool> ClPostDomAggressive(
     "tsan-postdom-aggressive", cl::init(false),
     cl::desc("Allow post-dominance elimination across loops (unsafe)"),
@@ -336,12 +432,19 @@ STATISTIC(NumOmittedBySingleThreaded,
           "Number of accesses omitted: single-threaded context");
 STATISTIC(NumOmittedBySWMR,
           "Number of accesses omitted: global never written in MT context");
+STATISTIC(NumLoopGuarded,
+          "Number of accesses checked only until checked in their loop");
 STATISTIC(NumGuardedByThreadCount,
           "Number of accesses guarded by the active-thread-count check");
 STATISTIC(NumMemIntrinsicsInterceptorSkipped,
           "Number of memory intrinsics / string calls whose interceptor is "
           "disabled because their operands are local");
 STATISTIC(NumOmittedByDominance, "Number of accesses ignored due to dominance");
+STATISTIC(NumDELoopRangeSites,
+          "Accesses checked by a range call on their loop's exit edges");
+STATISTIC(NumDELoopRangeGroups, "Contiguous streams checked as ranges");
+STATISTIC(NumDEMergedAway, "Accesses checked by a neighbour's wider call");
+STATISTIC(NumDEWidened, "Accesses whose call was widened to cover neighbours");
 STATISTIC(NumOmittedByPostDominance,
           "Number of accesses ignored due to post-dominance");
 
@@ -556,6 +659,12 @@ private:
 
     Instruction *Inst;
     unsigned Flags = 0;
+
+    /// Set by mergeAdjacentAccesses: the call checks MergedSize bytes at
+    /// MergedBase + MergedLo instead of this access's own bytes.
+    Value *MergedBase = nullptr;
+    int64_t MergedLo = 0;
+    unsigned MergedSize = 0;
   };
 
   void initialize(Module &M, const TargetLibraryInfo &TLI);
@@ -591,6 +700,22 @@ private:
   static bool locationCovers(Instruction *DomInst, Instruction *CurrInst,
                              AAResults *AA);
 
+  /// Widen one access's call to check its neighbours' bytes too, and drop
+  /// theirs. See the definition for the conditions.
+  void mergeAdjacentAccesses(SmallVectorImpl<InstructionInfo> &AllInstr,
+                             const TargetLibraryInfo &TLI);
+
+  /// Replace the per-iteration checks of contiguous access streams in
+  /// sync-free counted innermost loops by one range call per exit edge. See
+  /// the definition for the conditions.
+  /// Returns true if it emitted a range call.
+  bool rangeCheckLoops(SmallVectorImpl<InstructionInfo> &AllInstr,
+                       const TargetLibraryInfo &TLI, DominatorTree &DT,
+                       LoopInfo &LI, ScalarEvolution &SE);
+
+  /// Accesses that some removed access relies on as its cover.
+  SmallPtrSet<const Instruction *, 16> DECoverUsed;
+
   /// Post-dominance only: true if \p Cover, at its first execution after
   /// \p Removed, accesses the address \p Removed accessed.
   bool sameInstanceAtCover(Instruction *Removed, Instruction *Cover,
@@ -622,6 +747,22 @@ private:
     return *IrreducibleCache;
   }
 
+  /// Whether the current function calls a returns_twice function, or
+  /// llvm.eh.sjlj.setjmp (__builtin_setjmp, which carries no such attribute),
+  /// whose second return enters a block in its middle; computed once per
+  /// function.
+  std::optional<bool> ReturnsTwiceCache;
+  bool functionCallsReturnsTwice(const Function &F) {
+    if (!ReturnsTwiceCache)
+      ReturnsTwiceCache =
+          F.callsFunctionThatReturnsTwice() ||
+          any_of(instructions(F), [](const Instruction &I) {
+            const auto *II = dyn_cast<IntrinsicInst>(&I);
+            return II && II->getIntrinsicID() == Intrinsic::eh_sjlj_setjmp;
+          });
+    return *ReturnsTwiceCache;
+  }
+
   /// The cycles of the current function, including those with more than one
   /// entry, computed only for a function that has one.
   std::unique_ptr<CycleInfo> Cycles;
@@ -643,6 +784,21 @@ private:
   /// and the condition once computed.
   DenseMap<const Instruction *, Instruction *> MTCondLeader;
   DenseMap<const Instruction *, Value *> MTCondValue;
+
+  /// -tsan-loop-guard: per guarded access, the token of its last check (0:
+  /// none yet in this run of the loop) and its loop's count of instructions
+  /// that may synchronize; the slots to promote to registers once the
+  /// function is instrumented.
+  struct LoopGuard {
+    AllocaInst *SeenSyncs; // the loop's sync count + 1 at the last check
+    AllocaInst *SeenGen;   // __tsan_shadow_generation at the last check
+    AllocaInst *Syncs;     // the loop's count of possibly synchronizing insts
+  };
+  DenseMap<const Instruction *, LoopGuard> LoopGuardFlag;
+  SmallVector<AllocaInst *, 8> LoopGuardAllocas;
+  void planLoopGuards(Function &F, ArrayRef<InstructionInfo> AllInstr,
+                      const TargetLibraryInfo &TLI, LoopInfo &LI,
+                      ScalarEvolution &SE);
 
   bool addrPointsToConstantData(Value *Addr);
   int getMemoryAccessFuncIndex(Type *OrigTy, Value *Addr, const DataLayout &DL);
@@ -675,6 +831,7 @@ private:
   FunctionCallee TsanVptrUpdate;
   FunctionCallee TsanVptrLoad;
   FunctionCallee MemmoveFn, MemcpyFn, MemsetFn;
+  FunctionCallee TsanReadRangeAll, TsanWriteRangeAll;
 
   // Instrinsics for disabling/enabling instrumentation
   // for specific code section
@@ -692,7 +849,9 @@ void insertModuleCtor(Module &M) {
 }  // namespace
 
 static bool tryPeelLoops(Function &F, LoopInfo *LI, ScalarEvolution *SE,
-                         DominatorTree *DT, AssumptionCache *AC) {
+                         DominatorTree *DT, AssumptionCache *AC,
+                         const TargetLibraryInfo *TLI,
+                         const SyncFreeInfo *SFI) {
   if (!LI || !SE || !DT || F.isDeclaration())
     return false;
   LLVM_DEBUG(dbgs() << "Trying to peel loops in function " << F.getName()
@@ -726,10 +885,50 @@ static bool tryPeelLoops(Function &F, LoopInfo *LI, ScalarEvolution *SE,
     return false;
   };
 
+  // -tsan-peel-selective: the peeled iteration covers an access of the rest
+  // of the loop only if the two are the same bytes and nothing on the way
+  // releases -- the dominance mask -- so ask for exactly that: the loop has
+  // no release or unknown synchronization, and some access at a
+  // loop-invariant address (a base defined outside the loop, at a constant
+  // offset) runs in every iteration. On the measured applications this keeps
+  // all the executions peeling can remove and a fraction of its static cost;
+  // any stricter count loses executions.
+  auto peelCanCover = [&](const Loop *L) {
+    const BasicBlock *Latch = L->getLoopLatch();
+    if (!Latch || !TLI)
+      return false;
+    for (const BasicBlock *BB : L->blocks())
+      for (const Instruction &I : *BB)
+        if (ThreadSanitizer::classifySyncEffect(&I, *TLI, SFI) &
+            ThreadSanitizer::SYNC_BLOCKS_DOM)
+          return false;
+    const DataLayout &DL = F.getParent()->getDataLayout();
+    for (const BasicBlock *BB : L->blocks()) {
+      if (!DT->dominates(BB, Latch))
+        continue;
+      for (const Instruction &I : *BB) {
+        const Value *Ptr = getLoadStorePointerOperand(&I);
+        if (!Ptr)
+          continue;
+        if (const auto *LD = dyn_cast<LoadInst>(&I); LD && LD->isVolatile())
+          continue;
+        if (const auto *ST = dyn_cast<StoreInst>(&I); ST && ST->isVolatile())
+          continue;
+        APInt Off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+        const Value *Base = Ptr->stripAndAccumulateConstantOffsets(
+            DL, Off, /*AllowNonInbounds=*/true);
+        if (L->isLoopInvariant(Base))
+          return true;
+      }
+    }
+    return false;
+  };
+
   // Collect the innermost loops worth peeling
   SmallVector<Loop *, 8> Worklist;
   for (Loop *L : LI->getLoopsInPreorder()) {
-    if (L->isInnermost() && mayGainFromPeeling(L))
+    if (L->isInnermost() &&
+        (ClPeelSelective ? peelCanCover(L) : mayGainFromPeeling(L)))
       Worklist.push_back(L);
   }
 
@@ -809,6 +1008,11 @@ PreservedAnalyses ThreadSanitizerPass::run(Function &F,
     // spin forever; a computable backedge-taken count settles it.
     SE = &FAM.getResult<ScalarEvolutionAnalysis>(F);
   }
+  // The loop guard needs the loops and the addresses' evolution on its own.
+  if (ClLoopGuard && !LI) {
+    LI = &FAM.getResult<LoopAnalysis>(F);
+    SE = &FAM.getResult<ScalarEvolutionAnalysis>(F);
+  }
 
   const bool Instrumented =
       TSan.sanitizeFunction(F, FAM.getResult<TargetLibraryAnalysis>(F),
@@ -842,6 +1046,11 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
     AssumptionCache *AC = nullptr;
     ScalarEvolution *SE = nullptr;
     bool ModuleCodeChange = false;
+    // Sync-freedom of the callees, for the selective policy. Peeling adds no
+    // functions and no calls to new callees, so it stays true across it; the
+    // result is dropped below with everything else once anything is peeled.
+    const SyncFreeInfo *PeelSFI =
+        ClPeelSelective ? &MAM.getResult<SyncFreeAnalysis>(M) : nullptr;
 
     for (auto &F: M) {
       if (F.isDeclaration())
@@ -851,7 +1060,9 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
       SE = &FAM.getResult<ScalarEvolutionAnalysis>(F);
       AC = &FAM.getResult<AssumptionAnalysis>(F);
 
-      bool CodeChange = tryPeelLoops(F, LI, SE, DT, AC);
+      bool CodeChange =
+          tryPeelLoops(F, LI, SE, DT, AC, &FAM.getResult<TargetLibraryAnalysis>(F),
+                       PeelSFI);
       if (CodeChange)
         FAM.invalidate(F, PreservedAnalyses::none());
       ModuleCodeChange |= CodeChange;
@@ -1054,6 +1265,18 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
   MemcpyFn =
       M.getOrInsertFunction("__tsan_memcpy", Attr, IRB.getPtrTy(),
                             IRB.getPtrTy(), IRB.getPtrTy(), IntptrTy);
+  // Declared only when they can be used, so that without the flag, or
+  // without dominance-based elimination, every module stays as it was.
+  if (ClDELoopRanges &&
+      (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
+       ClUseDominanceAnalysisPostDom)) {
+    TsanReadRangeAll = M.getOrInsertFunction("__tsan_read_range_all", Attr,
+                                             IRB.getVoidTy(), IRB.getPtrTy(),
+                                             IntptrTy);
+    TsanWriteRangeAll = M.getOrInsertFunction("__tsan_write_range_all", Attr,
+                                              IRB.getVoidTy(), IRB.getPtrTy(),
+                                              IntptrTy);
+  }
   MemsetFn = M.getOrInsertFunction(
       "__tsan_memset",
       TLI.getAttrList(&Ctx, {1}, /*Signed=*/true, /*Ret=*/false, Attr),
@@ -1101,6 +1324,25 @@ static bool shouldInstrumentReadWriteFromAddress(const Module *M, Value *Addr) {
 }
 
 bool ThreadSanitizer::addrPointsToConstantData(Value *Addr) {
+  // An address points into the objects it is based on, however it is
+  // computed from them: GEPs of any depth, constant expressions, casts,
+  // selects and phis. If every such object is a constant global, the read
+  // cannot race -- nothing may write it. A pointer loaded from a constant
+  // global is an object of its own, and points wherever it points. A
+  // constant the linker may replace (weak, common) need not be the one that
+  // is read.
+  if (ClConstantDataUnderlying) {
+    SmallVector<const Value *, 4> Objects;
+    getUnderlyingObjects(Addr, Objects, /*LI=*/nullptr, /*MaxLookup=*/0);
+    if (!Objects.empty() && all_of(Objects, [](const Value *O) {
+          const auto *GV = dyn_cast<GlobalVariable>(O);
+          return GV && GV->isConstant() && !GV->isInterposable();
+        })) {
+      NumOmittedReadsFromConstantGlobals++;
+      return true;
+    }
+  }
+
   // If this is a GEP, just analyze its pointer operand.
   if (GetElementPtrInst *GEP = dyn_cast<GetElementPtrInst>(Addr))
     Addr = GEP->getPointerOperand();
@@ -1736,6 +1978,417 @@ bool ThreadSanitizer::sameInstanceAtCover(Instruction *Removed,
   return !BaseInst || !Entered.count(BaseInst->getParent());
 }
 
+/// One call may check the bytes of several accesses when that is exactly
+/// what their separate calls would have checked, at the same point in the
+/// happens-before order. So a group qualifies only if:
+///   - its accesses are all reads or all writes (plain: no volatile, compound,
+///     vtable or swifterror access), in one block, with every instruction
+///     between the first and the last free of synchronization and guaranteed
+///     to pass control on -- so the later accesses do execute, and in the
+///     epoch the widened call runs in;
+///   - they share one SSA base at constant offsets, and their bytes form one
+///     run with no gap, of 2, 4 or 8 bytes, whose start is provably aligned
+///     to its size -- so the widened call checks one granule (see shape 26)
+///     and no byte that is not accessed;
+///   - no access dropped from the group is the cover some removed access
+///     relies on: that cover's check must stay where it was.
+/// The widened call sits at the group's first access. A race on a later
+/// access's bytes is then reported at the first access's pc, with the
+/// group's size.
+void ThreadSanitizer::mergeAdjacentAccesses(
+    SmallVectorImpl<InstructionInfo> &AllInstr, const TargetLibraryInfo &TLI) {
+  if (AllInstr.size() < 2)
+    return;
+  const DataLayout &DL = AllInstr.front().Inst->getModule()->getDataLayout();
+
+  DenseMap<const Instruction *, size_t> Index;
+  for (size_t I = 0; I < AllInstr.size(); ++I)
+    Index[AllInstr[I].Inst] = I;
+
+  auto plain = [&](const InstructionInfo &II) {
+    Instruction *I = II.Inst;
+    if (II.Flags & InstructionInfo::kCompoundRW)
+      return false;
+    // The loop guard skips this access's own check in later iterations; that
+    // argument is about its own bytes, not a widened call's.
+    if (LoopGuardFlag.count(I))
+      return false;
+    if (const auto *L = dyn_cast<LoadInst>(I)) {
+      if (L->isVolatile() || isVtableAccess(I))
+        return false;
+    } else if (const auto *S = dyn_cast<StoreInst>(I)) {
+      if (S->isVolatile() || isVtableAccess(I))
+        return false;
+    } else {
+      return false;
+    }
+    const Value *Ptr = getLoadStorePointerOperand(I);
+    if (Ptr->isSwiftError())
+      return false;
+    const uint64_t Size = DL.getTypeStoreSize(getLoadStoreType(I));
+    return Size == 1 || Size == 2 || Size == 4;
+  };
+
+  struct Piece {
+    size_t Idx;
+    int64_t Off;
+    uint64_t Size;
+    Align A;
+  };
+  auto pieceOf = [&](size_t Idx, const Value *&Base) -> std::optional<Piece> {
+    Instruction *I = AllInstr[Idx].Inst;
+    const Value *Ptr = getLoadStorePointerOperand(I);
+    APInt Off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    Base = Ptr->stripAndAccumulateConstantOffsets(DL, Off,
+                                                  /*AllowNonInbounds=*/true);
+    if (Off.getSignificantBits() > 63)
+      return std::nullopt;
+    return Piece{Idx, Off.getSExtValue(),
+                 DL.getTypeStoreSize(getLoadStoreType(I)),
+                 getLoadStoreAlignment(I)};
+  };
+
+  SmallVector<bool, 16> Dropped(AllInstr.size(), false);
+  SmallVector<bool, 16> Grouped(AllInstr.size(), false);
+  unsigned MergedAway = 0;
+
+  // Leaders are taken in program order, so a group starts at its earliest
+  // access and the forward scan can reach the rest.
+  SmallVector<size_t, 16> Order;
+  for (BasicBlock &BB : *AllInstr.front().Inst->getFunction())
+    for (Instruction &I : BB)
+      if (const auto It = Index.find(&I); It != Index.end())
+        Order.push_back(It->second);
+
+  for (const size_t First : Order) {
+    if (Grouped[First] || !plain(AllInstr[First]))
+      continue;
+    const Value *Base = nullptr;
+    const std::optional<Piece> Lead = pieceOf(First, Base);
+    if (!Lead)
+      continue;
+    const bool IsWrite = isa<StoreInst>(AllInstr[First].Inst);
+    SmallVector<Piece, 4> Group{*Lead};
+    int64_t Lo = Lead->Off, Hi = Lead->Off + int64_t(Lead->Size);
+
+    // Scan forward in the block while control certainly reaches the next
+    // instruction and nothing synchronizes.
+    Instruction *FirstInst = AllInstr[First].Inst;
+    for (Instruction *I = FirstInst->getNextNode(); I; I = I->getNextNode()) {
+      if (const auto It = Index.find(I); It != Index.end()) {
+        const size_t Idx = It->second;
+        const Value *B = nullptr;
+        std::optional<Piece> P;
+        if (!Grouped[Idx] && plain(AllInstr[Idx]) &&
+            isa<StoreInst>(I) == IsWrite && !DECoverUsed.count(I) &&
+            (P = pieceOf(Idx, B)) && B == Base) {
+          const int64_t NLo = std::min(Lo, P->Off);
+          const int64_t NHi = std::max(Hi, P->Off + int64_t(P->Size));
+          // Contiguous and disjoint: the new bytes extend the run at one end.
+          const bool Adjacent = P->Off == Hi || P->Off + int64_t(P->Size) == Lo;
+          if (Adjacent && NHi - NLo <= 8) {
+            Group.push_back(*P);
+            Lo = NLo;
+            Hi = NHi;
+          }
+        }
+      }
+      if (classifySyncEffect(I, TLI, SFI) != SYNC_NONE ||
+          !isGuaranteedToTransferExecutionToSuccessor(I))
+        break;
+    }
+    if (Group.size() < 2)
+      continue;
+
+    // Trim the group to the longest prefix, in program order, whose run is a
+    // power of two with a provably aligned start.
+    while (Group.size() >= 2) {
+      int64_t GLo = INT64_MAX, GHi = INT64_MIN;
+      for (const Piece &P : Group) {
+        GLo = std::min(GLo, P.Off);
+        GHi = std::max(GHi, P.Off + int64_t(P.Size));
+      }
+      const uint64_t Size = GHi - GLo;
+      Align Known(1);
+      for (const Piece &P : Group)
+        Known = std::max(Known, commonAlignment(P.A, uint64_t(P.Off - GLo)));
+      if (isPowerOf2_64(Size) && Size <= 8 && Known >= Align(Size)) {
+        Lo = GLo;
+        Hi = GHi;
+        break;
+      }
+      Group.pop_back();
+    }
+    if (Group.size() < 2)
+      continue;
+
+    InstructionInfo &LeadII = AllInstr[First];
+    LeadII.MergedBase = const_cast<Value *>(Base);
+    LeadII.MergedLo = Lo;
+    LeadII.MergedSize = unsigned(Hi - Lo);
+    for (const Piece &P : Group) {
+      Grouped[P.Idx] = true;
+      if (P.Idx != First) {
+        Dropped[P.Idx] = true;
+        ++MergedAway;
+      }
+    }
+    ++NumDEWidened;
+  }
+
+  if (!MergedAway)
+    return;
+  NumDEMergedAway += MergedAway;
+  SmallVector<InstructionInfo, 8> Kept;
+  Kept.reserve(AllInstr.size() - MergedAway);
+  for (size_t I = 0; I < AllInstr.size(); ++I)
+    if (!Dropped[I])
+      Kept.push_back(AllInstr[I]);
+  AllInstr.swap(Kept);
+}
+
+/// A loop's accesses to one array, each at a fixed offset in a stream that
+/// advances by a constant step, can be checked after the loop in one call:
+/// every byte the loop touched, at the epoch it touched it. That holds when
+///   - the loop is innermost, counted (its backedge-taken count is computable,
+///     so the exit is reached), has a preheader, leaves only by branches, and
+///     contains no call but intrinsics that touch no memory and nothing that
+///     synchronizes -- one epoch, one clock, from the first iteration to the
+///     exit edge;
+///   - each access of the stream is plain (as for merging), survives
+///     elimination, is not a cover some removed access relies on, and runs in
+///     every iteration, including the one that leaves: its block dominates the
+///     latch and every exiting block;
+///   - the accesses of one kind that share a pointer base and a step, at
+///     constant offsets, cover in one iteration a run of bytes with no gap at
+///     least as long as the step, so that the iterations together sweep one
+///     contiguous extent and nothing outside it.
+/// On each exit edge the range runs from the stream's start to the last
+/// iteration's address plus the run -- exactly the executed prefix, however
+/// many iterations ran -- and __tsan_*_range_all checks and records every
+/// granule of it. (__tsan_*_range stops at the first racing granule and would
+/// lose the races on the others.) A race is reported at the exit edge, as one
+/// range access.
+bool ThreadSanitizer::rangeCheckLoops(SmallVectorImpl<InstructionInfo> &AllInstr,
+                                      const TargetLibraryInfo &TLI,
+                                      DominatorTree &DT, LoopInfo &LI,
+                                      ScalarEvolution &SE) {
+  if (AllInstr.empty())
+    return false;
+  const DataLayout &DL =
+      AllInstr.front().Inst->getModule()->getDataLayout();
+
+  auto plain = [&](const InstructionInfo &II) {
+    Instruction *I = II.Inst;
+    if (II.MergedSize || (II.Flags & InstructionInfo::kCompoundRW) ||
+        DECoverUsed.count(I) || isVtableAccess(I))
+      return false;
+    if (const auto *L = dyn_cast<LoadInst>(I)) {
+      if (L->isVolatile())
+        return false;
+    } else if (const auto *S = dyn_cast<StoreInst>(I)) {
+      if (S->isVolatile())
+        return false;
+    } else {
+      return false;
+    }
+    return !getLoadStorePointerOperand(I)->isSwiftError();
+  };
+
+  // Is L a loop whose body runs in one epoch and certainly ends?
+  DenseMap<const Loop *, bool> Eligible;
+  auto eligible = [&](Loop *L) {
+    auto [It, Inserted] = Eligible.try_emplace(L, false);
+    if (!Inserted)
+      return It->second;
+    // Some exit whose count scalar evolution can compute bounds the loop, so
+    // the exit is reached; the exact count may depend on the data.
+    if (!L->isInnermost() || !L->getLoopPreheader() || !L->getLoopLatch() ||
+        isa<SCEVCouldNotCompute>(SE.getSymbolicMaxBackedgeTakenCount(L)))
+      return false;
+    SmallVector<BasicBlock *, 4> Exiting;
+    L->getExitingBlocks(Exiting);
+    for (BasicBlock *E : Exiting)
+      if (!isa<BranchInst>(E->getTerminator()) &&
+          !isa<SwitchInst>(E->getTerminator()))
+        return false;
+    for (BasicBlock *BB : L->blocks())
+      for (Instruction &I : *BB) {
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          const auto *II = dyn_cast<IntrinsicInst>(CB);
+          if (!II || isa<MemIntrinsic>(II) || !II->doesNotAccessMemory())
+            return false;
+        }
+        if (classifySyncEffect(&I, TLI, SFI) != SYNC_NONE)
+          return false;
+      }
+    Eligible[L] = true;
+    return true;
+  };
+
+  struct Site {
+    size_t Idx;
+    int64_t Off;
+    uint64_t Size;
+  };
+  struct Stream {
+    Loop *L;
+    const SCEV *Start; // the first site's start; offsets are relative to it
+    int64_t Step;
+    bool IsWrite;
+    SmallVector<Site, 4> Sites;
+  };
+  SmallVector<Stream, 8> Streams;
+  for (size_t Idx = 0; Idx < AllInstr.size(); ++Idx) {
+    const InstructionInfo &II = AllInstr[Idx];
+    Instruction *I = II.Inst;
+    if (!plain(II))
+      continue;
+    Loop *L = LI.getLoopFor(I->getParent());
+    if (!L || !eligible(L))
+      continue;
+    BasicBlock *BB = I->getParent();
+    if (!DT.dominates(BB, L->getLoopLatch()))
+      continue;
+    SmallVector<BasicBlock *, 4> Exiting;
+    L->getExitingBlocks(Exiting);
+    if (!llvm::all_of(Exiting,
+                      [&](BasicBlock *E) { return DT.dominates(BB, E); }))
+      continue;
+    Value *Ptr = const_cast<Value *>(getLoadStorePointerOperand(I));
+    const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Ptr));
+    if (!AR || AR->getLoop() != L || !AR->isAffine())
+      continue;
+    if (ClDELoopRangesRequireNuw && !AR->hasNoUnsignedWrap())
+      continue;
+    const auto *StepC = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+    if (!StepC || StepC->getAPInt().getSignificantBits() > 63 ||
+        StepC->isZero())
+      continue;
+    assert(!LoopGuardFlag.count(I) &&
+           "a loop-guarded address is the same in every iteration");
+    const int64_t Step = StepC->getAPInt().getSExtValue();
+    const bool IsWrite = isa<StoreInst>(I);
+    const uint64_t Size = DL.getTypeStoreSize(getLoadStoreType(I));
+    // Join the stream of this loop, step and kind whose start lies a constant
+    // distance away; the starts themselves may be anything invariant.
+    bool Joined = false;
+    for (Stream &X : Streams) {
+      if (X.L != L || X.Step != Step || X.IsWrite != IsWrite)
+        continue;
+      const auto *D =
+          dyn_cast<SCEVConstant>(SE.getMinusSCEV(AR->getStart(), X.Start));
+      if (!D || D->getAPInt().getSignificantBits() > 63)
+        continue;
+      X.Sites.push_back({Idx, D->getAPInt().getSExtValue(), Size});
+      Joined = true;
+      break;
+    }
+    if (!Joined)
+      Streams.push_back({L, AR->getStart(), Step, IsWrite, {{Idx, 0, Size}}});
+  }
+
+  // Keep the streams whose bytes in one iteration are a gap-free run at
+  // least one step long.
+  struct Planned {
+    Stream *S;
+    size_t LoIdx;    // the site at the lowest offset
+    uint64_t RunLen; // bytes covered by one iteration
+    Value *Start = nullptr;
+  };
+  SmallVector<Planned, 8> Plans;
+  for (Stream &St : Streams) {
+    int64_t Lo = INT64_MAX, Hi = INT64_MIN;
+    size_t LoIdx = St.Sites.front().Idx;
+    for (const Site &X : St.Sites) {
+      if (X.Off < Lo) {
+        Lo = X.Off;
+        LoIdx = X.Idx;
+      }
+      Hi = std::max<int64_t>(Hi, X.Off + int64_t(X.Size));
+    }
+    if (Hi - Lo > 4096)
+      continue;
+    SmallVector<bool, 64> Covered(Hi - Lo, false);
+    for (const Site &X : St.Sites)
+      for (uint64_t B = 0; B < X.Size; ++B)
+        Covered[X.Off - Lo + B] = true;
+    if (!llvm::all_of(Covered, [](bool B) { return B; }))
+      continue;
+    const uint64_t Run = Hi - Lo;
+    if (Run < uint64_t(std::abs(St.Step)))
+      continue;
+    Plans.push_back({&St, LoIdx, Run});
+  }
+  if (Plans.empty())
+    return false;
+
+  // Materialize every start in its preheader before touching the CFG, while
+  // scalar evolution's view of the loops is still current.
+  for (Planned &P : Plans) {
+    Instruction *I = AllInstr[P.LoIdx].Inst;
+    const auto *AR = cast<SCEVAddRecExpr>(
+        SE.getSCEV(const_cast<Value *>(getLoadStorePointerOperand(I))));
+    SCEVExpander Exp(SE, DL, "tsan.range");
+    P.Start = Exp.expandCodeFor(AR->getStart(), getLoadStorePointerOperand(I)
+                                                    ->getType(),
+                                P.S->L->getLoopPreheader()->getTerminator());
+  }
+
+  // Give each loop dedicated exits -- exit blocks entered from the loop
+  // alone -- and check at the top of each, whichever edge led there. (Splitting
+  // edges one at a time does not work: splitting one loop exit edge may
+  // reroute the loop's other edges into the same exit, and a switch may hold
+  // two edges to one block.) Every stream access dominates every exiting
+  // block, hence each exit block, so its last address is available there.
+  SmallPtrSet<Loop *, 4> Dedicated;
+  SmallVector<bool, 16> Drop(AllInstr.size(), false);
+  for (Planned &P : Plans) {
+    Loop *L = P.S->L;
+    if (Dedicated.insert(L).second)
+      formDedicatedExitBlocks(L, &DT, &LI, /*MSSAU=*/nullptr,
+                              /*PreserveLCSSA=*/false);
+    SmallVector<BasicBlock *, 4> ExitBlocks;
+    L->getUniqueExitBlocks(ExitBlocks);
+    // An exit that could not be made dedicated keeps the stream's own checks.
+    if (!llvm::all_of(ExitBlocks, [&](BasicBlock *X) {
+          return llvm::all_of(predecessors(X), [&](BasicBlock *Pred) {
+            return L->contains(Pred);
+          });
+        }))
+      continue;
+    Instruction *LoInst = AllInstr[P.LoIdx].Inst;
+    Value *Last = const_cast<Value *>(getLoadStorePointerOperand(LoInst));
+    for (BasicBlock *X : ExitBlocks) {
+      InstrumentationIRBuilder IRB(&*X->getFirstInsertionPt());
+      Value *Lo, *Hi;
+      if (P.S->Step > 0) {
+        Lo = P.Start;
+        Hi = IRB.CreateConstGEP1_64(IRB.getInt8Ty(), Last, P.RunLen);
+      } else {
+        Lo = Last;
+        Hi = IRB.CreateConstGEP1_64(IRB.getInt8Ty(), P.Start, P.RunLen);
+      }
+      Value *Len = IRB.CreateSub(IRB.CreatePtrToInt(Hi, IntptrTy),
+                                 IRB.CreatePtrToInt(Lo, IntptrTy));
+      IRB.CreateCall(P.S->IsWrite ? TsanWriteRangeAll : TsanReadRangeAll,
+                     {Lo, Len});
+    }
+    for (const Site &X : P.S->Sites)
+      Drop[X.Idx] = true;
+    NumDELoopRangeSites += P.S->Sites.size();
+    ++NumDELoopRangeGroups;
+  }
+
+  SmallVector<InstructionInfo, 8> Kept;
+  for (size_t I = 0; I < AllInstr.size(); ++I)
+    if (!Drop[I])
+      Kept.push_back(AllInstr[I]);
+  const bool Emitted = Kept.size() != AllInstr.size();
+  AllInstr.swap(Kept);
+  return Emitted;
+}
+
 static bool isTsanAtomic(const Instruction *I) {
   // TODO: Ask TTI whether synchronization scope is between threads.
   auto SSID = getAtomicSyncScopeID(I);
@@ -1746,10 +2399,76 @@ static bool isTsanAtomic(const Instruction *I) {
   return true;
 }
 
+/// A relaxed (monotonic or unordered) atomic that the pass lowers to a
+/// __tsan_atomic* entry with order mo_relaxed, as instrumentAtomic does. An
+/// atomic it does not lower -- a size without an entry, a read-modify-write
+/// operation without one -- is left to the backend, which may turn it into a
+/// libatomic call that takes a lock the runtime sees.
+static bool isRelaxedAtomicTheRuntimeSees(const Instruction *I) {
+  const DataLayout &DL = I->getModule()->getDataLayout();
+  auto Relaxed = [](AtomicOrdering O) {
+    return O == AtomicOrdering::Monotonic || O == AtomicOrdering::Unordered;
+  };
+  // The sizes getMemoryAccessFuncIndex accepts.
+  auto Lowered = [&DL](Type *Ty) {
+    if (!Ty->isSized() || Ty->isScalableTy())
+      return false;
+    const uint64_t Bits = DL.getTypeStoreSizeInBits(Ty);
+    return Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64 || Bits == 128;
+  };
+  if (const auto *LI = dyn_cast<LoadInst>(I))
+    return Relaxed(LI->getOrdering()) && Lowered(LI->getType());
+  if (const auto *SI = dyn_cast<StoreInst>(I))
+    return Relaxed(SI->getOrdering()) &&
+           Lowered(SI->getValueOperand()->getType());
+  if (const auto *RMW = dyn_cast<AtomicRMWInst>(I)) {
+    switch (RMW->getOperation()) {
+    case AtomicRMWInst::Xchg:
+    case AtomicRMWInst::Add:
+    case AtomicRMWInst::Sub:
+    case AtomicRMWInst::And:
+    case AtomicRMWInst::Or:
+    case AtomicRMWInst::Xor:
+    case AtomicRMWInst::Nand:
+      break;
+    default:
+      return false;
+    }
+    return Relaxed(RMW->getOrdering()) &&
+           Lowered(RMW->getValOperand()->getType());
+  }
+  if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(I))
+    return Relaxed(CX->getSuccessOrdering()) &&
+           Relaxed(CX->getFailureOrdering()) &&
+           Lowered(CX->getCompareOperand()->getType());
+  return false;
+}
+
 unsigned ThreadSanitizer::classifySyncEffect(const Instruction *Inst,
                                              const TargetLibraryInfo &TLI,
                                              const SyncFreeInfo *SFI) {
   if (!Inst)
+    return SYNC_NONE;
+
+  // The runtime does nothing for a fence: __tsan_atomic_thread_fence is a
+  // hardware fence and nothing else (AtomicFence, "not implemented"), and
+  // __tsan_atomic_signal_fence is empty. So no clock moves across one. Its
+  // call does run pending signal handlers; a handler that synchronizes is
+  // outside the model (shape 41), as it is for every intercepted call.
+  if (ClDEFenceNoSync && isa<FenceInst>(Inst))
+    return SYNC_NONE;
+
+  // A relaxed atomic moves no clock either. The runtime's mo_relaxed paths
+  // -- AtomicLoad without an acquire order, AtomicStore without a release
+  // order, AtomicRMW, and AtomicCAS when both the success and the failure
+  // order are relaxed -- record the access in shadow, as a plain access is
+  // recorded, and perform the operation; nothing else. This rests on the
+  // runtime's default force_seq_cst_atomics=0, which the pass cannot see. The
+  // entry runs pending signal handlers, as every intercepted call does: the
+  // delivery's acquire and a handler that synchronizes or does not return are
+  // outside the model (shape 41), which is what lets post-dominance cross it.
+  if (ClDERelaxedAtomicNoSync && isTsanAtomic(Inst) &&
+      isRelaxedAtomicTheRuntimeSees(Inst))
     return SYNC_NONE;
 
   // An inter-thread atomic or fence can establish happens-before in either
@@ -1762,6 +2481,17 @@ unsigned ThreadSanitizer::classifySyncEffect(const Instruction *Inst,
     return SYNC_NONE;
 
   const Function *Callee = CB->getCalledFunction();
+
+  // Inline assembly the compiler may delete, duplicate or move -- no side
+  // effects, no memory -- cannot call into the program or the runtime, so
+  // nothing TSan observes synchronizes inside it: the runtime only sees
+  // synchronization through intercepted calls and instrumented atomics.
+  // Whether it returns is not claimed. (FFmpeg's bswap in put_bits was
+  // blocking every loop that writes a bitstream.)
+  if (ClDEPureAsmNoSync && CB->isInlineAsm() && isa<CallInst>(CB) &&
+      !cast<InlineAsm>(CB->getCalledOperand())->hasSideEffects() &&
+      CB->doesNotAccessMemory())
+    return SYNC_MAY_NOT_RETURN;
 
   // An indirect call could do anything, including not returning.
   if (!Callee)
@@ -1840,6 +2570,11 @@ unsigned ThreadSanitizer::classifySyncEffect(const Instruction *Inst,
   // for, so an opaque external call still lands on SYNC_UNKNOWN below.
   if (SFI && SFI->isSyncFree(Callee))
     return Termination;
+
+  // Only acquires or only releases: a callee that locks and returns holding
+  // the lock is an acquire, as the lock call made here would be.
+  if (ClSFIDirectional && SFI)
+    return Termination | SFI->getSyncEffect(Callee);
 
   return Termination | SYNC_UNKNOWN;
 }
@@ -1944,7 +2679,31 @@ unsigned ThreadSanitizer::scanPaths(Instruction *FirstInst,
     // Everything in between. Bounding the walk by the blocks that can actually
     // reach SecondBB keeps a diverging branch -- one that never reaches the
     // second access at all -- from vetoing the elimination.
-    scanCone(FirstBB, SecondBB, getReverseReachable(SecondBB));
+    //
+    // With -tsan-de-cycle-cut, under dominance, only the blocks that reach the
+    // access without passing the cover's block: a path that enters that block
+    // runs the cover again, and the access relies on the most recent run. (A
+    // loop that releases in its latch and covers in its header was otherwise
+    // still scanned through the latch.) As for the cycles below, a function
+    // with a second return keeps the full walk.
+    if (ClDECycleCut && RemovedInst == SecondInst &&
+        !functionCallsReturnsTwice(*FirstBB->getParent())) {
+      SmallPtrSet<const BasicBlock *, 32> ReachesAvoidingCover;
+      SmallVector<const BasicBlock *, 16> Worklist;
+      auto enqueue = [&](const BasicBlock *BB) {
+        if (BB != FirstBB && BB != SecondBB &&
+            ReachesAvoidingCover.insert(BB).second)
+          Worklist.push_back(BB);
+      };
+      for (const BasicBlock *Pred : predecessors(SecondBB))
+        enqueue(Pred);
+      while (!Worklist.empty())
+        for (const BasicBlock *Pred : predecessors(Worklist.pop_back_val()))
+          enqueue(Pred);
+      scanCone(FirstBB, SecondBB, &ReachesAvoidingCover);
+    } else {
+      scanCone(FirstBB, SecondBB, getReverseReachable(SecondBB));
+    }
   }
 
   // Consecutive dynamic executions of the access we are about to remove. When
@@ -1959,13 +2718,53 @@ unsigned ThreadSanitizer::scanPaths(Instruction *FirstInst,
                                     [&](const BasicBlock *Succ) {
                                       return ReachesRemoved->count(Succ);
                                     });
-  if (OnCycle) {
+  if (!OnCycle)
+    return Effect;
+
+  // Only the cycles that avoid the cover's block matter. A cycle that enters
+  // that block runs the cover again, and the access's next execution then
+  // relies on that run: dominance on the most recent cover before it,
+  // post-dominance on the first one after it -- and the path between those
+  // two is what the scan above has already covered. A block is entered at its
+  // top, so entering it runs the cover; the one exception, a second return
+  // from a returns_twice call, is why such functions keep the full scan. With
+  // the cover in the access's own block, every cycle passes it.
+  if (ClDECycleCut && !functionCallsReturnsTwice(*RemovedBB->getParent())) {
+    const BasicBlock *CoverBB =
+        (FirstInst == RemovedInst ? SecondInst : FirstInst)->getParent();
+    if (CoverBB == RemovedBB)
+      return Effect;
+    // Blocks that reach the access's block without passing the cover's.
+    SmallPtrSet<const BasicBlock *, 32> AvoidsCover;
+    SmallVector<const BasicBlock *, 16> Worklist;
+    auto enqueue = [&](const BasicBlock *BB) {
+      if (BB != CoverBB && BB != RemovedBB && AvoidsCover.insert(BB).second)
+        Worklist.push_back(BB);
+    };
+    for (const BasicBlock *Pred : predecessors(RemovedBB))
+      enqueue(Pred);
+    while (!Worklist.empty())
+      for (const BasicBlock *Pred : predecessors(Worklist.pop_back_val()))
+        enqueue(Pred);
+    const bool CycleAvoidsCover = llvm::any_of(
+        successors(RemovedBB), [&](const BasicBlock *Succ) {
+          return Succ == RemovedBB || AvoidsCover.count(Succ);
+        });
+    if (!CycleAvoidsCover)
+      return Effect;
     noteTermination(RemovedBB);
     for (const Instruction &I : *RemovedBB)
       if (&I != RemovedInst)
         Effect |= classifySyncEffect(&I, TLI, SFI);
-    scanCone(RemovedBB, RemovedBB, ReachesRemoved);
+    scanCone(RemovedBB, RemovedBB, &AvoidsCover);
+    return Effect;
   }
+
+  noteTermination(RemovedBB);
+  for (const Instruction &I : *RemovedBB)
+    if (&I != RemovedInst)
+      Effect |= classifySyncEffect(&I, TLI, SFI);
+  scanCone(RemovedBB, RemovedBB, ReachesRemoved);
 
   return Effect;
 }
@@ -2122,6 +2921,7 @@ void ThreadSanitizer::eliminateInstrByPrePostDominance(
     if (const std::optional<size_t> Cover = findCover(i)) {
       ToRemove[i] = true;
       CoverRoot[i] = findRoot(*Cover);
+      DECoverUsed.insert(AllInstr[CoverRoot[i]].Inst);
       ++RemovedCount;
     }
   }
@@ -2173,9 +2973,13 @@ bool ThreadSanitizer::sanitizeFunction(
   Func = &F;
   RevReachCache.clear();
   IrreducibleCache.reset();
+  ReturnsTwiceCache.reset();
   Cycles.reset();
+  DECoverUsed.clear();
   MTCondLeader.clear();
   MTCondValue.clear();
+  LoopGuardFlag.clear();
+  LoopGuardAllocas.clear();
 
   // This is required to prevent instrumenting call to __tsan_init from within
   // the module constructor.
@@ -2324,6 +3128,31 @@ bool ThreadSanitizer::sanitizeFunction(
   // FIXME: many of these accesses do not need to be checked for races
   // (e.g. variables that do not escape, etc).
 
+  // Before anything below replaces a call or an atomic: the flags are reset
+  // after the original instructions.
+  if (ClLoopGuard && ClInstrumentMemoryAccesses && SanitizeFunction && LI &&
+      SE && !ClTsanUseActiveThreadCountFastPath &&
+      !functionCallsReturnsTwice(F))
+    planLoopGuards(F, AllLoadsAndStores, TLI, *LI, *SE);
+
+  // After the loop guard has taken its accesses: merging leaves those alone
+  // (a guarded access keeps its own check), and a range stream never is one
+  // (its address steps; a guarded address is the same in every iteration).
+  // Merging is part of dominance-based elimination: without it, the flag
+  // leaves every configuration as it was.
+  if (ClDEMerge && (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
+                    ClUseDominanceAnalysisPostDom))
+    mergeAdjacentAccesses(AllLoadsAndStores, TLI);
+  // Only where accesses are checked at all: the range calls are checks.
+  if (ClDELoopRanges && ClInstrumentMemoryAccesses && SanitizeFunction && DT &&
+      LI && SE &&
+      (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
+       ClUseDominanceAnalysisPostDom))
+    // A range call is a check like any other: the function keeps its
+    // entry/exit hooks even when no per-access check is left, so that a race
+    // found there is reported in this frame.
+    Res |= rangeCheckLoops(AllLoadsAndStores, TLI, *DT, *LI, *SE);
+
   if (ClInstrumentMemIntrinsics && SanitizeFunction)
     for (auto *Inst : MemIntrinCalls) {
       Res |= instrumentMemIntrinsic(Inst, TLI, EAIGlobal);
@@ -2379,6 +3208,13 @@ bool ThreadSanitizer::sanitizeFunction(
       Res |= instrumentAtomic(Inst, DL);
     }
 
+  // The loop guards' flags live in registers: a phi per loop header, not a
+  // stack slot loaded and stored in every iteration.
+  if (!LoopGuardAllocas.empty()) {
+    DominatorTree GuardDT(F);
+    PromoteMemToReg(LoopGuardAllocas, GuardDT);
+  }
+
   if (F.hasFnAttribute("sanitize_thread_no_checking_at_run_time")) {
     assert(!F.hasFnAttribute(Attribute::SanitizeThread));
     if (HasCalls)
@@ -2428,6 +3264,151 @@ Value *ThreadSanitizer::checkActiveThreadCount(IRBuilderBase &IRB, Module &M) {
   return IRB.CreateICmpUGT(Cnt, ConstantInt::get(I32Ty, 1), "tsan.mt");
 }
 
+/// -tsan-loop-guard. In a loop, an access whose address is the same in every
+/// iteration is checked in the first iteration; if nothing that may
+/// synchronize runs before the next iteration reaches it, the thread is still
+/// in the same epoch, its first check is still in the shadow, and TSan would
+/// return from the second call without doing anything. A flag per access
+/// records "checked since the last possible synchronization": it is false on
+/// entry to the loop, set by the check, and cleared right after every
+/// instruction in the loop that may synchronize. The check runs only while
+/// the flag is false. A loop whose cold path calls something opaque (FFmpeg's
+/// put_bits calls av_log when the buffer is full) keeps its hot path
+/// guard-only, which static dominance cannot do.
+///
+/// A cover the dominance elimination relies on stays a cover: when its check
+/// is skipped, an earlier check of the same access, with nothing that may
+/// synchronize in between, covers everything the skipped one did. Not done
+/// where a longjmp could come back into the loop with a stale flag (the
+/// function calls a returns-twice function), where an invoke's unwind edge or
+/// a callbr would need a reset on an edge, or under the dynamic thread-count
+/// guard, whose runs this would split.
+void ThreadSanitizer::planLoopGuards(Function &F,
+                                     ArrayRef<InstructionInfo> AllInstr,
+                                     const TargetLibraryInfo &TLI,
+                                     LoopInfo &LI, ScalarEvolution &SE) {
+  if (ClLoopGuardUnsoundControl != LoopGuardControl::None) {
+    static bool Warned = false;
+    if (!Warned) {
+      errs() << "warning: -tsan-loop-guard-unsound-control is UNSOUND; for "
+                "negative-test controls only\n";
+      Warned = true;
+    }
+  }
+  MapVector<Loop *, SmallVector<Instruction *, 4>> Candidates;
+  for (const InstructionInfo &II : AllInstr) {
+    Instruction *I = II.Inst;
+    if (II.Flags & InstructionInfo::kCompoundRW)
+      continue;
+    Value *Addr = nullptr;
+    if (auto *L = dyn_cast<LoadInst>(I)) {
+      if (L->isVolatile())
+        continue;
+      Addr = L->getPointerOperand();
+    } else if (auto *S = dyn_cast<StoreInst>(I)) {
+      if (S->isVolatile())
+        continue;
+      Addr = S->getPointerOperand();
+    } else {
+      continue;
+    }
+    if (isVtableAccess(I) || Addr->isSwiftError())
+      continue;
+    // An access that spans two shadow granules (16 bytes, unaligned) is
+    // checked granule by granule, and the runtime stops at the first racing
+    // one: the second is checked by a later iteration, never by this one
+    // (shape 26).
+    if (!checksOneGranule(I, F.getParent()->getDataLayout()))
+      continue;
+    Loop *L = LI.getLoopFor(I->getParent());
+    if (!L || !L->getLoopPreheader())
+      continue;
+    if (!SE.isLoopInvariant(SE.getSCEV(Addr), L))
+      continue;
+    Candidates[L].push_back(I);
+  }
+
+  std::optional<DominatorTree> LocalDT;
+  for (auto &[L, Accesses] : Candidates) {
+    // Where the guard cannot pay, leave the checks as they are.
+    if (ClLoopGuardMaxLoop) {
+      unsigned Checked = 0;
+      for (const InstructionInfo &II : AllInstr)
+        Checked += L->contains(II.Inst);
+      if (Checked > ClLoopGuardMaxLoop)
+        continue;
+    }
+    SmallVector<Instruction *, 8> SyncPoints;
+    bool Supported = true;
+    for (BasicBlock *BB : L->blocks()) {
+      for (Instruction &I : *BB) {
+        if (isa<InvokeInst>(I) || isa<CallBrInst>(I)) {
+          Supported = false;
+          break;
+        }
+        if ((classifySyncEffect(&I, TLI, SFI) &
+             (SYNC_ACQUIRE | SYNC_RELEASE | SYNC_UNKNOWN)) != SYNC_NONE)
+          SyncPoints.push_back(&I);
+      }
+      if (!Supported)
+        break;
+    }
+    if (!Supported)
+      continue;
+    if (ClLoopGuardSkipSyncEveryIteration && !SyncPoints.empty()) {
+      // A sync point that dominates the latch resets every guard in every
+      // iteration. Nothing above changed the CFG, so one tree serves every
+      // loop of the function.
+      if (!LocalDT)
+        LocalDT.emplace(F);
+      BasicBlock *Latch = L->getLoopLatch();
+      if (Latch && llvm::any_of(SyncPoints, [&](Instruction *S) {
+            return LocalDT->dominates(S->getParent(), Latch);
+          }))
+        continue;
+    }
+    // One counter per loop, bumped after each instruction that may
+    // synchronize; each access remembers the count (and the runtime's shadow
+    // generation) at its last check. A reset is one add, however many accesses
+    // the loop guards.
+    LLVMContext &C = F.getContext();
+    const unsigned AS = F.getParent()->getDataLayout().getAllocaAddrSpace();
+    BasicBlock &Entry = F.getEntryBlock();
+    Instruction *PreTerm = L->getLoopPreheader()->getTerminator();
+    // 64 bits: the count never wraps back to a value a check recorded.
+    auto *Syncs = new AllocaInst(Type::getInt64Ty(C), AS, "tsan.lg.syncs",
+                                 Entry.getFirstInsertionPt());
+    new StoreInst(ConstantInt::get(Type::getInt64Ty(C), 0), Syncs,
+                  PreTerm->getIterator());
+    for (Instruction *S : SyncPoints) {
+      if (ClLoopGuardUnsoundControl == LoopGuardControl::NoSync)
+        break;
+      IRBuilder<> B(S->getParent(), std::next(S->getIterator()));
+      B.CreateStore(
+          B.CreateAdd(B.CreateLoad(B.getInt64Ty(), Syncs), B.getInt64(1)),
+          Syncs);
+    }
+    LoopGuardAllocas.push_back(Syncs);
+    for (Instruction *I : Accesses) {
+      // SeenSyncs 0 means "not checked in this run of the loop": the
+      // compared value, the count + 1, is never 0.
+      auto *SeenSyncs = new AllocaInst(Type::getInt64Ty(C), AS,
+                                       "tsan.lg.seen.syncs",
+                                       Entry.getFirstInsertionPt());
+      auto *SeenGen = new AllocaInst(Type::getInt64Ty(C), AS,
+                                     "tsan.lg.seen.gen",
+                                     Entry.getFirstInsertionPt());
+      new StoreInst(ConstantInt::get(Type::getInt64Ty(C), 0), SeenSyncs,
+                    PreTerm->getIterator());
+      new StoreInst(ConstantInt::get(Type::getInt64Ty(C), 0), SeenGen,
+                    PreTerm->getIterator());
+      LoopGuardFlag[I] = {SeenSyncs, SeenGen, Syncs};
+      LoopGuardAllocas.push_back(SeenSyncs);
+      LoopGuardAllocas.push_back(SeenGen);
+    }
+  }
+}
+
 bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
                                             const DataLayout &DL) {
   InstrumentationIRBuilder IRB(II.Inst);
@@ -2445,6 +3426,11 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
   int Idx = getMemoryAccessFuncIndex(OrigTy, Addr, DL);
   if (Idx < 0)
     return false;
+  if (II.MergedSize) {
+    // A widened call (mergeAdjacentAccesses): the group's run is aligned to
+    // its size, so the aligned entry point checks exactly its bytes.
+    Idx = countr_zero(II.MergedSize);
+  }
   if (IsWrite && isVtableAccess(II.Inst)) {
     LLVM_DEBUG(dbgs() << "  VPTR : " << *II.Inst << "\n");
     Value *StoredValue = cast<StoreInst>(II.Inst)->getValueOperand();
@@ -2478,7 +3464,10 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
 
   const uint32_t TypeSize = DL.getTypeStoreSizeInBits(OrigTy);
   FunctionCallee OnAccessFunc = nullptr;
-  if (Alignment >= Align(8) || (Alignment.value() % (TypeSize / 8)) == 0) {
+  if (II.MergedSize) {
+    OnAccessFunc = IsWrite ? TsanWrite[Idx] : TsanRead[Idx];
+  } else if (Alignment >= Align(8) ||
+             (Alignment.value() % (TypeSize / 8)) == 0) {
     if (IsCompoundRW)
       OnAccessFunc = TsanCompoundRW[Idx];
     else if (IsVolatile)
@@ -2523,7 +3512,48 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
     IRB.SetInsertPoint(ThenTerm);
     NumGuardedByThreadCount++;
   }
-  IRB.CreateCall(OnAccessFunc, Addr);
+  if (II.MergedSize && II.MergedLo)
+    Addr = IRB.CreateConstGEP1_64(IRB.getInt8Ty(), II.MergedBase, II.MergedLo);
+  else if (II.MergedSize)
+    Addr = II.MergedBase;
+  if (const auto It = LoopGuardFlag.find(II.Inst); It != LoopGuardFlag.end()) {
+    // Checked already in this run of the loop, with nothing since that may
+    // synchronize and no shadow record dropped by the runtime since: the
+    // thread is in the same epoch, and TSan would find its own earlier access
+    // in the shadow and return. Check only otherwise, and remember the token.
+    Module &Mod = *II.Inst->getModule();
+    auto *GenVar = cast<GlobalVariable>(
+        Mod.getOrInsertGlobal("__tsan_shadow_generation", IRB.getInt64Ty()));
+    Value *Gen = IRB.getInt64(0);
+    if (ClLoopGuardUnsoundControl != LoopGuardControl::NoGen) {
+      // Acquire: once the new value is seen, so is the shadow the runtime
+      // dropped before bumping it. Volatile: re-read in every iteration.
+      LoadInst *GenLoad =
+          IRB.CreateAlignedLoad(IRB.getInt64Ty(), GenVar, Align(8),
+                                /*isVolatile=*/true, "tsan.lg.gen");
+      GenLoad->setAtomic(AtomicOrdering::Acquire);
+      Gen = GenLoad;
+    }
+    Value *SyncsNow = IRB.CreateAdd(
+        IRB.CreateLoad(IRB.getInt64Ty(), It->second.Syncs), IRB.getInt64(1));
+    Value *Stale = IRB.CreateOr(
+        IRB.CreateICmpNE(IRB.CreateLoad(IRB.getInt64Ty(), It->second.SeenSyncs),
+                         SyncsNow),
+        IRB.CreateICmpNE(IRB.CreateLoad(IRB.getInt64Ty(), It->second.SeenGen),
+                         Gen),
+        "tsan.lg.stale");
+    // Checking is the rare path in the loops this is for.
+    Instruction *ThenTerm = SplitBlockAndInsertIfThen(
+        Stale, II.Inst, false,
+        MDBuilder(II.Inst->getContext()).createUnlikelyBranchWeights());
+    IRB.SetInsertPoint(ThenTerm);
+    IRB.CreateCall(OnAccessFunc, Addr);
+    IRB.CreateStore(SyncsNow, It->second.SeenSyncs);
+    IRB.CreateStore(Gen, It->second.SeenGen);
+    NumLoopGuarded++;
+  } else {
+    IRB.CreateCall(OnAccessFunc, Addr);
+  }
 
   if (IsCompoundRW || IsWrite)
     NumInstrumentedWrites++;
@@ -2810,7 +3840,8 @@ int ThreadSanitizer::getMemoryAccessFuncIndex(Type *OrigTy, Value *Addr,
 /// no operations that could cause synchronization between threads. This
 /// includes:
 /// - No explicit synchronization operations (locks, memory fences etc)
-/// - No atomic operations
+/// - No atomic operations, except relaxed ones with
+///   -tsan-de-relaxed-atomic-nosync
 /// - No calls to functions that are not sync-free
 /// This analysis works on the whole module by traversing the call graph
 /// bottom-up. Results are used to optimize instrumentation by skipping thread
@@ -2887,9 +3918,14 @@ SyncFreeInfo::SyncFreeInfo(Module &M_, CallGraph &CG_,
                             }))
               continue;
 
-            // If not in the current SCC, check global IsFuncDangerousMap
+            // If not in the current SCC, check global IsFuncDangerousMap.
+            // A declaration reads as dangerous there, which the check below
+            // would refine: the library table, the intrinsic properties and
+            // the nosync attribute answer for functions without a body.
+            const bool JudgeBelow = ClSFIJudgeCalls && Callee->isDeclaration();
             if (const auto It = IsFuncDangerousGlobal.find(Callee);
-                It != IsFuncDangerousGlobal.end() && It->second) {
+                !JudgeBelow && It != IsFuncDangerousGlobal.end() &&
+                It->second) {
               AnySCCFuncDangerous = true;
               break;
             }
@@ -2936,6 +3972,46 @@ SyncFreeInfo::SyncFreeInfo(Module &M_, CallGraph &CG_,
         IsFuncDangerousGlobal[F] = true;
       }
     }
+
+    // -tsan-sfi-directional: which ways the SCC may synchronize, the union
+    // over its members' instructions as the scan between two accesses
+    // classifies them. Every member may reach every other, so they share it;
+    // calls within the SCC add nothing a body does not already contribute.
+    if (ClSFIDirectional && AnySCCFuncDangerous) {
+      unsigned Effect = ThreadSanitizer::SYNC_NONE;
+      for (const CallGraphNode *CGNode : CurrentSCC) {
+        Function *F = CGNode->getFunction();
+        if (!F || F->isDeclaration())
+          continue;
+        const TargetLibraryInfo &TLI = AM.getResult<TargetLibraryAnalysis>(*F);
+        for (const Instruction &I : instructions(F)) {
+          if (const auto *CB = dyn_cast<CallBase>(&I)) {
+            const Function *Callee = CB->getCalledFunction();
+            // As above, a member the linker may replace is asked about.
+            if (Callee && !Callee->isInterposable() &&
+                std::any_of(CurrentSCC.begin(), CurrentSCC.end(),
+                            [&Callee](const CallGraphNode *CGN) {
+                              return CGN->getFunction() == Callee;
+                            }))
+              continue;
+            // Without -tsan-sfi-judge-calls a declaration is dangerous in the
+            // summary whatever it is, and so it stays here.
+            if (Callee && Callee->isDeclaration() && !ClSFIJudgeCalls) {
+              Effect |= ThreadSanitizer::SYNC_UNKNOWN;
+              continue;
+            }
+          }
+          Effect |= ThreadSanitizer::classifySyncEffect(&I, TLI, this) &
+                    (ThreadSanitizer::SYNC_ACQUIRE |
+                     ThreadSanitizer::SYNC_RELEASE |
+                     ThreadSanitizer::SYNC_UNKNOWN);
+        }
+      }
+      for (const CallGraphNode *CGNode : CurrentSCC)
+        if (const Function *F = CGNode->getFunction();
+            F && !F->isDeclaration())
+          SyncEffect[F] = Effect;
+    }
   }
 
   LLVM_DEBUG(dbgs() << "\n=== Completed sync-free analysis ===\n";
@@ -2948,6 +4024,13 @@ SyncFreeInfo::SyncFreeInfo(Module &M_, CallGraph &CG_,
                       << "\n";
              dbgs()
              << "-----------------------------------------------\n\n";);
+}
+
+unsigned SyncFreeInfo::getSyncEffect(const Function *F) const {
+  if (isSyncFree(F))
+    return ThreadSanitizer::SYNC_NONE;
+  const auto It = SyncEffect.find(F);
+  return It != SyncEffect.end() ? It->second : ThreadSanitizer::SYNC_UNKNOWN;
 }
 
 void SyncFreeInfo::findFunsContainsLoops() {
@@ -3030,6 +4113,19 @@ void SyncFreeInfo::findFunsContainsLoops() {
                         [&Callee](const CallGraphNode *CGN) {
                           return CGN->getFunction() == Callee;
                         }))
+          continue;
+
+        // A call that it or its callee says will return does, as the scan
+        // between two accesses takes it; without this every function that
+        // calls a declaration -- an intrinsic, strlen -- counted as looping.
+        if (ClSFIJudgeCalls && CB->hasFnAttr(Attribute::WillReturn))
+          continue;
+
+        // A lock or unlock declaration is taken to return, as the scan takes
+        // it at a direct call: a lock that blocks forever is a deadlock.
+        if (ClSFIDirectional && Callee->isDeclaration() &&
+            (TargetLibraryInfo::isLockAcquireFunction(*Callee) ||
+             TargetLibraryInfo::isLockReleaseFunction(*Callee)))
           continue;
 
         // If not in the current SCC, check global IsFuncDangerousMap

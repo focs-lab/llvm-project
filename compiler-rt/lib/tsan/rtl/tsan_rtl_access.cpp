@@ -159,6 +159,7 @@ NOINLINE void DoReportRace(ThreadState* thr, RawShadow* shadow_mem, Shadow cur,
   // This prevents trapping on this address in future.
   for (uptr i = 0; i < kShadowCnt; i++)
     StoreShadow(&shadow_mem[i], i == 0 ? Shadow::kRodata : Shadow::kEmpty);
+  BumpShadowGeneration();
   // See the comment in MemoryRangeFreed as to why the slot is locked
   // for free memory accesses. ReportRace must not be called with
   // the slot locked because of the fork. But MemoryRangeFreed is not
@@ -294,6 +295,8 @@ bool CheckRaces(ThreadState* thr, RawShadow* shadow_mem, Shadow cur,
 #if TSAN_EVICTION_STATS
   Shadow old(LoadShadow(&shadow_mem[index]));
 #endif
+  if (UNLIKELY(LoadShadow(&shadow_mem[index]) == Shadow::kRodata))
+    BumpShadowGeneration();  // a race report's marker goes: records again
   StoreShadow(&shadow_mem[index], cur.raw());
 #if TSAN_EVICTION_STATS
   NoteEviction(thr, shadow_mem, old, cur);
@@ -424,8 +427,11 @@ STORE : {
       return false;
     }
 #else
-    if (UNLIKELY(index == 0))
+    if (UNLIKELY(index == 0)) {
       index = (atomic_load_relaxed(&thr->trace_pos) / 2) % 16;
+      if (UNLIKELY(LoadShadow(&shadow_mem[index / 4]) == Shadow::kRodata))
+        BumpShadowGeneration();  // a race report's marker goes
+    }
 #endif
   }
   StoreShadow(&shadow_mem[index / 4], cur.raw());
@@ -828,6 +834,54 @@ template void MemoryAccessRangeT<true>(ThreadState* thr, uptr pc, uptr addr,
                                        uptr size);
 template void MemoryAccessRangeT<false>(ThreadState* thr, uptr pc, uptr addr,
                                         uptr size);
+
+// A range the compiler checks in place of the per-access checks of a loop
+// (-tsan-de-loop-ranges). Unlike MemoryAccessRangeT, every granule is checked
+// and recorded whatever an earlier one found. MemoryAccessRangeT returns at
+// the first granule that reports a race, and skips the whole range when its
+// first granule holds kRodata -- the marker a race report leaves behind -- so
+// after one report on a[0] it would never check the rest of a again, while
+// the per-access checks it replaces each check their own granule. Reads still
+// pass over .rodata granule by granule, as those per-access checks do.
+template <bool is_read>
+NOINLINE void RestartMemoryAccessRangeAll(ThreadState* thr, uptr pc, uptr addr,
+                                          uptr size) {
+  TraceSwitchPart(thr);
+  MemoryAccessRangeAllT<is_read>(thr, pc, addr, size);
+}
+
+template <bool is_read>
+void MemoryAccessRangeAllT(ThreadState* thr, uptr pc, uptr addr, uptr size) {
+  if (size == 0)
+    return;
+  const AccessType typ = is_read ? kAccessRead : kAccessWrite;
+  RawShadow* shadow_mem = MemToShadow(addr);
+  FastState fast_state = thr->fast_state;
+  if (UNLIKELY(fast_state.GetIgnoreBit()))
+    return;
+  if (!TryTraceMemoryAccessRange(thr, pc, addr, size, typ))
+    return RestartMemoryAccessRangeAll<is_read>(thr, pc, addr, size);
+
+  if (UNLIKELY(addr % kShadowCell)) {
+    const uptr size1 = Min(size, RoundUp(addr, kShadowCell) - addr);
+    size -= size1;
+    Shadow head(fast_state, addr, size1, typ);
+    MemoryAccessRangeOne(thr, shadow_mem, head, typ);
+    shadow_mem += kShadowCnt;
+  }
+  Shadow cur(fast_state, 0, kShadowCell, typ);
+  for (; size >= kShadowCell; size -= kShadowCell, shadow_mem += kShadowCnt)
+    MemoryAccessRangeOne(thr, shadow_mem, cur, typ);
+  if (UNLIKELY(size)) {
+    Shadow tail(fast_state, 0, size, typ);
+    MemoryAccessRangeOne(thr, shadow_mem, tail, typ);
+  }
+}
+
+template void MemoryAccessRangeAllT<true>(ThreadState* thr, uptr pc,
+                                          uptr addr, uptr size);
+template void MemoryAccessRangeAllT<false>(ThreadState* thr, uptr pc,
+                                           uptr addr, uptr size);
 
 }  // namespace __tsan
 

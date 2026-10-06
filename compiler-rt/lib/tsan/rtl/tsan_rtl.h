@@ -58,6 +58,25 @@
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE volatile __sanitizer::atomic_uint32_t
     __tsan_active_thread_count;
 
+// Bumped whenever the runtime drops shadow records without an access to them:
+// a global reset (after the shadow is wiped), the granule cleared by a race
+// report, a kRodata marker evicted, mmap/munmap, a thread attaching to a slot
+// or finishing. Code that skips a re-check because an earlier record is still
+// in the shadow (-tsan-loop-guard) checks again once it changes; it reads the
+// word with acquire, so the dropped state is visible when the new value is.
+// 64 bits: it never wraps. Its own cache line: it is read on every guarded
+// iteration and written rarely.
+struct alignas(64) ShadowGenerationLine {
+  __sanitizer::atomic_uint64_t value;
+  char pad[64 - sizeof(__sanitizer::atomic_uint64_t)];
+};
+extern "C" SANITIZER_INTERFACE_ATTRIBUTE ShadowGenerationLine
+    __tsan_shadow_generation;
+inline void BumpShadowGeneration() {
+  __sanitizer::atomic_fetch_add(&__tsan_shadow_generation.value, 1,
+                                __sanitizer::memory_order_release);
+}
+
 #if SANITIZER_WORDSIZE != 64
 # error "ThreadSanitizer is supported only on 64-bit platforms"
 #endif
@@ -595,6 +614,9 @@ void UnalignedMemoryAccess(ThreadState *thr, uptr pc, uptr addr, uptr size,
 // This creates 2 non-inlined specialized versions of MemoryAccessRange.
 template <bool is_read>
 void MemoryAccessRangeT(ThreadState *thr, uptr pc, uptr addr, uptr size);
+// Checks and records every granule of the range, even after a race.
+template <bool is_read>
+void MemoryAccessRangeAllT(ThreadState *thr, uptr pc, uptr addr, uptr size);
 
 ALWAYS_INLINE
 void MemoryAccessRange(ThreadState *thr, uptr pc, uptr addr, uptr size,

@@ -6,6 +6,10 @@
 // with sync ignored is not reported by stock TSan either, so it has no test.)
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-active-thread-count && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: count after an acquiring join: 1
+// CHECK: count after a join in an ignore-sync region: 2
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <stdio.h>
@@ -37,11 +41,9 @@ int main() {
   fprintf(stderr, "count after a join in an ignore-sync region: %u\n",
           __tsan_active_thread_count);
   x = 2;
+// CHECK: dynstc_join_without_acquire.c:[[@LINE-1]]{{[: ]}}
   fprintf(stderr, "DONE\n");
   return 0;
 }
 
-// CHECK: count after an acquiring join: 1
-// CHECK: count after a join in an ignore-sync region: 2
-// CHECK: WARNING: ThreadSanitizer: data race
 // CHECK: DONE

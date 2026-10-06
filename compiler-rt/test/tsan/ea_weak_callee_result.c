@@ -4,6 +4,8 @@
 
 // RUN: %clang_tsan -O1 -DHELPER -c %s -o %t.helper.o
 // RUN: %clang_tsan -O1 %s %t.helper.o -o %t -mllvm -tsan-use-escape-analysis-global && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #ifdef HELPER
 int shared[4];
@@ -22,6 +24,7 @@ static void *t2(void *a) {
 __attribute__((noinline)) void writer(void) {
   int *p = pool_get();
   p[0] = 1;
+// CHECK: ea_weak_callee_result.c:[[@LINE-1]]{{[: ]}}
 }
 int main(void) {
   pthread_t t;
@@ -32,5 +35,3 @@ int main(void) {
   return 0;
 }
 #endif
-
-// CHECK: WARNING: ThreadSanitizer: data race

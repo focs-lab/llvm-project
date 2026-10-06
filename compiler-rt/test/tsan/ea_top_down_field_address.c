@@ -3,6 +3,8 @@
 // checked against a thread writing s.b.
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-escape-analysis-global && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -10,6 +12,7 @@
 struct S { int a, b; };
 _Atomic(struct S *) gs;
 __attribute__((noinline)) static void helper(int *p) { *p = 1; }
+// CHECK: ea_top_down_field_address.c:[[@LINE-1]]{{[: ]}}
 static void *t2(void *arg) {
   struct S *q;
   while (!(q = atomic_load_explicit(&gs, memory_order_relaxed))) ;
@@ -27,5 +30,3 @@ int main(void) {
   pthread_join(t, 0);
   return s.b == 3;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race

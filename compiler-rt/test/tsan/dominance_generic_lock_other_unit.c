@@ -5,6 +5,8 @@
 
 // RUN: %clang_tsan -O1 -DHELPER -c %s -o %t.helper.o
 // RUN: %clang_tsan -O1 %s %t.helper.o -o %t -mllvm -tsan-use-dominance-analysis && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #ifdef HELPER
 #include <pthread.h>
@@ -34,6 +36,7 @@ __attribute__((noinline)) void writer(void) {
   x = 1;
   lock();
   x = 2;
+// CHECK: dominance_generic_lock_other_unit.c:[[@LINE-1]]{{[: ]}}
 }
 int main(void) {
   pthread_t t;
@@ -44,5 +47,3 @@ int main(void) {
   return 0;
 }
 #endif
-
-// CHECK: WARNING: ThreadSanitizer: data race

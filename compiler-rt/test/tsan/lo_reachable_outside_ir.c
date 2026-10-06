@@ -11,6 +11,8 @@
 // RUN: %clang_tsan -O1 -mllvm -tsan-use-lock-ownership %s %t.helper.o -o %t && %deflake %run %t 2>&1 | FileCheck %s
 // RUN: %clang_tsan -O0 -DHELPER -DUSE_ALIAS -c %s -o %t.helper-alias.o
 // RUN: %clang_tsan -O0 -DUSE_ALIAS -mllvm -tsan-use-lock-ownership %s %t.helper-alias.o -o %t.alias && %deflake %run %t.alias 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <stdio.h>
@@ -45,6 +47,7 @@ static void *a(void *arg) {
   pthread_mutex_lock(&m);
   release_it(); // releases m
   Data = 1;
+// CHECK: lo_reachable_outside_ir.c:[[@LINE-1]]{{[: ]}}
   return 0;
 }
 
@@ -68,5 +71,4 @@ int main() {
 
 #endif
 
-// CHECK: WARNING: ThreadSanitizer: data race
 // CHECK: DONE

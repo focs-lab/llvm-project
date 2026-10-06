@@ -216,6 +216,9 @@ void ThreadContext::OnStarted(void *arg) {
 }
 
 void ThreadFinish(ThreadState *thr) {
+  // The thread's stack and TLS shadow is dropped below (covered by the
+  // no-use-after-free premise); bumping costs nothing at thread exit.
+  BumpShadowGeneration();
   DPrintf("#%d: ThreadFinish\n", thr->tid);
   ThreadCheckIgnore(thr);
   if (thr->stk_addr && thr->stk_size)

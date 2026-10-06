@@ -86,11 +86,17 @@ public:
     return ReachesReplaceableBody.contains(F);
   }
 
+  /// With -tsan-sfi-directional: the ways \p F may synchronize, as a mask of
+  /// the instrumentation's acquire, release and unknown bits. A function with
+  /// no recorded summary may do anything.
+  unsigned getSyncEffect(const Function *F) const;
+
 private:
   void findFunsContainsLoops();
   SmallDenseMap<const Function *, bool, 8> IsFuncDangerousGlobal;
   SmallDenseMap<const Function *, bool, 8> IsFuncContainsLoops;
   SmallPtrSet<const Function *, 8> ReachesReplaceableBody;
+  SmallDenseMap<const Function *, unsigned, 8> SyncEffect;
   const Module &M;
   const CallGraph &CG;
   AnalysisManager<Function> &AM;

@@ -794,6 +794,7 @@ static void *mmap_interceptor(ThreadState *thr, uptr pc, Mmap real_mmap,
     }
     if (fd > 0) FdAccess(thr, pc, fd);
     MemoryRangeImitateWriteOrResetRange(thr, pc, (uptr)res, sz);
+    BumpShadowGeneration();
   }
   return res;
 }
@@ -802,6 +803,7 @@ template <class Munmap>
 static int munmap_interceptor(ThreadState *thr, uptr pc, Munmap real_munmap,
                                 void *addr, SIZE_T sz) {
   UnmapShadow(thr, (uptr)addr, sz);
+  BumpShadowGeneration();
   int res = real_munmap(addr, sz);
   return res;
 }

@@ -3,6 +3,8 @@
 // slots. The write must stay checked against a thread writing counter.
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-escape-analysis-global && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -23,6 +25,7 @@ __attribute__((noinline)) void writer(int c) {
   init(y);
   int **s = c ? &x->p : &y->p;
   **s = 1;
+// CHECK: ea_loaded_through_select.c:[[@LINE-1]]{{[: ]}}
   free(x);
   free(y);
 }
@@ -34,5 +37,3 @@ int main(int argc, char **argv) {
   pthread_join(t, 0);
   return 0;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race

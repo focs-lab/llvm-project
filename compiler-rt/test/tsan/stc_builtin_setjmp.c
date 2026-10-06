@@ -4,6 +4,8 @@
 // took it for main's single-threaded prefix.
 
 // RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-single-threaded && %deflake %run %t 2>&1 | FileCheck %s
+//
+// CHECK: WARNING: ThreadSanitizer: data race
 
 #include <pthread.h>
 #include <unistd.h>
@@ -15,9 +17,8 @@ int main(int argc, char **argv) {
   pthread_t t1;
   __builtin_setjmp(jb);
   G = argc + rounds;
+// CHECK: stc_builtin_setjmp.c:[[@LINE-1]]{{[: ]}}
   if (rounds++ == 0) { pthread_create(&t1, 0, reader, 0); usleep(500); jump(); }
   pthread_join(t1, 0);
   return G;
 }
-
-// CHECK: WARNING: ThreadSanitizer: data race

@@ -38,6 +38,9 @@ volatile int __tsan_resumed = 0;
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE volatile __sanitizer::atomic_uint32_t
     __tsan_active_thread_count{0};
 
+extern "C" SANITIZER_INTERFACE_ATTRIBUTE ShadowGenerationLine
+    __tsan_shadow_generation{};
+
 extern "C" void __tsan_resume() {
   __tsan_resumed = 1;
 }
@@ -231,6 +234,10 @@ static void DoResetImpl(uptr epoch) {
   DPrintf("Resetting meta shadow...\n");
   ctx->metamap.ResetClocks();
   StoreShadow(&ctx->last_spurious_race, Shadow::kEmpty);
+  // After the wipe, not before: a thread that re-checks between the two
+  // would find its own record still there, store the new generation, and
+  // then skip for as long as nothing else bumps.
+  BumpShadowGeneration();
   ctx->resetting = false;
 }
 
@@ -306,6 +313,7 @@ void SlotAttachAndLock(ThreadState* thr) {
   CHECK(!thr->slot);
   slot->thr = thr;
   thr->slot = slot;
+  BumpShadowGeneration();
   Epoch epoch = EpochInc(slot->epoch());
   CHECK(!EpochOverflow(epoch));
   slot->SetEpoch(epoch);
