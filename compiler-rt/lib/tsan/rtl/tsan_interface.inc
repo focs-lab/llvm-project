@@ -116,6 +116,64 @@ ALWAYS_INLINE USED void __tsan_unaligned_write8(void *addr) {
   UnalignedMemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 8, kAccessWrite);
 }
 
+// The same checks under the preserve_most convention, for code built with
+// -tsan-preserve-most-entries: an entry keeps every general-purpose register
+// but R11, so the caller need not spill or reload its values around a check.
+// The plain entries above stay as they are, so one runtime serves code built
+// either way; code built for these names cannot link against a runtime
+// without them. The aligned entries of sizes 1-8 are tsan_rtl_amd64.S's (x86-64
+// Linux); the 16-byte and unaligned ones are here.
+#if SANITIZER_LINUX && defined(__x86_64__)
+// Sizes 1-8 are tsan_rtl_amd64.S's hand-written hit test; on a miss it calls
+// these with the shadow cell and access word it computed and the check's
+// return address, and the check continues after the hit test.
+#  define TSAN_PM_MISS(NAME, SIZE, TYP)                                       \
+    extern "C" void NAME(void *addr, void *pc, void *shadow, u32 cur) {       \
+      MemoryAccessGivenTest(cur_thread(), (uptr)pc, (uptr)addr, SIZE, TYP,     \
+                            static_cast<RawShadow *>(shadow), cur);            \
+    }
+TSAN_PM_MISS(__tsan_pm_miss_read1, 1, kAccessRead)
+TSAN_PM_MISS(__tsan_pm_miss_read2, 2, kAccessRead)
+TSAN_PM_MISS(__tsan_pm_miss_read4, 4, kAccessRead)
+TSAN_PM_MISS(__tsan_pm_miss_read8, 8, kAccessRead)
+TSAN_PM_MISS(__tsan_pm_miss_write1, 1, kAccessWrite)
+TSAN_PM_MISS(__tsan_pm_miss_write2, 2, kAccessWrite)
+TSAN_PM_MISS(__tsan_pm_miss_write4, 4, kAccessWrite)
+TSAN_PM_MISS(__tsan_pm_miss_write8, 8, kAccessWrite)
+#  undef TSAN_PM_MISS
+#endif
+#define TSAN_PM_ENTRY16(NAME, TYP)                                        \
+  extern "C" SANITIZER_INTERFACE_ATTRIBUTE __attribute__((preserve_most)) \
+  void NAME(void *addr) {                                                \
+    MemoryAccess16(cur_thread(), CALLERPC, (uptr)addr, TYP);              \
+  }
+TSAN_PM_ENTRY16(__tsan_read16_pm, kAccessRead)
+TSAN_PM_ENTRY16(__tsan_write16_pm, kAccessWrite)
+#undef TSAN_PM_ENTRY16
+#define TSAN_PM_UNALIGNED(NAME, SIZE, TYP)                                \
+  extern "C" SANITIZER_INTERFACE_ATTRIBUTE __attribute__((preserve_most)) \
+  void NAME(void *addr) {                                                \
+    UnalignedMemoryAccess(cur_thread(), CALLERPC, (uptr)addr, SIZE, TYP); \
+  }
+TSAN_PM_UNALIGNED(__tsan_unaligned_read2_pm, 2, kAccessRead)
+TSAN_PM_UNALIGNED(__tsan_unaligned_read4_pm, 4, kAccessRead)
+TSAN_PM_UNALIGNED(__tsan_unaligned_read8_pm, 8, kAccessRead)
+TSAN_PM_UNALIGNED(__tsan_unaligned_write2_pm, 2, kAccessWrite)
+TSAN_PM_UNALIGNED(__tsan_unaligned_write4_pm, 4, kAccessWrite)
+TSAN_PM_UNALIGNED(__tsan_unaligned_write8_pm, 8, kAccessWrite)
+#undef TSAN_PM_UNALIGNED
+#define TSAN_PM_UNALIGNED16(NAME, TYP)                                    \
+  extern "C" SANITIZER_INTERFACE_ATTRIBUTE __attribute__((preserve_most)) \
+  void NAME(void *addr) {                                                \
+    uptr pc = CALLERPC;                                                   \
+    ThreadState *thr = cur_thread();                                      \
+    UnalignedMemoryAccess(thr, pc, (uptr)addr, 8, TYP);                   \
+    UnalignedMemoryAccess(thr, pc, (uptr)addr + 8, 8, TYP);               \
+  }
+TSAN_PM_UNALIGNED16(__tsan_unaligned_read16_pm, kAccessRead)
+TSAN_PM_UNALIGNED16(__tsan_unaligned_write16_pm, kAccessWrite)
+#undef TSAN_PM_UNALIGNED16
+
 extern "C" {
 // __sanitizer_unaligned_load/store are for user instrumentation.
 SANITIZER_INTERFACE_ATTRIBUTE

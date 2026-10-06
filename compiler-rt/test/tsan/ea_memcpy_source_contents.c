@@ -32,8 +32,10 @@ __attribute__((noinline)) void writer(void) {
   memcpy(d, s, sizeof *d);
   d->name[0] = 1;
 // CHECK: ea_memcpy_source_contents.c:[[@LINE-1]]{{[: ]}}
-  free(d);
-  free(s);
+  // d and s are not freed. A free(d) here is a call that may write through d,
+  // so shape 39's rule would escape d's recorded pointee, and the block's
+  // escape state would then keep the check above by itself: the test passed
+  // on a compiler without 46's fix.
 }
 int main(void) {
   pthread_t t;

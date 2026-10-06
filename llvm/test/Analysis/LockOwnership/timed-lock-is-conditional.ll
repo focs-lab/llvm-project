@@ -1,7 +1,7 @@
 ; A timed acquisition returns without the lock on its timeout path, and
 ; that path is part of its contract; the runtime records the lock only when
 ; the call succeeds. Counting pthread_mutex_timedlock (and the timed and
-; clock rwlock variants, and mtx_timedlock) as an unconditional acquisition
+; clock rwlock variants) as an unconditional acquisition
 ; made the write after it look protected on the timeout path. @T is written
 ; after timed locks only and is unprotected; @P after plain locks is the
 ; control.

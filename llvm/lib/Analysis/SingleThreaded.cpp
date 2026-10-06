@@ -24,6 +24,8 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/TargetParser/Triple.h"
 
 #include <filesystem>
@@ -46,6 +48,14 @@ cl::opt<bool> llvm::TsanWholeProgram(
              "elsewhere, or a mutex releasable elsewhere. For the linked IR "
              "the summaries are produced from; unsound for a per-unit "
              "compile."));
+
+static cl::opt<std::string> ClExternalSymbols(
+    "tsan-external-symbols", cl::init(""), cl::Hidden,
+    cl::desc("With -tsan-whole-program: a file of the symbol names code "
+             "outside the program may name (plugins' imports from the "
+             "executable), one per line; `nm -D` output is accepted. A listed "
+             "function keeps unknown callers and a listed variable unknown "
+             "accesses, as without -tsan-whole-program"));
 
 cl::opt<std::string> llvm::TsanSummaryId(
     "tsan-summary-id", cl::init(""), cl::Hidden,
@@ -70,7 +80,67 @@ std::string llvm::tsanSummaryDir() { return ClSummaryDir; }
 
 std::string llvm::summaryHeader() {
   return SummaryIdPrefix + TsanSummaryId + "\n" + SummaryFlagsPrefix +
-         "whole-program=" + (TsanWholeProgram ? "1" : "0") + "\n";
+         "whole-program=" + (TsanWholeProgram ? "1" : "0") +
+         " external-symbols=" + ClExternalSymbols.getValue() + "\n";
+}
+
+/// The names in -tsan-external-symbols, read once. A line is a name, or a line
+/// of `nm`'s default output: "value type name", or "type name" for an
+/// undefined symbol, where type is one letter; a version suffix `@...` is
+/// dropped. Blank lines and `#` comments are skipped. Anything else -- another
+/// `nm` format, demangled names -- is an error, as is a list that cannot be
+/// read: taken for fewer names, it would claim that nothing outside the
+/// program names what it does.
+static const StringSet<> &externalSymbols() {
+  static const StringSet<> Names = [] {
+    StringSet<> S;
+    if (ClExternalSymbols.empty())
+      return S;
+    auto fail = [](const Twine &Why) {
+      report_fatal_error("tsan: -tsan-external-symbols file '" +
+                             Twine(ClExternalSymbols.getValue()) +
+                             "': " + Why,
+                         /*gen_crash_diag=*/false);
+    };
+    ErrorOr<std::unique_ptr<MemoryBuffer>> Buf =
+        MemoryBuffer::getFile(ClExternalSymbols.getValue(), /*IsText=*/true);
+    if (!Buf)
+      fail(Buf.getError().message());
+    SmallVector<StringRef, 0> Lines;
+    (*Buf)->getBuffer().split(Lines, '\n');
+    for (StringRef Line : Lines) {
+      StringRef L = Line.trim();
+      if (L.empty() || L.starts_with("#"))
+        continue;
+      SmallVector<StringRef, 4> Fields;
+      L.split(Fields, ' ', -1, /*KeepEmpty=*/false);
+      for (StringRef &F : Fields)
+        F = F.trim("\t");
+      StringRef Name;
+      if (Fields.size() == 1 && !Fields[0].contains('\t'))
+        Name = Fields[0];
+      else if ((Fields.size() == 2 || Fields.size() == 3) &&
+               Fields[Fields.size() - 2].size() == 1)
+        Name = Fields.back();
+      else
+        fail("cannot read line '" + L + "' (one name, or nm's default "
+             "format)");
+      Name = Name.split('@').first;
+      // A symbol name, mangled or C, has none of these; a demangled one may.
+      if (Name.empty() || Name.find_first_of("\t()<>,:") != StringRef::npos)
+        fail("cannot read line '" + L + "' (one name, or nm's default "
+             "format)");
+      S.insert(Name);
+    }
+    return S;
+  }();
+  return Names;
+}
+
+bool llvm::isNamedOutsideProgram(const GlobalValue &GV) {
+  if (GV.hasLocalLinkage())
+    return false;
+  return !TsanWholeProgram || externalSymbols().contains(GV.getName());
 }
 
 bool llvm::openSummary(std::ifstream &In, const std::string &FileName) {
@@ -194,7 +264,7 @@ bool llvm::isReachableOutsideIR(const GlobalValue &GV, StringRef ModuleAsm) {
       continue;
     for (const User *U : V->users()) {
       if (const auto *GA = dyn_cast<GlobalAlias>(U)) {
-        if ((!TsanWholeProgram && !GA->hasLocalLinkage()) ||
+        if (isNamedOutsideProgram(*GA) ||
             asmNamesSymbol(ModuleAsm, GA->getName()))
           return true;
         Work.push_back(GA);
@@ -202,6 +272,19 @@ bool llvm::isReachableOutsideIR(const GlobalValue &GV, StringRef ModuleAsm) {
         Work.push_back(U);
       }
     }
+  }
+  return false;
+}
+
+bool llvm::moduleIgnoresSync(const Module &M) {
+  // Every match, not just the first: returning on the first candidate answered
+  // "no" whenever that one happened to be unused and a later one was not.
+  for (const Function &F : M.functions()) {
+    const StringRef Name = F.getName();
+    if ((Name.contains("AnnotateIgnoreSyncBegin") ||
+         Name.contains("__tsan_ignore_thread_sync_begin")) &&
+        !F.use_empty())
+      return true;
   }
   return false;
 }
@@ -830,7 +913,7 @@ bool SingleThreadedInfo::runSTMTAnalysis() {
       // single-threaded" -- the fail-closed direction.
       const bool ExternallyReachable =
           F->hasAddressTaken() ||
-          (!TsanWholeProgram && !F->hasLocalLinkage() &&
+          (isNamedOutsideProgram(*F) &&
            !SummaryST.contains(F)) ||
           isReachableOutsideIR(*F, ModuleAsm);
       if (ExternallyReachable) {
@@ -883,7 +966,7 @@ bool SingleThreadedInfo::runSTMTAnalysis() {
           // declaration known thread-free gets here unmapped, so the
           // whole-program branch's SingleThreaded is right for it.
           if (Callee->hasAddressTaken() ||
-              (!TsanWholeProgram && !Callee->hasLocalLinkage() &&
+              (isNamedOutsideProgram(*Callee) &&
                !SummaryST.contains(Callee)) ||
               isReachableOutsideIR(*Callee, ModuleAsm))
             markFuncAndAllCalleesAsMultithreaded(Callee, *CalleeNode,
@@ -939,6 +1022,22 @@ SingleThreadedInfo::SingleThreadedInfo(CallGraph &CG_, Module &MM_)
       FuncType[F] = FuncContext::SingleThreaded;
   for (const GlobalVariable *GV : SummarySWMR)
     SWMRGlobals.insert(GV);
+  // A thread created inside an ignore-sync region is not ordered after its
+  // creator's prefix, and one joined there is not ordered before what
+  // follows: stock reports races the verdicts above would hide, the prefix's
+  // accesses and the reads of a global written before the creation. In a
+  // module that opens such a region, conclude nothing (A10). A region opened
+  // in another unit, or by the runtime around an interceptor called from an
+  // ignored library, is not visible here: a stated premise.
+  if (moduleIgnoresSync(M)) {
+    for (auto &[Func, Context] : FuncType)
+      if (Context == FuncContext::SingleThreaded)
+        Context = FuncContext::MultiThreaded;
+    if (MainFunc && !MainFunc->isDeclaration())
+      for (const BasicBlock &BB : *MainFunc)
+        MTBlocksInMain.insert(&BB);
+    SWMRGlobals.clear();
+  }
   // Only write a summary if something may read one, and never over the one
   // this compile was seeded from.
   if (TsanUseAnalysisSummaries && !SummaryLoaded)
@@ -966,7 +1065,7 @@ void SingleThreadedInfo::findSWMRGlobals() {
     // Skip constant global variables
     if (GV.isConstant())
       continue;
-    if ((!TsanWholeProgram && !GV.hasLocalLinkage()) || GV.isDeclaration())
+    if (isNamedOutsideProgram(GV) || GV.isDeclaration())
       continue;
     // Local, but writable from code this unit's IR does not show.
     if (isReachableOutsideIR(GV, ModuleAsm))

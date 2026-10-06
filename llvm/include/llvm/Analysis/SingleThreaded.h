@@ -151,6 +151,19 @@ std::string collectModuleAsm(const Module &M);
 /// private to its unit, whatever its linkage says.
 bool isReachableOutsideIR(const GlobalValue &GV, StringRef ModuleAsm);
 
+/// Whether code outside the program can name \p GV: any symbol whose linkage
+/// is not local, except under -tsan-whole-program, where only the names listed
+/// in -tsan-external-symbols can (the symbols the plugins, UDFs and modules a
+/// run loads import from the executable). A symbol that can be named keeps
+/// "unknown callers" or "unknown accesses".
+bool isNamedOutsideProgram(const GlobalValue &GV);
+
+/// Whether \p M opens a region in which TSan stops tracking synchronization
+/// (AnnotateIgnoreSyncBegin). Inside one a mutex excludes but orders nothing,
+/// and a thread created or joined there is not ordered with its creator or
+/// joiner (ThreadCreate and ThreadJoin do nothing under ignore_sync).
+bool moduleIgnoresSync(const Module &M);
+
 /// Interface to access safety global (interprocedural) analysis results.
 class SingleThreadedInfo {
 public:

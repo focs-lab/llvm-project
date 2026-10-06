@@ -9,8 +9,8 @@
 // and reports the race. In the twin the cover runs in every iteration: the
 // store's check goes, and the cover's own check reports the race instead.
 //
-// RUN: %clang_tsan -O2 %s -o %t -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-de-cycle-cut && %deflake %run %t 2>&1 | FileCheck %s
-// RUN: %clang_tsan -O2 -DTWIN %s -o %t.twin -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-de-cycle-cut && %deflake %run %t.twin 2>&1 | FileCheck %s
+// RUN: %clang_tsan -O2 %s -o %t -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-de-cycle-cut && %deflake %run %t 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-MAIN
+// RUN: %clang_tsan -O2 -DTWIN %s -o %t.twin -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-de-cycle-cut && %deflake %run %t.twin 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-TWIN
 //
 // Control: in the twin the flag does remove the store's check, and without it
 // the check stays; in the negative the check stays with the flag.
@@ -77,3 +77,8 @@ int main(int argc, char **argv) {
 }
 
 // CHECK: WARNING: ThreadSanitizer: data race
+// Pinned: the report names the access the analysis must keep -- the covered
+// access in the negative variant, the cover in the twin, whose check stays
+// when the covered access's goes.
+// PIN-MAIN: #{{[0-9]+}} body {{.*}}de_cycle_cut.c:55{{[: ]}}
+// PIN-TWIN: #{{[0-9]+}} body {{.*}}de_cycle_cut.c:53{{[: ]}}

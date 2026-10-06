@@ -210,6 +210,16 @@ struct ThreadState {
   int ignore_sync;
 #if !SANITIZER_GO
   int ignore_interceptors;
+  // DynSTC-RT (flag dynstc_rt): the thread is the only live thread and every
+  // other thread's accesses happen before its current point, so its accesses
+  // cannot race and need not be recorded. Set for main at its start and by
+  // the join that leaves the joiner the only thread, if that join acquired;
+  // cleared when the thread creates another. Tested next to the ignore bit:
+  // in MemoryAccess after the fast-path test, so a hit costs what it did, and
+  // likewise in MemoryAccessGivenTest, where the miss paths of the inline hit
+  // test and of the preserve_most entries continue; at the start of the
+  // 16-byte, unaligned and range paths, as the bit is.
+  u32 dynstc_single;
 #endif
   uptr *shadow_stack_pos;
 
@@ -303,19 +313,24 @@ void set_cur_thread(ThreadState *thr);
 void cur_thread_finalize();
 inline ThreadState *cur_thread_init() { return cur_thread(); }
 #  else
+// The thread's state. Exported under a C name because compiled code reads it
+// directly: with -tsan-inline-hit-test the pass loads `current` (byte 40) and
+// the fast state from here, in the executable and in shared libraries alike.
+extern "C" {
 __attribute__((tls_model("initial-exec")))
-extern THREADLOCAL char cur_thread_placeholder[];
+extern SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL char __tsan_thread_placeholder[];
+}
 inline ThreadState *cur_thread() {
-  return reinterpret_cast<ThreadState *>(cur_thread_placeholder)->current;
+  return reinterpret_cast<ThreadState *>(__tsan_thread_placeholder)->current;
 }
 inline ThreadState *cur_thread_init() {
-  ThreadState *thr = reinterpret_cast<ThreadState *>(cur_thread_placeholder);
+  ThreadState *thr = reinterpret_cast<ThreadState *>(__tsan_thread_placeholder);
   if (UNLIKELY(!thr->current))
     thr->current = thr;
   return thr->current;
 }
 inline void set_cur_thread(ThreadState *thr) {
-  reinterpret_cast<ThreadState *>(cur_thread_placeholder)->current = thr;
+  reinterpret_cast<ThreadState *>(__tsan_thread_placeholder)->current = thr;
 }
 inline void cur_thread_finalize() { }
 #  endif  // SANITIZER_APPLE || SANITIZER_ANDROID
@@ -609,6 +624,9 @@ void OnUserFree(ThreadState *thr, uptr pc, uptr p, bool write);
 
 void MemoryAccess(ThreadState *thr, uptr pc, uptr addr, uptr size,
                   AccessType typ);
+// Aborts if the constants of -tsan-inline-hit-test's compiled test disagree
+// with this runtime (see tsan_rtl_access.cpp).
+void CheckInlineHitTestAbi(ThreadState *thr);
 void UnalignedMemoryAccess(ThreadState *thr, uptr pc, uptr addr, uptr size,
                            AccessType typ);
 // This creates 2 non-inlined specialized versions of MemoryAccessRange.
@@ -635,6 +653,9 @@ void MemoryResetRange(ThreadState *thr, uptr pc, uptr addr, uptr size);
 void MemoryRangeImitateWrite(ThreadState *thr, uptr pc, uptr addr, uptr size);
 void MemoryRangeImitateWriteOrResetRange(ThreadState *thr, uptr pc, uptr addr,
                                          uptr size);
+// Aborts if the constants the batch check entries (__tsan_check_batch*,
+// tsan_rtl_amd64.S) hard-code disagree with this runtime.
+void CheckBatchEntryAbi(ThreadState *thr);
 
 void ThreadIgnoreBegin(ThreadState *thr, uptr pc);
 void ThreadIgnoreEnd(ThreadState *thr);

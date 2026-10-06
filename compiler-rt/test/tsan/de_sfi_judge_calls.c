@@ -5,8 +5,8 @@
 // unlock and writes x, and the store to x after the call races with it. The
 // store must keep its check and report the race.
 //
-// RUN: %clang_tsan -O2 %s -o %t -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-sfi-judge-calls && %deflake %run %t 2>&1 | FileCheck %s
-// RUN: %clang_tsan -O2 -DTWIN %s -o %t.twin -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-sfi-judge-calls && %deflake %run %t.twin 2>&1 | FileCheck %s
+// RUN: %clang_tsan -O2 %s -o %t -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-sfi-judge-calls && %deflake %run %t 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-MAIN
+// RUN: %clang_tsan -O2 -DTWIN %s -o %t.twin -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-sfi-judge-calls && %deflake %run %t.twin 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-TWIN
 //
 // Control: in the twin, whose callee only copies, the flag does remove the
 // store's check, and without the flag it stays.
@@ -71,3 +71,8 @@ int main(int argc, char **argv) {
 }
 
 // CHECK: WARNING: ThreadSanitizer: data race
+// Pinned: the report names the access the analysis must keep -- the covered
+// access in the negative variant, the cover in the twin, whose check stays
+// when the covered access's goes.
+// PIN-MAIN: #{{[0-9]+}} body {{.*}}de_sfi_judge_calls.c:48{{[: ]}}
+// PIN-TWIN: #{{[0-9]+}} body {{.*}}de_sfi_judge_calls.c:46{{[: ]}}

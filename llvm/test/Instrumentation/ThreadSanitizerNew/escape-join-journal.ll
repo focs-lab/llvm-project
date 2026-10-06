@@ -23,12 +23,12 @@
 ;     holds %x as a whole and not its field.
 ; The printed states are pinned; they are the same as before the
 ; representation changed. %l is handed to a thread only after the loop, so
-; its writes in the loop stay uninstrumented and the one after the thread
-; creation does not.
+; under -tsan-ea-trust-first-receiver its writes in the loop stay
+; uninstrumented and the one after the thread creation does not.
 
 ; RUN: opt < %s -passes='print<escape-analysis-global>' -tsan-ea-verify-journal -disable-output 2>&1 | FileCheck %s
 ; RUN: opt < %s -passes='print<escape-analysis>' -tsan-ea-verify-journal -disable-output 2>&1 | FileCheck %s
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-verify-journal -tsan-ea-verify-skips -S | FileCheck %s --check-prefix=TSAN
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-trust-first-receiver -tsan-ea-verify-journal -tsan-ea-verify-skips -S | FileCheck %s --check-prefix=TSAN
 
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v64:64:64-v128:128:128-a0:0:64-s0:64:64-f80:128:128-n8:16:32:64-S128"
 

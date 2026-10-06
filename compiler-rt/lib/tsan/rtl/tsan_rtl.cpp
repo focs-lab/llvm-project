@@ -56,9 +56,12 @@ int (*on_finalize)(int);
 #endif
 
 #if !SANITIZER_GO && !SANITIZER_APPLE
+extern "C" {
 __attribute__((tls_model("initial-exec")))
-THREADLOCAL char cur_thread_placeholder[sizeof(ThreadState)] ALIGNED(
-    SANITIZER_CACHE_LINE_SIZE);
+SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL char
+    __tsan_thread_placeholder[sizeof(ThreadState)] ALIGNED(
+        SANITIZER_CACHE_LINE_SIZE);
+}
 #endif
 static char ctx_placeholder[sizeof(Context)] ALIGNED(SANITIZER_CACHE_LINE_SIZE);
 Context *ctx;
@@ -751,11 +754,15 @@ void Initialize(ThreadState *thr) {
   Tid tid = ThreadCreate(nullptr, 0, 0, true);
   CHECK_EQ(tid, kMainTid);
   ThreadStart(thr, tid, GetTid(), ThreadType::Regular);
+#if !SANITIZER_GO
+  CheckInlineHitTestAbi(thr);
+#endif
 #if TSAN_CONTAINS_UBSAN
   __ubsan::InitAsPlugin();
 #endif
 
 #if !SANITIZER_GO
+  CheckBatchEntryAbi(thr);
   Symbolizer::LateInitialize();
   if (InitializeMemoryProfiler() || flags()->force_background_thread)
     MaybeSpawnBackgroundThread();
@@ -976,6 +983,11 @@ void ForkChildAfter(ThreadState* thr, uptr pc, bool start_thread) {
     thr->suppress_reports++;
     ThreadIgnoreBegin(thr, pc);
     ThreadIgnoreSyncBegin(thr, pc);
+    // Only the forking thread exists in the child, and everything is ignored:
+    // let the single-thread fast paths (the DynSTC guard reads the count)
+    // skip the calls whose checks would be ignored anyway.
+    atomic_store(&__tsan_active_thread_count, 1, memory_order_seq_cst);
+    thr->dynstc_single = flags()->dynstc_rt;
   }
 }
 #endif

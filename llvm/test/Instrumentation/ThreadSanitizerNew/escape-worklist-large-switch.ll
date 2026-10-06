@@ -7,14 +7,15 @@
 ; a wall-clock test: a quadratic worklist exceeds six evaluations per block,
 ; the analysis gives up, and the local that is handed to a thread only after
 ; the loop would stay instrumented everywhere instead of being elided in
-; every case before that release-like publication (a plain store of the
-; pointer to a global would not do: the sound flow-sensitive rule keeps
-; accesses before a publication that is not release-like; and no other call
+; every case before that release-like publication. The elision needs
+; -tsan-ea-trust-first-receiver, the only setting under which the sound
+; flow-sensitive rule elides an access before any later escape (a plain
+; store of the pointer to a global would not do either; and no other call
 ; may take the local, since reachability from a case to it is answered
 ; conservatively past 32 blocks). The thread creation is also what makes
 ; stock's capture rule keep the accesses, so the verdict is the analysis's.
 
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-max-evals-per-block=6 -tsan-ea-report-abandoned -S 2>&1 | FileCheck %s
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-trust-first-receiver -tsan-ea-max-evals-per-block=6 -tsan-ea-report-abandoned -S 2>&1 | FileCheck %s
 
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v64:64:64-v128:128:128-a0:0:64-s0:64:64-f80:128:128-n8:16:32:64-S128"
 

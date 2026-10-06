@@ -33,6 +33,11 @@ if config.host_os == "Darwin":
     default_tsan_opts += ":ignore_noninstrumented_modules=0"
     default_tsan_opts += ":ignore_interceptors_accesses=0"
 
+# Runtime options added to every test's TSAN_OPTIONS, to run the whole suite
+# under a runtime mode: TSAN_EXTRA_OPTIONS=dynstc_rt=1 ninja check-tsan
+if os.environ.get("TSAN_EXTRA_OPTIONS"):
+    default_tsan_opts += ":" + os.environ["TSAN_EXTRA_OPTIONS"]
+
 # Platform-specific default TSAN_OPTIONS for lit tests.
 if default_tsan_opts:
     config.environment["TSAN_OPTIONS"] = default_tsan_opts

@@ -19,8 +19,10 @@
 // -tsan-use-active-thread-count is disabled explicitly because it elides the
 // same instrumentation at run time, where no compile-time flag can bring it
 // back: with one thread live the guard is false and the call never happens.
+// The dynstc_rt runtime option does the same inside the runtime, so it is
+// switched off too.
 
-// RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-single-threaded -mllvm -tsan-stc-preserve-uaf -mllvm -tsan-use-active-thread-count=false && %deflake %run %t | FileCheck %s
+// RUN: %clang_tsan -O1 %s -o %t -mllvm -tsan-use-single-threaded -mllvm -tsan-stc-preserve-uaf -mllvm -tsan-use-active-thread-count=false && %env_tsan_opts=dynstc_rt=0 %deflake %run %t | FileCheck %s
 
 #include <stdlib.h>
 

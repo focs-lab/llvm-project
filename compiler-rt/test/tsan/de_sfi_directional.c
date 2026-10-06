@@ -8,8 +8,8 @@
 //      while holding m; the first store races with that write, which is
 //      ordered before the second store by the lock.
 //
-// RUN: %clang_tsan -O2 -DDOM %s -o %t.dom -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-sfi-judge-calls -mllvm -tsan-sfi-directional && %deflake %run %t.dom 2>&1 | FileCheck %s
-// RUN: %clang_tsan -O2 -DPD %s -o %t.pd -mllvm -tsan-use-dominance-analysis-postdom -mllvm -tsan-sfi-judge-calls -mllvm -tsan-sfi-directional && %deflake %run %t.pd 2>&1 | FileCheck %s
+// RUN: %clang_tsan -O2 -DDOM %s -o %t.dom -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-sfi-judge-calls -mllvm -tsan-sfi-directional && %deflake %run %t.dom 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-DOM
+// RUN: %clang_tsan -O2 -DPD %s -o %t.pd -mllvm -tsan-use-dominance-analysis-postdom -mllvm -tsan-sfi-judge-calls -mllvm -tsan-sfi-directional && %deflake %run %t.pd 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-PD
 //
 // Control: with the wrappers swapped (TWIN), each elision does fire, and
 // without -tsan-sfi-directional it does not. The TWIN programs are only
@@ -113,3 +113,8 @@ int main() {
 }
 
 // CHECK: WARNING: ThreadSanitizer: data race
+// Pinned: the report names the access the analysis must keep -- the covered
+// access in the negative variant, the cover in the twin, whose check stays
+// when the covered access's goes.
+// PIN-DOM: #{{[0-9]+}} body {{.*}}de_sfi_directional.c:66{{[: ]}}
+// PIN-PD: #{{[0-9]+}} body {{.*}}de_sfi_directional.c:68{{[: ]}}

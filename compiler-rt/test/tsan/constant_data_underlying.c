@@ -4,8 +4,8 @@
 // constant table and a mutable object, which may read the mutable one. Both
 // reads race with the other thread's write and must be reported.
 //
-// RUN: %clang_tsan -O2 -DPOINTER_TABLE %s -o %t.ptab -mllvm -tsan-constant-data-underlying && %deflake %run %t.ptab 2>&1 | FileCheck %s
-// RUN: %clang_tsan -O2 -DSELECT %s -o %t.sel -mllvm -tsan-constant-data-underlying && %deflake %run %t.sel 2>&1 | FileCheck %s
+// RUN: %clang_tsan -O2 -DPOINTER_TABLE %s -o %t.ptab -mllvm -tsan-constant-data-underlying && %deflake %run %t.ptab 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-PTAB
+// RUN: %clang_tsan -O2 -DSELECT %s -o %t.sel -mllvm -tsan-constant-data-underlying && %deflake %run %t.sel 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-SEL
 //
 // Control: a read through a select of two constant tables -- which the stock
 // rule, stripping one GEP, does not recognise -- is skipped with the flag and
@@ -68,3 +68,7 @@ int main(int argc, char **argv) {
 }
 
 // CHECK: WARNING: ThreadSanitizer: data race
+// Pinned: each variant reports the read whose address is not constant data,
+// the check the flag must keep.
+// PIN-PTAB: #{{[0-9]+}} read_through_table {{.*}}constant_data_underlying.c:38{{[: ]}}
+// PIN-SEL: #{{[0-9]+}} read_either {{.*}}constant_data_underlying.c:47{{[: ]}}

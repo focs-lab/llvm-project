@@ -1106,7 +1106,7 @@ TSAN_INTERCEPTOR(void, pthread_exit, void *retval) {
   {
     SCOPED_INTERCEPTOR_RAW(pthread_exit, retval);
 #if !SANITIZER_APPLE && !SANITIZER_ANDROID
-    CHECK_EQ(thr, &cur_thread_placeholder);
+    CHECK_EQ(thr, &__tsan_thread_placeholder);
 #endif
   }
   REAL(pthread_exit)(retval);

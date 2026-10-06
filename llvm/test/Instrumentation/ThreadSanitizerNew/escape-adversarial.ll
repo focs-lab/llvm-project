@@ -8,6 +8,7 @@
 
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -S | FileCheck %s --check-prefixes=CHECK,SOUND
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-sound-flow-sensitive=false -S | FileCheck %s --check-prefixes=CHECK,BARE
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-trust-first-receiver -S | FileCheck %s --check-prefixes=CHECK,TRUST
 
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v64:64:64-v128:128:128-a0:0:64-s0:64:64-f80:128:128-n8:16:32:64-S128"
 
@@ -182,6 +183,7 @@ entry:
 define void @published_in_later_block() nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @published_in_later_block
 ; SOUND:       call void @__tsan_write4(ptr %x)
+; TRUST:       call void @__tsan_write4(ptr %x)
 ; BARE-NOT:    call void @__tsan_write4(ptr %x)
 ; CHECK:       call void @__tsan_write8(ptr @sink)
 ; CHECK:       ret void
@@ -196,8 +198,9 @@ later:
 
 ;--- The same shape, but the later escape is a thread creation. The child
 ;--- starts after the write, so the write is ordered before anything the child
-;--- does with x: there is no race to report, and the write is elided. This is
-;--- the positive control that the sound rule still elides.
+;--- does with x, but not before what a third thread does with x if the child
+;--- hands it on unordered, and stock reports that race (E1). The write stays;
+;--- -tsan-ea-trust-first-receiver elides it.
 define internal ptr @worker(ptr %a) nounwind {
 entry:
   %v = load i32, ptr %a, align 4
@@ -206,7 +209,9 @@ entry:
 
 define void @published_via_thread_create() nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @published_via_thread_create
-; CHECK-NOT:   call void @__tsan_write4(ptr %x)
+; SOUND:       call void @__tsan_write4(ptr %x)
+; BARE-NOT:    call void @__tsan_write4(ptr %x)
+; TRUST-NOT:   call void @__tsan_write4(ptr %x)
 ; CHECK:       ret void
 entry:
   %x = alloca i32, align 4
@@ -215,5 +220,25 @@ entry:
   br label %later
 later:
   %c = call i32 @pthread_create(ptr %t, ptr null, ptr @worker, ptr %x)
+  ret void
+}
+
+;--- The positive control that the sound rule still elides: x is published
+;--- only on a path the write is not on, so in no execution with the write is
+;--- x reachable from another thread.
+define void @published_on_other_path(i1 %c) nounwind uwtable sanitize_thread {
+; CHECK-LABEL: @published_on_other_path
+; CHECK:       call void @__tsan_write8(ptr @sink)
+; CHECK:       write:
+; CHECK-NOT:   call void @__tsan_write4(ptr %x)
+; CHECK:       store i32 1, ptr %x
+entry:
+  %x = alloca i32, align 4
+  br i1 %c, label %pub, label %write
+pub:
+  store ptr %x, ptr @sink, align 8
+  ret void
+write:
+  store i32 1, ptr %x, align 4
   ret void
 }

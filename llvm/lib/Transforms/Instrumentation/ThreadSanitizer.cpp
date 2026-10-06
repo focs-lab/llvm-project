@@ -45,9 +45,11 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/ProfileData/InstrProf.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -55,6 +57,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Instrumentation.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Utils/EscapeEnumerator.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopPeel.h"
@@ -73,6 +76,7 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
 #include "llvm/Analysis/CFG.h"
+#include <array>
 #include <bitset>
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/IR/CycleInfo.h"
@@ -136,16 +140,17 @@ static cl::opt<bool> ClUseEscapeAnalysis(
 // Statistics only. For each access the per-point escape check elides and the
 // per-object check would keep, classify the escape sites of its object that
 // are reachable after the access. That is the split needed to decide between
-// the two notions: thread-creation arguments (release-like, soundly elidable)
-// versus plain publication (not).
+// the two notions: thread-creation arguments (release-like, elided only under
+// -tsan-ea-trust-first-receiver) versus plain publication (never).
 // The per-point escape check elides an access to an object that has not
 // escaped on any path to it. That is sound only if no later escape can hand
-// the object to a thread that then races with the elided access. It cannot if
-// every escape site reachable after the access is release-like: a thread
-// creation (the child starts after the access), a store to a global that lock
-// ownership finds consistently protected (the reader takes the same lock), or
-// an atomic release store to a global read only by acquire loads. A plain
-// store, a call, a return, or a use the walk does not follow keeps the access.
+// the object to a thread that then races with the elided access, so any
+// escape site reachable after the access keeps it. A release-like escape -- a
+// thread creation, a store to a global that lock ownership finds consistently
+// protected, an atomic release store to a global read only by acquire loads --
+// orders the access before its receiver's accesses, but not before those of a
+// thread the receiver hands the object on to unordered (E1); only
+// -tsan-ea-trust-first-receiver elides before those.
 // Off selects the bare per-point elision, which loses the report on the object
 // when it is published by a plain store after the access.
 // Upstream's name for the switch on the capture-tracking elision.
@@ -156,8 +161,16 @@ static cl::opt<bool> ClOmitNonCaptured(
 
 static cl::opt<bool> ClEASoundFlowSensitive(
     "tsan-ea-sound-flow-sensitive", cl::init(true), cl::Hidden,
-    cl::desc("Elide an access to a not-yet-escaped object only if every escape "
-             "reachable after it is a release-like publication"));
+    cl::desc("Elide an access to a not-yet-escaped object only if no escape "
+             "is reachable after it"));
+
+static cl::opt<bool> ClEATrustFirstReceiver(
+    "tsan-ea-trust-first-receiver", cl::init(false), cl::Hidden,
+    cl::desc("With -tsan-ea-sound-flow-sensitive, also elide an access whose "
+             "later escapes are all release-like publications: a thread "
+             "creation, a store to a lock-protected global, a release store "
+             "to a global read only by acquire loads. UNSOUND: the receiver "
+             "may hand the object on to a third thread unordered"));
 
 static cl::opt<bool> ClAttributeFlowSensitivity(
     "tsan-attribute-flow-sensitivity", cl::init(false), cl::Hidden,
@@ -327,6 +340,14 @@ static cl::opt<bool> ClDEMerge(
     cl::desc("After dominance-based elimination, check adjacent accesses of "
              "one kind in the same block with one wider call"),
     cl::Hidden);
+static cl::opt<bool> ClDEVerified(
+    "tsan-de-verified", cl::init(false),
+    cl::desc("Dominance-based elimination keeps a covered access's check as "
+             "the runtime's own fast-path hit test, inline, calling the "
+             "runtime only on a miss; post-dominance, merging and loop "
+             "ranges, whose covered accesses could not be verified so, are "
+             "off (x86-64 Linux)"),
+    cl::Hidden);
 static cl::opt<bool> ClDELoopRanges(
     "tsan-de-loop-ranges", cl::init(false),
     cl::desc("After dominance-based elimination, check the accesses of a "
@@ -354,12 +375,47 @@ static cl::opt<bool> ClUseLoopPeeling(
     cl::desc(
         "Try to peel first iteration to help dominance-based optimization"),
     cl::Hidden);
+static cl::opt<bool> ClPreserveMostEntries(
+    "tsan-preserve-most-entries", cl::init(false),
+    cl::desc("Call the plain and unaligned read/write checks through their "
+             "__tsan_*_pm entries, which use the preserve_most convention, so "
+             "the caller keeps its values in registers across each check"),
+    cl::Hidden);
 // Enable/disable the load/store fast-path that skips calling into TSan runtime
 // when the runtime reports only one active thread.
+static cl::opt<bool> ClInlineHitTest(
+    "tsan-inline-hit-test", cl::init(false),
+    cl::desc("Emit the runtime's fast-path hit test inline for plain aligned "
+             "1-8 byte accesses and call the runtime only on a miss "
+             "(x86-64 Linux)"),
+    cl::Hidden);
+static cl::opt<unsigned> ClInlineHitTestMaxLoop(
+    "tsan-inline-hit-test-max-loop", cl::init(0),
+    cl::desc("With -tsan-inline-hit-test, inline the hit test only for "
+             "accesses in a loop with at most this many checked accesses "
+             "(inner loops included), and keep the call elsewhere; 0 inlines "
+             "it everywhere"),
+    cl::Hidden);
 static cl::opt<bool> ClTsanUseActiveThreadCountFastPath(
     "tsan-use-active-thread-count", cl::init(false),
     cl::desc("TSan: guard load/store instrumentation with a runtime check of "
              "__tsan_active_thread_count > 1"),
+    cl::Hidden);
+static cl::opt<bool> ClBatchChecks(
+    "tsan-batch-checks", cl::init(false),
+    cl::desc("Check a call-free run of plain accesses in one basic block with "
+             "one runtime call placed before the run's first access"),
+    cl::Hidden);
+static cl::opt<unsigned> ClBatchChecksMax(
+    "tsan-batch-checks-max", cl::init(4),
+    cl::desc("Most accesses checked by one batch call (2 to 4)"), cl::Hidden);
+enum class BatchControl { None, SpanCalls };
+static cl::opt<BatchControl> ClBatchChecksUnsoundControl(
+    "tsan-batch-checks-unsound-control", cl::init(BatchControl::None),
+    cl::desc("Negative-test controls only, UNSOUND"),
+    cl::values(clEnumValN(BatchControl::None, "none", "sound (default)"),
+               clEnumValN(BatchControl::SpanCalls, "span-calls",
+                          "let a run span calls")),
     cl::Hidden);
 
 STATISTIC(NumInstrumentedReads, "Number of instrumented reads");
@@ -432,10 +488,26 @@ STATISTIC(NumOmittedBySingleThreaded,
           "Number of accesses omitted: single-threaded context");
 STATISTIC(NumOmittedBySWMR,
           "Number of accesses omitted: global never written in MT context");
+STATISTIC(NumDEVerified,
+          "Covered accesses checked by the inline hit test (-tsan-de-verified)");
+STATISTIC(NumDEVerifiedHoisted,
+          "Verified tests whose shadow address and mask are computed in "
+          "front of their loop");
 STATISTIC(NumLoopGuarded,
           "Number of accesses checked only until checked in their loop");
+STATISTIC(NumInlineHitTests,
+          "Number of accesses whose hit test is emitted inline");
+STATISTIC(NumMergedNotInlined,
+          "Number of merged 1-8 byte checks at sites the inline hit test "
+          "would take, kept as calls");
 STATISTIC(NumGuardedByThreadCount,
           "Number of accesses guarded by the active-thread-count check");
+STATISTIC(NumBatches, "Number of batch calls (-tsan-batch-checks)");
+STATISTIC(NumBatchedChecks, "Number of accesses checked by a batch call");
+STATISTIC(NumBatchExcludedMerged,
+          "Batch candidates left out: a merged check (-tsan-de-merge)");
+STATISTIC(NumBatchExcludedInlineHitTest,
+          "Batch candidates left out: N1's inline hit test takes them");
 STATISTIC(NumMemIntrinsicsInterceptorSkipped,
           "Number of memory intrinsics / string calls whose interceptor is "
           "disabled because their operands are local");
@@ -594,7 +666,7 @@ public:
   /// program is treated as synchronizing.
   const SyncFreeInfo *SFI = nullptr;
   /// Lock ownership for the function being instrumented (may be null); the
-  /// interceptor toggles need it for the release-like escape test.
+  /// interceptor toggles need it to classify later escapes.
   LockOwnershipInfo *CurLOI = nullptr;
 
   /// Checks if an instruction could potentially change ThreadSanitizer's
@@ -648,6 +720,9 @@ private:
     // Instrumentation emitted for this instruction is for a compounded set of
     // read and write operations in the same basic block.
     static constexpr unsigned kCompoundRW = (1U << 0);
+    // -tsan-de-verified: dominance covers this access; its check is the
+    // inline hit test, with the call only on a miss.
+    static constexpr unsigned kDEVerified = (1U << 1);
 
     explicit InstructionInfo(Instruction *Inst) : Inst(Inst) {}
 
@@ -665,6 +740,12 @@ private:
     Value *MergedBase = nullptr;
     int64_t MergedLo = 0;
     unsigned MergedSize = 0;
+
+    /// kDEVerified: where the test's shadow address and access mask are
+    /// computed when that is in front of a loop the access runs in and its
+    /// cover does not (verifiedHoistPoint); null to compute them at the
+    /// access.
+    Instruction *VerifiedHoist = nullptr;
   };
 
   void initialize(Module &M, const TargetLibraryInfo &TLI);
@@ -784,6 +865,11 @@ private:
   /// and the condition once computed.
   DenseMap<const Instruction *, Instruction *> MTCondLeader;
   DenseMap<const Instruction *, Value *> MTCondValue;
+  /// -tsan-use-active-thread-count, for the current function: off in a module
+  /// that opens an ignore-sync region. A thread created there is not ordered
+  /// after the accesses skipped while it was the only one, and stock reports
+  /// those races (A10). A region opened in another unit is a stated premise.
+  bool ThreadCountGuard = false;
 
   /// -tsan-loop-guard: per guarded access, the token of its last check (0:
   /// none yet in this run of the loop) and its loop's count of instructions
@@ -796,6 +882,23 @@ private:
   };
   DenseMap<const Instruction *, LoopGuard> LoopGuardFlag;
   SmallVector<AllocaInst *, 8> LoopGuardAllocas;
+
+  /// -tsan-batch-checks: the batches of the current function, each a run of
+  /// accesses in one block with nothing between them that can move the
+  /// thread's clock, checked by one call placed before the first of them.
+  static constexpr unsigned kMaxBatch = 4;
+  struct Batch {
+    SmallVector<Instruction *, 4> Members;
+    /// Instructions after the first member that compute a member's address,
+    /// operands first; they are cloned in front of the batch call.
+    SmallVector<Instruction *, 4> Rebuild;
+  };
+  SmallVector<Batch, 8> Batches;
+  DenseMap<const Instruction *, unsigned> BatchOf;
+  FunctionCallee TsanCheckBatch[kMaxBatch + 1];
+  void planBatches(Function &F, ArrayRef<InstructionInfo> AllInstr,
+                   const DataLayout &DL);
+  void emitBatch(const Batch &B, const DataLayout &DL);
   void planLoopGuards(Function &F, ArrayRef<InstructionInfo> AllInstr,
                       const TargetLibraryInfo &TLI, LoopInfo &LI,
                       ScalarEvolution &SE);
@@ -813,6 +916,27 @@ private:
   static const size_t kNumberOfAccessSizes = 5;
   FunctionCallee TsanRead[kNumberOfAccessSizes];
   FunctionCallee TsanWrite[kNumberOfAccessSizes];
+  // -tsan-inline-hit-test: the entries that continue after the inline hit test
+  // (sizes 1-8), the runtime's thread-pointer placeholder, and whether the
+  // target's shadow mapping is the one the test hard-codes.
+  FunctionCallee TsanReadMiss2[kNumberOfAccessSizes - 1];
+  FunctionCallee TsanWriteMiss2[kNumberOfAccessSizes - 1];
+  GlobalVariable *TsanThreadPlaceholder = nullptr;
+  bool InlineHitTestTarget = false;
+  // With -tsan-inline-hit-test-max-loop, the accesses of the current function
+  // that get the inline test; the others keep their call.
+  SmallPtrSet<const Instruction *, 16> InlineHitTestSites;
+  void chooseInlineHitTestSites(Function &F, ArrayRef<InstructionInfo> Accesses,
+                                LoopInfo *LI);
+  void emitCheck(IRBuilder<> &IRB, Instruction *Access, bool Verified,
+                 FunctionCallee OnAccessFunc, Value *Addr, int Idx,
+                 bool IsWrite, bool Plain, Instruction *HoistAt = nullptr);
+  // -tsan-de-verified, the current function: the shadow addresses computed in
+  // front of a loop, by insertion point and pointer, and the access bits, by
+  // insertion point, pointer and (size index, kind).
+  DenseMap<std::pair<Instruction *, Value *>, Value *> VerifiedHoistedShadow;
+  DenseMap<std::tuple<Instruction *, Value *, unsigned>, Value *>
+      VerifiedHoistedBits;
   FunctionCallee TsanUnalignedRead[kNumberOfAccessSizes];
   FunctionCallee TsanUnalignedWrite[kNumberOfAccessSizes];
   FunctionCallee TsanVolatileRead[kNumberOfAccessSizes];
@@ -1128,6 +1252,23 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
   LLVMContext &Ctx = M.getContext();
   IntptrTy = DL.getIntPtrType(Ctx);
 
+  // The inline hit test hard-codes x86-64 Linux's shadow mapping; the runtime
+  // checks it at start-up and aborts on a mismatch.
+  const Triple TT(M.getTargetTriple());
+  InlineHitTestTarget = (ClInlineHitTest || ClDEVerified) &&
+                        TT.getArch() == Triple::x86_64 &&
+                        TT.isOSLinux();
+  if (InlineHitTestTarget) {
+    Type *PlaceholderTy = ArrayType::get(Type::getInt8Ty(Ctx), 0);
+    TsanThreadPlaceholder = cast<GlobalVariable>(
+        M.getOrInsertGlobal("__tsan_thread_placeholder", PlaceholderTy, [&] {
+          return new GlobalVariable(M, PlaceholderTy, /*isConstant=*/false,
+                                    GlobalValue::ExternalLinkage, nullptr,
+                                    "__tsan_thread_placeholder", nullptr,
+                                    GlobalValue::InitialExecTLSModel);
+        }));
+  }
+
   IRBuilder<> IRB(Ctx);
   AttributeList Attr;
   Attr = Attr.addFnAttribute(Ctx, Attribute::NoUnwind);
@@ -1141,26 +1282,50 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
   TsanIgnoreEnd =
       M.getOrInsertFunction("__tsan_ignore_thread_end", Attr, IRB.getVoidTy());
   IntegerType *OrdTy = IRB.getInt32Ty();
+  // With -tsan-preserve-most-entries the plain and unaligned read/write
+  // checks go to separate preserve_most entries, so a module built without
+  // the flag calls exactly the stock entries, and a module built with it
+  // cannot link against a runtime that lacks them.
+  const char *PMSuffix = ClPreserveMostEntries ? "_pm" : "";
+  auto GetAccessEntry = [&](const Twine &Name) {
+    SmallString<64> N;
+    (Name + PMSuffix).toVector(N);
+    FunctionCallee FC =
+        M.getOrInsertFunction(N, Attr, IRB.getVoidTy(), IRB.getPtrTy());
+    if (auto *F = dyn_cast<Function>(FC.getCallee());
+        F && ClPreserveMostEntries) {
+      F->setCallingConv(CallingConv::PreserveMost);
+      // A lazily bound PLT slot runs the dynamic linker's resolver on the
+      // first call, and glibc's saves only the argument registers and RAX:
+      // it clobbers R10, which a preserve_most caller keeps live. Bind
+      // through the GOT at load time instead; in an executable the linker
+      // relaxes that to a direct call.
+      F->addFnAttr(Attribute::NonLazyBind);
+    }
+    return FC;
+  };
   for (size_t i = 0; i < kNumberOfAccessSizes; ++i) {
     const unsigned ByteSize = 1U << i;
     const unsigned BitSize = ByteSize * 8;
     std::string ByteSizeStr = utostr(ByteSize);
     std::string BitSizeStr = utostr(BitSize);
-    SmallString<32> ReadName("__tsan_read" + ByteSizeStr);
-    TsanRead[i] = M.getOrInsertFunction(ReadName, Attr, IRB.getVoidTy(),
-                                        IRB.getPtrTy());
+    TsanRead[i] = GetAccessEntry("__tsan_read" + ByteSizeStr);
+    TsanWrite[i] = GetAccessEntry("__tsan_write" + ByteSizeStr);
 
-    SmallString<32> WriteName("__tsan_write" + ByteSizeStr);
-    TsanWrite[i] = M.getOrInsertFunction(WriteName, Attr, IRB.getVoidTy(),
-                                         IRB.getPtrTy());
+    if ((ClInlineHitTest || ClDEVerified) && i + 1 < kNumberOfAccessSizes) {
+      // (thread, address, shadow cell, access word): the runtime continues
+      // where MemoryAccess continues after its own hit test.
+      TsanReadMiss2[i] = M.getOrInsertFunction(
+          "__tsan_read" + ByteSizeStr + "_miss2", Attr, IRB.getVoidTy(),
+          IRB.getPtrTy(), IRB.getPtrTy(), IRB.getPtrTy(), IRB.getInt32Ty());
+      TsanWriteMiss2[i] = M.getOrInsertFunction(
+          "__tsan_write" + ByteSizeStr + "_miss2", Attr, IRB.getVoidTy(),
+          IRB.getPtrTy(), IRB.getPtrTy(), IRB.getPtrTy(), IRB.getInt32Ty());
+    }
 
-    SmallString<64> UnalignedReadName("__tsan_unaligned_read" + ByteSizeStr);
-    TsanUnalignedRead[i] = M.getOrInsertFunction(
-        UnalignedReadName, Attr, IRB.getVoidTy(), IRB.getPtrTy());
-
-    SmallString<64> UnalignedWriteName("__tsan_unaligned_write" + ByteSizeStr);
-    TsanUnalignedWrite[i] = M.getOrInsertFunction(
-        UnalignedWriteName, Attr, IRB.getVoidTy(), IRB.getPtrTy());
+    TsanUnalignedRead[i] = GetAccessEntry("__tsan_unaligned_read" + ByteSizeStr);
+    TsanUnalignedWrite[i] =
+        GetAccessEntry("__tsan_unaligned_write" + ByteSizeStr);
 
     SmallString<64> VolatileReadName("__tsan_volatile_read" + ByteSizeStr);
     TsanVolatileRead[i] = M.getOrInsertFunction(
@@ -1249,6 +1414,26 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
                             IRB.getPtrTy(), IRB.getPtrTy());
   TsanVptrLoad = M.getOrInsertFunction("__tsan_vptr_read", Attr,
                                        IRB.getVoidTy(), IRB.getPtrTy());
+  if (ClBatchChecks) {
+    // u32 __tsan_check_batch<k>(u64 kinds, ptr a0, ..., ptr a<k-1>): a leaf in
+    // the runtime that runs the fast-path hit test on each member in order
+    // and returns the first that missed, or k. preserve_most keeps the
+    // caller's registers; nonlazybind keeps a lazy PLT stub from clobbering
+    // registers that preserve_most promises to keep.
+    for (unsigned K = 2; K <= kMaxBatch; ++K) {
+      SmallVector<Type *, kMaxBatch + 1> Params = {IRB.getInt64Ty()};
+      Params.append(K, IRB.getPtrTy());
+      FunctionCallee FC = M.getOrInsertFunction(
+          ("__tsan_check_batch" + Twine(K)).str(),
+          FunctionType::get(IRB.getInt32Ty(), Params, /*isVarArg=*/false),
+          Attr);
+      if (auto *Fn = dyn_cast<Function>(FC.getCallee())) {
+        Fn->setCallingConv(CallingConv::PreserveMost);
+        Fn->addFnAttr(Attribute::NonLazyBind);
+      }
+      TsanCheckBatch[K] = FC;
+    }
+  }
   TsanAtomicThreadFence = M.getOrInsertFunction(
       "__tsan_atomic_thread_fence",
       TLI.getAttrList(&Ctx, {0}, /*Signed=*/true, /*Ret=*/false, Attr),
@@ -1400,8 +1585,12 @@ static void updateEscapeStatistics(EscReasonTy Reason) {
 // Every load of \p G is an atomic acquire or stronger and G's address goes
 // nowhere else. A pointer published into G by a release store is then
 // received under acquire, and TSan orders the publisher's earlier accesses
-// before the reader's.
+// before the reader's. Only for a G no other unit can load: the loads of an
+// external G in another unit, or of one reached through its section or
+// assembler text, are not among its users here (E2).
 static bool allLoadsAcquire(const GlobalVariable *G) {
+  if (!G->hasLocalLinkage())
+    return false;
   for (const User *U : G->users()) {
     if (const auto *LI = dyn_cast<LoadInst>(U)) {
       if (!LI->isAtomic() ||
@@ -1413,7 +1602,8 @@ static bool allLoadsAcquire(const GlobalVariable *G) {
       continue;
     return false; // address taken, GEP, call: readers we cannot see
   }
-  return true;
+  // Last: it reads all of the module's assembler text.
+  return !isReachableOutsideIR(*G, collectModuleAsm(*G->getParent()));
 }
 
 // The escape sites of an access's object that lie on paths after the access,
@@ -1441,12 +1631,19 @@ struct LaterEscapes {
   std::bitset<NumLaterEscapeKinds> Seen;
   bool ArgObject = false;
   /// True when nothing reachable is a publication another thread could
-  /// receive unordered -- including when nothing is reachable at all.
-  bool allReleaseLike() const {
+  /// receive unordered -- including when nothing is reachable at all. A
+  /// release-like publication orders the access before its receiver's
+  /// accesses, but not before those of a thread the receiver hands the
+  /// object on to by a relaxed store or any other unordered channel: that
+  /// thread's access races with the elided one, and stock reports it (E1).
+  /// So only -tsan-ea-trust-first-receiver counts them.
+  bool noUnorderedPublication() const {
     auto Rest = Seen;
-    Rest.reset(ThreadCreate);
-    Rest.reset(StoreToProtectedGlobal);
-    Rest.reset(AtomicPublishAcquired);
+    if (ClEATrustFirstReceiver) {
+      Rest.reset(ThreadCreate);
+      Rest.reset(StoreToProtectedGlobal);
+      Rest.reset(AtomicPublishAcquired);
+    }
     return Rest.none();
   }
 };
@@ -1496,8 +1693,18 @@ collectLaterEscapes(Instruction *Access, Value *Addr,
   const auto ClassifyStoreTo = [&](const Value *Dest, const Instruction *Site,
                                    bool Atomic, AtomicOrdering Ord) {
     const Value *DObj = getUnderlyingObject(Dest);
-    if (isa<AllocaInst>(DObj)) { // into a local container: not followed
-      Seen.set(OtherUse);
+    // Into a container other than a global -- a local, a heap block, the
+    // caller's memory behind an argument: what becomes of the container is
+    // not followed. A store on the access's path counts whichever side of it
+    // it is on: it may come before the access and the container be published
+    // after it, with the access unordered with the receiver (EA-P2b; only
+    // locals were counted, and a store into anything else before the access
+    // was dropped). A store on a path the access is not on cannot put the
+    // address there in an execution containing the access.
+    if (!isa<GlobalVariable>(DObj)) {
+      if (Reachable(Site) || (Site->getFunction() == Access->getFunction() &&
+                              isPotentiallyReachable(Site, Access)))
+        Seen.set(OtherUse);
       return;
     }
     if (!Reachable(Site))
@@ -1735,7 +1942,8 @@ void ThreadSanitizer::chooseInstructionsToInstrument(
               const bool Volatile =
                   (AnywhereReason &
                    EscReasonTy(EscapeAnalysisInfo::VOLATILE)).any();
-              Elide = !LE.ArgObject && !Volatile && LE.allReleaseLike();
+              Elide = !LE.ArgObject && !Volatile &&
+                      LE.noUnorderedPublication();
               if (!Elide)
                 NumEAKeptByLaterEscape++;
               else if (LE.Seen.any())
@@ -2769,6 +2977,32 @@ unsigned ThreadSanitizer::scanPaths(Instruction *FirstInst,
   return Effect;
 }
 
+/// -tsan-de-verified. A verified test computes the access's shadow address and
+/// access bits from its pointer alone. When the access runs in a loop its
+/// cover runs before -- the peeled first iteration covering the rest -- they
+/// can be computed once, in front of the outermost such loop in which the
+/// pointer is already defined, instead of in every iteration. They are the
+/// values the access would compute itself: the pointer's definition dominates
+/// that point, which dominates the access, so the pointer is not redefined
+/// between the two. (Were it, the definition would reach the access on a path
+/// avoiding the point.) Nothing here rests on the cover: it only says where
+/// the saving is. Returns the preheader's terminator, or null.
+static Instruction *verifiedHoistPoint(const Instruction *Access,
+                                       const Instruction *Cover,
+                                       const DominatorTree &DT,
+                                       const LoopInfo &LI) {
+  const auto *Ptr = dyn_cast<Instruction>(getLoadStorePointerOperand(Access));
+  Instruction *At = nullptr;
+  for (const Loop *L = LI.getLoopFor(Access->getParent());
+       L && !L->contains(Cover); L = L->getParentLoop()) {
+    BasicBlock *Preheader = L->getLoopPreheader();
+    if (!Preheader || (Ptr && !DT.dominates(Ptr, Preheader->getTerminator())))
+      break;
+    At = Preheader->getTerminator();
+  }
+  return At;
+}
+
 template <bool IsPostDom>
 void ThreadSanitizer::eliminateInstrByPrePostDominance(
     SmallVectorImpl<InstructionInfo> &AllInstr,
@@ -2780,6 +3014,11 @@ void ThreadSanitizer::eliminateInstrByPrePostDominance(
   assert(DTBase && "(Post)DominationTree must be provided");
   assert((!IsPostDom || DT) && "post-dominance also needs the dominator tree");
   if (AllInstr.empty())
+    return;
+  // -tsan-de-verified keeps a covered access's check as the runtime's own
+  // hit test, which is stock's check up to its first branch. A cover that
+  // runs later cannot be verified at the covered access, which runs first.
+  if (IsPostDom && ClDEVerified)
     return;
 
   const DenseMap<Instruction *, size_t> InstToIndexInAll =
@@ -2929,6 +3168,25 @@ void ThreadSanitizer::eliminateInstrByPrePostDominance(
   if (RemovedCount == 0)
     return;
 
+  // Verified, not removed: the check stays, as the inline hit test. It hits
+  // when the cover's record is still in the shadow, which is when stock's
+  // check at the same point returns without storing or tracing anything; on
+  // any miss it calls the runtime as stock does.
+  if (!IsPostDom && ClDEVerified) {
+    for (size_t k = 0; k < AllInstr.size(); ++k)
+      if (ToRemove[k]) {
+        AllInstr[k].Flags |= InstructionInfo::kDEVerified;
+        // Not across a second return: SSA values say nothing about what a
+        // longjmp brings back, and the loop guard stays out for the same
+        // reason.
+        if (LI && DT &&
+            !functionCallsReturnsTwice(*AllInstr[k].Inst->getFunction()))
+          AllInstr[k].VerifiedHoist = verifiedHoistPoint(
+              AllInstr[k].Inst, AllInstr[findRoot(k)].Inst, *DT, *LI);
+      }
+    return;
+  }
+
   SmallVector<InstructionInfo, 8> NewAllInstr;
   NewAllInstr.reserve(AllInstr.size() - RemovedCount);
   for (size_t k = 0; k < AllInstr.size(); ++k)
@@ -2976,10 +3234,16 @@ bool ThreadSanitizer::sanitizeFunction(
   ReturnsTwiceCache.reset();
   Cycles.reset();
   DECoverUsed.clear();
+  VerifiedHoistedShadow.clear();
+  VerifiedHoistedBits.clear();
   MTCondLeader.clear();
+  ThreadCountGuard = ClTsanUseActiveThreadCountFastPath &&
+                     !moduleIgnoresSync(*F.getParent());
   MTCondValue.clear();
   LoopGuardFlag.clear();
   LoopGuardAllocas.clear();
+  Batches.clear();
+  BatchOf.clear();
 
   // This is required to prevent instrumenting call to __tsan_init from within
   // the module constructor.
@@ -3122,6 +3386,10 @@ bool ThreadSanitizer::sanitizeFunction(
   // Erase all __tsan_disable/enable functions
   for (auto *CI: EnableDisableFuncCleanupList)
     CI->eraseFromParent();
+
+  // Before any instrumentation changes the CFG.
+  if (InlineHitTestTarget && ClInlineHitTestMaxLoop && SanitizeFunction)
+    chooseInlineHitTestSites(F, AllLoadsAndStores, LI);
   //////////////////////////////////////////////////////////////////////////////
 
   // We have collected all loads and stores.
@@ -3131,7 +3399,7 @@ bool ThreadSanitizer::sanitizeFunction(
   // Before anything below replaces a call or an atomic: the flags are reset
   // after the original instructions.
   if (ClLoopGuard && ClInstrumentMemoryAccesses && SanitizeFunction && LI &&
-      SE && !ClTsanUseActiveThreadCountFastPath &&
+      SE && !ThreadCountGuard &&
       !functionCallsReturnsTwice(F))
     planLoopGuards(F, AllLoadsAndStores, TLI, *LI, *SE);
 
@@ -3140,18 +3408,27 @@ bool ThreadSanitizer::sanitizeFunction(
   // (its address steps; a guarded address is the same in every iteration).
   // Merging is part of dominance-based elimination: without it, the flag
   // leaves every configuration as it was.
-  if (ClDEMerge && (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
-                    ClUseDominanceAnalysisPostDom))
+  // Not under -tsan-de-verified: a member's own hit test cannot match the
+  // leader's wider record, so it would always miss.
+  if (ClDEMerge && !ClDEVerified &&
+      (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
+       ClUseDominanceAnalysisPostDom))
     mergeAdjacentAccesses(AllLoadsAndStores, TLI);
-  // Only where accesses are checked at all: the range calls are checks.
-  if (ClDELoopRanges && ClInstrumentMemoryAccesses && SanitizeFunction && DT &&
-      LI && SE &&
+  // Only where accesses are checked at all: the range calls are checks. Not
+  // under -tsan-de-verified: a range on the exit edge checks after the
+  // accesses it covers, which the hit test cannot verify.
+  if (ClDELoopRanges && !ClDEVerified && ClInstrumentMemoryAccesses &&
+      SanitizeFunction && DT && LI && SE &&
       (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
        ClUseDominanceAnalysisPostDom))
     // A range call is a check like any other: the function keeps its
     // entry/exit hooks even when no per-access check is left, so that a race
     // found there is reported in this frame.
     Res |= rangeCheckLoops(AllLoadsAndStores, TLI, *DT, *LI, *SE);
+
+  // After the loop guards, whose accesses keep their own checks.
+  if (ClBatchChecks && ClInstrumentMemoryAccesses && SanitizeFunction)
+    planBatches(F, AllLoadsAndStores, DL);
 
   if (ClInstrumentMemIntrinsics && SanitizeFunction)
     for (auto *Inst : MemIntrinCalls) {
@@ -3162,7 +3439,7 @@ bool ThreadSanitizer::sanitizeFunction(
     Res |= instrumentInterceptedCalls(CI, TLI, EAIGlobal);
 
   if (ClInstrumentMemoryAccesses && SanitizeFunction &&
-      ClTsanUseActiveThreadCountFastPath) {
+      ThreadCountGuard) {
     // Program order, so each run's leader is instrumented first, and the
     // grouping itself: a run ends at a call and at a block boundary.
     DenseMap<const Instruction *, unsigned> ProgIdx;
@@ -3196,10 +3473,32 @@ bool ThreadSanitizer::sanitizeFunction(
   }
 
   // Instrument memory accesses only if we want to report bugs in the function.
-  if (ClInstrumentMemoryAccesses && SanitizeFunction)
+  if (ClInstrumentMemoryAccesses && SanitizeFunction) {
+    // A batch is emitted when its first member comes up, so the accesses go
+    // in program order (with the thread-count guard they already are).
+    if (!Batches.empty() && !ThreadCountGuard) {
+      DenseMap<const Instruction *, unsigned> ProgIdx;
+      unsigned Idx = 0;
+      for (const BasicBlock &BB : F)
+        for (const Instruction &I : BB)
+          ProgIdx[&I] = Idx++;
+      llvm::stable_sort(AllLoadsAndStores,
+                        [&ProgIdx](const InstructionInfo &A,
+                                   const InstructionInfo &B) {
+                          return ProgIdx.lookup(A.Inst) < ProgIdx.lookup(B.Inst);
+                        });
+    }
     for (const auto &II : AllLoadsAndStores) {
+      if (const auto It = BatchOf.find(II.Inst); It != BatchOf.end()) {
+        const Batch &B = Batches[It->second];
+        if (B.Members.front() == II.Inst)
+          emitBatch(B, DL);
+        Res = true;
+        continue;
+      }
       Res |= instrumentLoadOrStore(II, DL);
     }
+  }
 
   // Instrument atomic memory accesses in any case (they can be used to
   // implement synchronization).
@@ -3299,6 +3598,10 @@ void ThreadSanitizer::planLoopGuards(Function &F,
   for (const InstructionInfo &II : AllInstr) {
     Instruction *I = II.Inst;
     if (II.Flags & InstructionInfo::kCompoundRW)
+      continue;
+    // -tsan-de-verified: a covered access keeps the runtime's own hit test;
+    // the guard's skip rests on a record the shadow may have evicted.
+    if (II.Flags & InstructionInfo::kDEVerified)
       continue;
     Value *Addr = nullptr;
     if (auto *L = dyn_cast<LoadInst>(I)) {
@@ -3409,6 +3712,461 @@ void ThreadSanitizer::planLoopGuards(Function &F,
   }
 }
 
+/// A call to an access entry with the entry's calling convention
+/// (preserve_most under -tsan-preserve-most-entries): a call whose convention
+/// differs from its callee's is undefined.
+static CallInst *createAccessCall(IRBuilder<> &IRB, FunctionCallee Entry,
+                                  Value *Addr) {
+  CallInst *Check = IRB.CreateCall(Entry, Addr);
+  if (auto *F = dyn_cast<Function>(Entry.getCallee()))
+    Check->setCallingConv(F->getCallingConv());
+  return Check;
+}
+
+/// The check of one access at IRB's insertion point: a call to the runtime's
+/// entry, or, for a plain aligned 1-8 byte access under -tsan-inline-hit-test,
+/// the runtime's fast-path hit test inline and the call only on a miss.
+///
+/// The test mirrors ContainsSameAccess (n1-inline-spec.md): the thread is the
+/// pointer at byte 40 of the runtime's TLS placeholder, its fast state the
+/// first i32; the shadow cell is 0x100000000000 + ((a & 0xffff8ffffffffff8)
+/// << 1), four i32 slots; the access word is fast_state | byte mask | read
+/// bit. A write hits if a slot equals the word; a read also if a slot equals
+/// it with the read bit set, or holds the rodata marker. The fast state is
+/// loaded per access: any runtime call, the miss call included, may change it.
+/// An ignored thread's word carries bit 31 (the atomic bit), so it can match
+/// only what the runtime's own test would match with the same word; otherwise
+/// it takes the miss call, which ignores it as the plain entry does.
+// A loop repeats its accesses, so the inline test's code is fetched once and
+// run many times; outside loops the extra code mostly costs instruction-cache
+// space instead. Each inline test adds about twenty instructions, so the
+// limit is on the loop's checked accesses, inner loops included.
+void ThreadSanitizer::chooseInlineHitTestSites(
+    Function &F, ArrayRef<InstructionInfo> Accesses, LoopInfo *LI) {
+  InlineHitTestSites.clear();
+  std::optional<DominatorTree> LocalDT;
+  std::optional<LoopInfo> LocalLI;
+  if (!LI) {
+    LocalDT.emplace(F);
+    LocalLI.emplace(*LocalDT);
+    LI = &*LocalLI;
+  }
+  DenseMap<const Loop *, unsigned> Checks;
+  for (const InstructionInfo &II : Accesses)
+    for (const Loop *L = LI->getLoopFor(II.Inst->getParent()); L;
+         L = L->getParentLoop())
+      ++Checks[L];
+  for (const InstructionInfo &II : Accesses)
+    if (const Loop *L = LI->getLoopFor(II.Inst->getParent());
+        L && Checks.lookup(L) <= ClInlineHitTestMaxLoop)
+      InlineHitTestSites.insert(II.Inst);
+}
+
+void ThreadSanitizer::emitCheck(IRBuilder<> &IRB, Instruction *Access,
+                                bool Verified, FunctionCallee OnAccessFunc,
+                                Value *Addr, int Idx, bool IsWrite,
+                                bool Plain, Instruction *HoistAt) {
+  // -tsan-inline-hit-test inlines the test everywhere (or in its chosen
+  // loops); -tsan-de-verified only where dominance covers the access.
+  const bool Wanted =
+      Verified || (ClInlineHitTest && (!ClInlineHitTestMaxLoop ||
+                                       InlineHitTestSites.contains(Access)));
+  if (!InlineHitTestTarget || !Plain || Idx < 0 ||
+      Idx + 1 >= static_cast<int>(kNumberOfAccessSizes) || !Wanted) {
+    createAccessCall(IRB, OnAccessFunc, Addr);
+    return;
+  }
+  LLVMContext &C = IRB.getContext();
+  Type *I32 = IRB.getInt32Ty();
+  Type *I64 = IRB.getInt64Ty();
+  auto *NoSanitize = MDNode::get(C, {});
+  auto Mark = [&](Value *V) {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata(LLVMContext::MD_nosanitize, NoSanitize);
+    return V;
+  };
+  Value *TP = IRB.CreateThreadLocalAddress(TsanThreadPlaceholder);
+  Value *Thr = Mark(IRB.CreateLoad(
+      IRB.getPtrTy(), IRB.CreateConstInBoundsGEP1_64(IRB.getInt8Ty(), TP, 40),
+      "tsan.thr"));
+  // Volatile: a synchronous signal's handler runs at the faulting access, not
+  // in a runtime call, and a release there moves the thread's epoch between
+  // two tests with no call between them; a reused fast state would then match
+  // a record of the old epoch.
+  Value *FastState = Mark(IRB.CreateLoad(I32, Thr, /*isVolatile=*/true, "tsan.fs"));
+  // The shadow address and the access's byte mask depend on the pointer
+  // alone.
+  auto ShadowOf = [&](IRBuilderBase &B, Value *A) {
+    return B.CreateIntToPtr(
+        B.CreateAdd(
+            B.CreateShl(
+                B.CreateAnd(A, ConstantInt::get(I64, 0xffff8ffffffffff8ULL)),
+                1),
+            ConstantInt::get(I64, 0x100000000000ULL)),
+        B.getPtrTy(), "tsan.shadow");
+  };
+  auto MaskOf = [&](IRBuilderBase &B, Value *A) {
+    const uint64_t Size = 1ULL << Idx;
+    return B.CreateTrunc(
+        B.CreateAnd(B.CreateShl(ConstantInt::get(I64, (1ULL << Size) - 1),
+                                B.CreateAnd(A, ConstantInt::get(I64, 7))),
+                    ConstantInt::get(I64, 0xff)),
+        I32);
+  };
+  Value *Shadow;
+  Value *Cur;
+  if (HoistAt && Addr == getLoadStorePointerOperand(Access)) {
+    // Computed once in front of the loop (verifiedHoistPoint): the shadow
+    // address, and all of the access word but the fast state.
+    IRBuilder<> HB(HoistAt);
+    Value *&HoistedShadow = VerifiedHoistedShadow[{HoistAt, Addr}];
+    if (!HoistedShadow)
+      HoistedShadow = ShadowOf(HB, HB.CreatePtrToInt(Addr, I64));
+    Value *&Bits = VerifiedHoistedBits[std::make_tuple(
+        HoistAt, Addr, static_cast<unsigned>(Idx) * 2 + IsWrite)];
+    if (!Bits) {
+      Bits = MaskOf(HB, HB.CreatePtrToInt(Addr, I64));
+      if (!IsWrite)
+        Bits = HB.CreateOr(Bits, ConstantInt::get(I32, 0x40000000));
+    }
+    Shadow = HoistedShadow;
+    Cur = IRB.CreateOr(FastState, Bits);
+    NumDEVerifiedHoisted++;
+  } else {
+    Value *A = IRB.CreatePtrToInt(Addr, I64);
+    Shadow = ShadowOf(IRB, A);
+    Cur = IRB.CreateOr(FastState, MaskOf(IRB, A));
+    if (!IsWrite)
+      Cur = IRB.CreateOr(Cur, ConstantInt::get(I32, 0x40000000));
+  }
+  auto *CellsTy = FixedVectorType::get(I32, 4);
+  // Volatile: other threads change the shadow at any time, so each test must
+  // read it afresh. A pass after instrumentation (LTO's GVN) would otherwise
+  // reuse one test's cells for a later test.
+  Value *Cells = Mark(IRB.CreateAlignedLoad(CellsTy, Shadow, Align(16),
+                                            /*isVolatile=*/true, "tsan.cells"));
+  Value *Word = IRB.CreateVectorSplat(4, Cur);
+  Value *Eq;
+  if (IsWrite) {
+    Eq = IRB.CreateICmpEQ(Cells, Word);
+  } else {
+    Value *RO = IRB.CreateVectorSplat(4, ConstantInt::get(I32, 0x40000000));
+    Eq = IRB.CreateOr(IRB.CreateICmpEQ(IRB.CreateOr(Cells, RO), Word),
+                      IRB.CreateICmpEQ(Cells, RO));
+  }
+  Value *Hit = IRB.CreateICmpNE(IRB.CreateBitCast(Eq, IRB.getIntNTy(4)),
+                                ConstantInt::get(IRB.getIntNTy(4), 0),
+                                "tsan.hit");
+  Instruction *MissTerm = SplitBlockAndInsertIfThen(
+      IRB.CreateNot(Hit), &*IRB.GetInsertPoint(), /*Unreachable=*/false,
+      MDBuilder(C).createBranchWeights(1, 2000));
+  IRB.SetInsertPoint(MissTerm);
+  // The call's return address is the report's pc, as for the plain entry.
+  // SetInsertPoint took the split's location, the access's own; an access
+  // without one gets the line-0 location the plain call gets.
+  InstrumentationIRBuilder::ensureDebugInfo(IRB, *MissTerm->getFunction());
+  CallInst *Miss = IRB.CreateCall(
+      IsWrite ? TsanWriteMiss2[Idx] : TsanReadMiss2[Idx],
+      {Thr, Addr, Shadow, Cur});
+  NumInlineHitTests++;
+  if (Verified)
+    NumDEVerified++;
+}
+
+/// -tsan-batch-checks. A run is a sequence of instrumented plain accesses in
+/// one block with nothing between them that can move the thread's clock: no
+/// call (intrinsics that lower to no code aside), atomic or fence. Its checks
+/// are made by one call in front of its first access, and the accesses run
+/// after. That is stock's order of checks with every check moved up to the
+/// run's start, within one epoch: the batch sees the clock each access runs
+/// under, and every access is checked before it runs, so a fault inside the
+/// run -- fatal, or a handler that resumes elsewhere -- leaves no executed
+/// access unchecked. (A member after one that faulted was checked without
+/// running: a false report is possible in a run that is dying anyway.)
+///
+/// A member's address must exist at the batch call: defined before the run's
+/// first access, or computable there from such values by speculatable
+/// instructions (GEPs, casts, arithmetic), which are rebuilt in front of the
+/// call. A member whose address comes from a load in the run -- pointer
+/// chasing -- starts a new run. Accesses the batch entry does not take (sizes
+/// other than 1, 2, 4 and 8, under-aligned, vtable pointers, distinguished
+/// volatiles, compound read-writes, loop-guarded ones) keep their own check
+/// and end the run.
+static bool endsBatchRun(const Instruction &I) {
+  if (I.isTerminator() || isTsanAtomic(&I) || isa<FenceInst>(I))
+    return true;
+  const auto *CB = dyn_cast<CallBase>(&I);
+  if (!CB)
+    return false;
+  if (const auto *II = dyn_cast<IntrinsicInst>(CB)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::dbg_declare:
+    case Intrinsic::dbg_value:
+    case Intrinsic::dbg_label:
+    case Intrinsic::dbg_assign:
+    case Intrinsic::lifetime_start:
+    case Intrinsic::lifetime_end:
+    case Intrinsic::assume:
+    case Intrinsic::experimental_noalias_scope_decl:
+      return false; // lowered to no code
+    default:
+      break;
+    }
+  }
+  return ClBatchChecksUnsoundControl != BatchControl::SpanCalls;
+}
+
+/// Whether \p V exists in front of \p First, where every member's address
+/// must be. Instructions after \p First that are safe to compute early are
+/// appended to \p Rebuild, operands first.
+static bool addrAvailableAt(Value *V, const Instruction *First,
+                            SmallVectorImpl<Instruction *> &Rebuild,
+                            unsigned Depth = 0) {
+  auto *I = dyn_cast<Instruction>(V);
+  // Arguments, constants and globals; anything defined in another block,
+  // which a use in this block implies dominates it; and whatever comes
+  // before the first access (phis included).
+  if (!I || I->getParent() != First->getParent() ||
+      (I != First && I->comesBefore(First)))
+    return true;
+  if (I == First)
+    return false; // the first access's own value: pointer chasing
+  if (is_contained(Rebuild, I))
+    return true;
+  if (Depth >= 4 || I->mayReadOrWriteMemory() ||
+      !isSafeToSpeculativelyExecute(I) ||
+      !(isa<GetElementPtrInst>(I) || isa<CastInst>(I) ||
+        isa<BinaryOperator>(I)))
+    return false;
+  const size_t Mark = Rebuild.size();
+  for (Value *Op : I->operands())
+    if (!addrAvailableAt(Op, First, Rebuild, Depth + 1)) {
+      Rebuild.truncate(Mark);
+      return false;
+    }
+  Rebuild.push_back(I);
+  return true;
+}
+
+void ThreadSanitizer::planBatches(Function &F,
+                                  ArrayRef<InstructionInfo> AllInstr,
+                                  const DataLayout &DL) {
+  if (ClBatchChecksUnsoundControl != BatchControl::None) {
+    static bool Warned = false;
+    if (!Warned) {
+      errs() << "warning: -tsan-batch-checks-unsound-control is UNSOUND; for "
+                "negative-test controls only\n";
+      Warned = true;
+    }
+  }
+  SmallPtrSet<const Instruction *, 32> Instrumented, Eligible;
+  for (const InstructionInfo &II : AllInstr) {
+    Instruction *I = II.Inst;
+    Instrumented.insert(I);
+    Value *Addr = getLoadStorePointerOperand(I);
+    if (!Addr || Addr->isSwiftError() || isVtableAccess(I) ||
+        LoopGuardFlag.contains(I))
+      continue;
+    if (ClCompoundReadBeforeWrite && (II.Flags & InstructionInfo::kCompoundRW))
+      continue;
+    const bool IsWrite = isa<StoreInst>(I);
+    if (ClDistinguishVolatile && (IsWrite ? cast<StoreInst>(I)->isVolatile()
+                                          : cast<LoadInst>(I)->isVolatile()))
+      continue;
+    const int Idx = getMemoryAccessFuncIndex(getLoadStoreType(I), Addr, DL);
+    if (Idx < 0 || Idx > 3)
+      continue;
+    const Align A = IsWrite ? cast<StoreInst>(I)->getAlign()
+                            : cast<LoadInst>(I)->getAlign();
+    if (A.value() < (uint64_t(1) << Idx))
+      continue; // the entry relies on natural alignment
+    // A merged check covers its partners' bytes as well as its own.
+    if (II.MergedSize) {
+      NumBatchExcludedMerged++;
+      continue;
+    }
+    // -tsan-de-verified: a covered access keeps its own hit test.
+    if (II.Flags & InstructionInfo::kDEVerified)
+      continue;
+    // N1's inline hit test takes a plain aligned 1-8 byte access (emitCheck's
+    // condition); such an access keeps its own test.
+    if (InlineHitTestTarget && ClInlineHitTest &&
+        (!ClInlineHitTestMaxLoop || InlineHitTestSites.contains(I))) {
+      NumBatchExcludedInlineHitTest++;
+      continue;
+    }
+    Eligible.insert(I);
+  }
+
+  const unsigned MaxK = std::clamp<unsigned>(ClBatchChecksMax, 2, kMaxBatch);
+  for (BasicBlock &BB : F) {
+    Batch Run;
+    auto Flush = [&] {
+      if (Run.Members.size() >= 2) {
+        for (Instruction *Member : Run.Members)
+          BatchOf[Member] = Batches.size();
+        NumBatchedChecks += Run.Members.size();
+        Batches.push_back(std::move(Run));
+      }
+      Run = Batch();
+    };
+    for (Instruction &I : BB) {
+      if (endsBatchRun(I)) {
+        Flush();
+        continue;
+      }
+      if (!Instrumented.contains(&I))
+        continue;
+      if (!Eligible.contains(&I)) {
+        Flush(); // its own check stays where it is
+        continue;
+      }
+      if (!Run.Members.empty()) {
+        const size_t Mark = Run.Rebuild.size();
+        if (Run.Members.size() == MaxK ||
+            !addrAvailableAt(getLoadStorePointerOperand(&I),
+                             Run.Members.front(), Run.Rebuild)) {
+          Run.Rebuild.truncate(Mark);
+          Flush();
+        }
+      }
+      Run.Members.push_back(&I);
+    }
+    Flush();
+  }
+}
+
+/// The signatures the runtime has an entry of its own for,
+/// __tsan_check_batch_<sig> with <sig> the members in order, each r or w and
+/// its size in bytes: the most common runs, cut as planBatches cuts them.
+/// Kept in step with tsan_rtl_amd64.S.
+static constexpr StringLiteral kSpecialisedBatchSignatures[] = {
+    "r1r1",     "r1r2",     "r1r4",     "r4r2",     "r4r4",     "r8r2",
+    "r8r4",     "r8r8",     "r8w8",     "w4r8",     "w4w4",     "w4w8",
+    "w8r4",     "w8r8",     "r1r1r1",   "r4r4r4",   "r4r8w4",   "r8w8w8",
+    "w2w4r8",   "w4w4r4",   "r1r1r1r1", "r1r1w4r1", "r2w2r2w2", "r4r4r4r4",
+    "r8r1r1r1", "r8r2r8r1", "r8r4r4r4", "r8r4r8r8", "r8w1w1r8", "w1r8r2r8",
+    "w2w8w1w1", "w8w4w8r2", "w8w8w1w4"};
+
+void ThreadSanitizer::emitBatch(const Batch &B, const DataLayout &DL) {
+  Instruction *First = B.Members.front();
+  Function &F = *First->getFunction();
+  LLVMContext &Ctx = F.getContext();
+  InstrumentationIRBuilder IRB(First);
+  Instruction *InsertPt = First;
+  if (ThreadCountGuard) {
+    // Inside the thread-count guard, like any check. The run lies within one
+    // of the guard's runs, whose leader comes first.
+    const auto LeaderIt = MTCondLeader.find(First);
+    Instruction *Leader =
+        LeaderIt != MTCondLeader.end() ? LeaderIt->second : First;
+    Value *DoCheck = nullptr;
+    if (const auto It = MTCondValue.find(Leader); It != MTCondValue.end())
+      DoCheck = It->second;
+    else {
+      DoCheck = checkActiveThreadCount(IRB, *F.getParent());
+      MTCondValue[Leader] = DoCheck;
+    }
+    Instruction *ThenTerm = nullptr;
+    Instruction *ElseTerm = nullptr;
+    SplitBlockAndInsertIfThenElse(DoCheck, First, &ThenTerm, &ElseTerm);
+    InsertPt = ThenTerm;
+    NumGuardedByThreadCount += B.Members.size();
+  }
+  IRB.SetInsertPoint(InsertPt);
+  IRB.SetCurrentDebugLocation(First->getDebugLoc());
+  InstrumentationIRBuilder::ensureDebugInfo(IRB, F);
+
+  // Addresses computed after the first access, rebuilt in front of the call.
+  ValueToValueMapTy Rebuilt;
+  for (Instruction *I : B.Rebuild) {
+    Instruction *C = I->clone();
+    C->setName(I->getName() + ".tsan.b");
+    RemapInstruction(C, Rebuilt,
+                     RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
+    C->insertBefore(InsertPt);
+    Rebuilt[I] = C;
+  }
+
+  const unsigned K = B.Members.size();
+  uint64_t Kinds = 0;
+  SmallVector<Value *, kMaxBatch> Addrs;
+  SmallVector<FunctionCallee, kMaxBatch> Slow;
+  for (unsigned J = 0; J < K; ++J) {
+    Instruction *I = B.Members[J];
+    const bool IsWrite = isa<StoreInst>(I);
+    Value *Addr = getLoadStorePointerOperand(I);
+    if (Value *C = Rebuilt.lookup(Addr))
+      Addr = C;
+    const int Idx = getMemoryAccessFuncIndex(getLoadStoreType(I), Addr, DL);
+    // Member j at bits [4j+3:4j]: log2 of the size, and bit 2 for a read. A
+    // 16-byte access (4) would read as a 1-byte read; planBatches keeps it out.
+    assert(Idx >= 0 && Idx <= 3 && "a batch member is 1, 2, 4 or 8 bytes");
+    Kinds |= uint64_t(Idx | (IsWrite ? 0 : 4)) << (4 * J);
+    Addrs.push_back(Addr);
+    // The _pm entries under -tsan-preserve-most-entries.
+    Slow.push_back(IsWrite ? TsanWrite[Idx] : TsanRead[Idx]);
+    if (IsWrite)
+      NumInstrumentedWrites++;
+    else
+      NumInstrumentedReads++;
+  }
+  // The runtime has an entry of its own for the most common signatures; it
+  // takes the addresses alone. Others go through the generic entry.
+  CallInst *Miss = nullptr;
+  std::string Sig;
+  for (Instruction *I : B.Members)
+    Sig += (isa<StoreInst>(I) ? "w" : "r") +
+           utostr(DL.getTypeStoreSize(getLoadStoreType(I)).getFixedValue());
+  if (is_contained(kSpecialisedBatchSignatures, StringRef(Sig))) {
+    SmallVector<Type *, kMaxBatch> Params(K, IRB.getPtrTy());
+    FunctionCallee FC = F.getParent()->getOrInsertFunction(
+        "__tsan_check_batch_" + Sig,
+        FunctionType::get(IRB.getInt32Ty(), Params, /*isVarArg=*/false),
+        AttributeList().addFnAttribute(Ctx, Attribute::NoUnwind));
+    if (auto *Fn = dyn_cast<Function>(FC.getCallee())) {
+      Fn->setCallingConv(CallingConv::PreserveMost);
+      Fn->addFnAttr(Attribute::NonLazyBind);
+    }
+    Miss = IRB.CreateCall(FC, Addrs, "tsan.batch");
+  } else {
+    SmallVector<Value *, kMaxBatch + 1> Args = {IRB.getInt64(Kinds)};
+    Args.append(Addrs.begin(), Addrs.end());
+    Miss = IRB.CreateCall(TsanCheckBatch[K], Args, "tsan.batch");
+  }
+  Miss->setCallingConv(CallingConv::PreserveMost);
+
+  // From the first member that missed, the ordinary entries in order, each
+  // at its own member's source location, so that reports and traces name the
+  // access as they do today. All hitting (k) is the likely case.
+  BasicBlock *Head = InsertPt->getParent();
+  BasicBlock *Cont = SplitBlock(Head, InsertPt);
+  Head->getTerminator()->eraseFromParent();
+  SmallVector<BasicBlock *, kMaxBatch> Steps;
+  for (unsigned J = 0; J < K; ++J)
+    Steps.push_back(BasicBlock::Create(Ctx, "tsan.batch.miss", &F, Cont));
+  for (unsigned J = 0; J < K; ++J) {
+    IRBuilder<> SB(Steps[J]);
+    SB.SetCurrentDebugLocation(B.Members[J]->getDebugLoc());
+    if (!SB.getCurrentDebugLocation())
+      InstrumentationIRBuilder::ensureDebugInfo(SB, F);
+    createAccessCall(SB, Slow[J], Addrs[J]); // the _pm entry's convention
+    SB.CreateBr(J + 1 < K ? Steps[J + 1] : Cont);
+  }
+  // Only k means "all hit"; anything the entry should never return fails
+  // closed, into the ordinary checks of every member.
+  IRBuilder<> HB(Head);
+  HB.SetCurrentDebugLocation(Miss->getDebugLoc());
+  SmallVector<uint32_t, kMaxBatch + 1> Weights(K, 1); // default, cases 1..k-1
+  Weights.push_back(1u << 20);                         // case k
+  SwitchInst *SW = HB.CreateSwitch(Miss, Steps[0], K,
+                                   MDBuilder(Ctx).createBranchWeights(Weights));
+  for (unsigned J = 1; J < K; ++J)
+    SW->addCase(HB.getInt32(J), Steps[J]);
+  SW->addCase(HB.getInt32(K), Cont);
+  NumBatches++;
+}
+
 bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
                                             const DataLayout &DL) {
   InstrumentationIRBuilder IRB(II.Inst);
@@ -3484,7 +4242,7 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
       OnAccessFunc = IsWrite ? TsanUnalignedWrite[Idx] : TsanUnalignedRead[Idx];
   }
 
-  if (ClTsanUseActiveThreadCountFastPath) {
+  if (ThreadCountGuard) {
     // Fast path: skip the call into TSan while the program has one thread.
     //
     // The counter is one global word shared by every thread, so loading it
@@ -3516,6 +4274,17 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
     Addr = IRB.CreateConstGEP1_64(IRB.getInt8Ty(), II.MergedBase, II.MergedLo);
   else if (II.MergedSize)
     Addr = II.MergedBase;
+  // N1's inline test is for a plain aligned access of its own size and
+  // address: not a merged check, and not a loop-guarded one, whose call
+  // is already the guard's rare path.
+  const bool Plain = !IsCompoundRW && !IsVolatile && !II.MergedSize &&
+                     (Alignment >= Align(8) ||
+                      (Alignment.value() % (TypeSize / 8)) == 0);
+  // Counted to decide whether inlining merged checks would pay.
+  if (II.MergedSize && II.MergedSize <= 8 && !IsCompoundRW && !IsVolatile &&
+      InlineHitTestTarget && ClInlineHitTest &&
+      (!ClInlineHitTestMaxLoop || InlineHitTestSites.contains(II.Inst)))
+    NumMergedNotInlined++;
   if (const auto It = LoopGuardFlag.find(II.Inst); It != LoopGuardFlag.end()) {
     // Checked already in this run of the loop, with nothing since that may
     // synchronize and no shadow record dropped by the runtime since: the
@@ -3547,12 +4316,14 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
         Stale, II.Inst, false,
         MDBuilder(II.Inst->getContext()).createUnlikelyBranchWeights());
     IRB.SetInsertPoint(ThenTerm);
-    IRB.CreateCall(OnAccessFunc, Addr);
+    createAccessCall(IRB, OnAccessFunc, Addr);
     IRB.CreateStore(SyncsNow, It->second.SeenSyncs);
     IRB.CreateStore(Gen, It->second.SeenGen);
     NumLoopGuarded++;
   } else {
-    IRB.CreateCall(OnAccessFunc, Addr);
+    const bool Verified = II.Flags & InstructionInfo::kDEVerified;
+    emitCheck(IRB, II.Inst, Verified, OnAccessFunc, Addr, Idx, IsWrite,
+              Plain, Verified ? II.VerifiedHoist : nullptr);
   }
 
   if (IsCompoundRW || IsWrite)
@@ -3594,10 +4365,10 @@ void ThreadSanitizer::disableInterceptorForInstr(
 /// Whether the interceptor for a memory or string call on \p Ptr must stay
 /// on. The same rule as for an ordinary access under the sound
 /// flow-sensitive escape analysis: the object may not have escaped on any
-/// path to here, and every escape reachable afterwards must be release-like
-/// (thread creation, a store to a lock-protected global, an acquire-only
-/// atomic publication) -- a memcpy into a local that is later handed to an
-/// opaque call is exactly the case the runtime must see.
+/// path to here, and no escape may be reachable afterwards (release-like
+/// ones only under -tsan-ea-trust-first-receiver) -- a memcpy into a local
+/// that is later handed to an opaque call is exactly the case the runtime
+/// must see.
 static bool
 isPointerEscaped(Value *Ptr, Instruction *I, const TargetLibraryInfo &TLI,
                  EscapeAnalysisGlobalInfo *EAIGlobal, LockOwnershipInfo *LOI) {
@@ -3614,7 +4385,7 @@ isPointerEscaped(Value *Ptr, Instruction *I, const TargetLibraryInfo &TLI,
   const LaterEscapes LE = collectLaterEscapes(I, Ptr, TLI, LOI);
   const bool Volatile =
       (AnywhereReason & EscReasonTy(EscapeAnalysisInfo::VOLATILE)).any();
-  return LE.ArgObject || Volatile || !LE.allReleaseLike();
+  return LE.ArgObject || Volatile || !LE.noUnorderedPublication();
 }
 
 bool ThreadSanitizer::instrumentInterceptedCalls(

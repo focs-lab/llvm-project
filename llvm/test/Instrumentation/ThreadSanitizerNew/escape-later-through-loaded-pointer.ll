@@ -6,9 +6,9 @@
 ;
 ; Through a loaded pointer the rule cannot enumerate x's later uses at all, so
 ; it keeps the access whatever the later publication is -- a plain store OR a
-; thread creation. Both are kept here; the case where a thread-creation
-; publication of a DIRECTLY accessed local is elided is in
-; escape-adversarial.ll (@published_via_thread_create).
+; thread creation. Both are kept here; a thread-creation publication of a
+; DIRECTLY accessed local is elided only under -tsan-ea-trust-first-receiver
+; (escape-adversarial.ll, @published_via_thread_create).
 
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -S | FileCheck %s
 

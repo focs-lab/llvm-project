@@ -26,6 +26,7 @@
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -499,6 +500,13 @@ void EscapeAnalysisInfo::addPointsToImpl(StateT &S, const UnderlObjTy &Pointer,
       S.checkAndUpdEscStatus(Pointer, Pointee, EAI, I);
       if (Pointer.Loaded)
         S.addEscObj(Pointee, EscReasonTy(EscReasonBits::GPTR_ALIASING), I);
+    } else if (Pointer.Obj == Pointee.Obj) {
+      // An object's own address stored into it (`n->self = n`) records no
+      // pair. Through memory other code sees -- a callee's argument, a global,
+      // an escaped object -- it still publishes the object: the caller may
+      // load the field and hand the address on after a later access of its
+      // own, which then races unreported (EA-P2).
+      S.checkAndUpdEscStatus(Pointer, Pointee, EAI, I);
     }
     return;
   }
@@ -1518,6 +1526,22 @@ EscapeAnalysisInfo::EscapeAnalysisInfo(
     abandon("too many blocks", NumBlocks, 0);
     return;
   }
+  // setjmp's second return has no edge in the CFG. What the states record on
+  // the first return's path before a longjmp -- a points-to pair `box -> l`
+  // -- is missing on the second's, so an object published there through the
+  // container escapes in no block, in this function or through its summary,
+  // and its accesses were elided while a thread wrote it (EA-P4, escape
+  // analysis's twin of STC's shapes 30 and 43). A function that calls a
+  // returns-twice function concludes nothing: every object and argument
+  // escaped.
+  if (AnalyzedFunc.callsFunctionThatReturnsTwice() ||
+      llvm::any_of(instructions(AnalyzedFunc), [](const Instruction &I) {
+        const auto *II = dyn_cast<IntrinsicInst>(&I);
+        return II && II->getIntrinsicID() == Intrinsic::eh_sjlj_setjmp;
+      })) {
+    abandon("calls a returns-twice function", NumBlocks, 0);
+    return;
+  }
   // The evaluation budget also bounds a fixpoint that would not converge:
   // the transfer is not monotone on the map's keys (see above), so a bound
   // is the honest termination argument.
@@ -2440,8 +2464,18 @@ EscapeAnalysisInfo::getEscInfoCall(const Use &U, const Instruction *I) const {
       return {EscKindTy::NO_ESCAPE, std::nullopt};
   }
 
-  // Check if that's the argument which can escape through this call
-  if (U->getType()->isPointerTy()) {
+  // Check if that's the argument which can escape through this call. Not
+  // only a pointer: a vector or aggregate of pointers passed to a call hands
+  // on every pointer in it. llvm.masked.store and llvm.masked.scatter of
+  // pointers loaded as a vector from a local array published nothing
+  // (EA-P3); vectors built lane by lane already escaped where they were
+  // built.
+  if (U->getType()->isPointerTy() || typeContainsPointerType(U->getType())) {
+    // A callee's summary and attributes speak for pointer parameters only
+    // (a vector or aggregate parameter's summary entry is always empty), so
+    // such an operand escapes whatever the callee.
+    if (!U->getType()->isPointerTy())
+      return {EscKindTy::MAY_ESCAPE, EscReasonBits::PASSING_TO_CALL};
     const Function *Callee = Call->getCalledFunction();
     const auto ArgNo = Call->getDataOperandNo(&U);
     // 'nocapture' says the callee keeps no copy of the pointer. It says
@@ -3017,7 +3051,7 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
   // pointer in a dispatch table's initializer, a store into a slot, or a
   // pass to a defined registrar that merely keeps it were not calls, and
   // the callers behind them pass whatever they please.
-  if (F->hasAddressTaken() || (!TsanWholeProgram && !F->hasLocalLinkage())) {
+  if (F->hasAddressTaken() || isNamedOutsideProgram(*F)) {
     LLVM_DEBUG(dbgs() << "Function " << F->getName()
                       << " is reachable through its address.\n");
     IPATopDownArgEscInfo->try_emplace(F, F->arg_size(), true);
@@ -3068,8 +3102,15 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
       // while a thread wrote s.b through g (shape 34; the same mistake as
       // upstream bf6986f9f09f, which the pass's own first step already
       // avoids).
+      // Capture tracking answers only for an argument the callee cannot write
+      // through. It says the caller keeps the address to itself, nothing about
+      // what the callee stores there. The caller may load that and publish
+      // it: `make(&t); g = t;`, where make stores a fresh object into *out and
+      // writes it first, left the object local in make, whose write was
+      // elided (EA-P1, shape 48's lesson on the top-down side). The caller's
+      // own escape analysis, below, escapes such a slot.
       if (const auto *AI = dyn_cast<AllocaInst>(getUnderlyingObject(Arg)))
-        if (!PointerMayBeCaptured(AI, true, true)) {
+        if (CB->onlyReadsMemory(ArgIdx) && !PointerMayBeCaptured(AI, true, true)) {
           LLVM_DEBUG(dbgs() << "\t\tArg " << ArgIdx << " is NOT captured\n");
           continue;
         }
@@ -3220,7 +3261,7 @@ void EscapeAnalysisGlobalInfo::traverseCGTopDown(
 
         // We consider only localy defined, static functions
         if (!isLocalAndExactFunc(F) ||
-            (!TsanWholeProgram && !F->hasLocalLinkage()) ||
+            isNamedOutsideProgram(*F) ||
             // For now, conservatively skip all ObjC methods
             isFuncPassedToObjCSelector(F))
           continue;

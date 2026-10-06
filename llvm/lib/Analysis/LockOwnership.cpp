@@ -362,7 +362,7 @@ static bool startsRoutineOnNewThreadOnly(const Function &Callee) {
 /// a thread creator that runs it only on the new thread, which cannot release
 /// a mutex the creating thread holds.
 static bool mayBeCalledBack(const Function &F, StringRef ModuleAsm) {
-  if ((!TsanWholeProgram && !F.hasLocalLinkage()) ||
+  if (isNamedOutsideProgram(F) ||
       isReachableOutsideIR(F, ModuleAsm))
     return true;
   for (const Use &U : F.uses()) {
@@ -484,7 +484,7 @@ StringRef LockOwnershipInfo::moduleAsmText() const {
 
 bool LockOwnershipInfo::isPrivateMutex(const Value *Lock) const {
   const auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(Lock));
-  if (!GV || (!TsanWholeProgram && !GV->hasLocalLinkage()) ||
+  if (!GV || isNamedOutsideProgram(*GV) ||
       GV->isDeclaration())
     return false;
   const auto [It, Inserted] = PrivateMutexCache.try_emplace(GV, false);
@@ -683,30 +683,16 @@ void LockOwnershipInfo::writeSummary() const {
   Summary.close();
 }
 
-/// True if the module asks TSan to stop tracking synchronization anywhere.
-///
-/// Inside such a region a mutex still excludes, but it no longer establishes
-/// happens-before, so two threads holding the same lock genuinely race and
-/// TSan is expected to say so (compiler-rt/test/tsan/ignore_sync.cpp). No
-/// amount of static lockset reasoning can see that, and concluding a global is
-/// protected would suppress exactly the report the annotation exists to
-/// produce. So in a module that uses it, we conclude nothing.
-static bool moduleIgnoresSync(const Module &M) {
-  // Every match, not just the first: returning on the first candidate answered
-  // "no" whenever that one happened to be unused and a later one was not.
-  for (const Function &F : M.functions()) {
-    const StringRef Name = F.getName();
-    if ((Name.contains("AnnotateIgnoreSyncBegin") ||
-         Name.contains("__tsan_ignore_thread_sync_begin")) &&
-        !F.use_empty())
-      return true;
-  }
-  return false;
-}
-
 LockOwnershipInfo::LockOwnershipInfo(CallGraph &CG_, Module &MM_,
                                      SingleThreadedInfo &STI)
     : M(MM_), CG(&CG_) {
+  // Inside an ignore-sync region a mutex still excludes, but it no longer
+  // establishes happens-before, so two threads holding the same lock
+  // genuinely race and TSan is expected to say so
+  // (compiler-rt/test/tsan/ignore_sync.cpp). No amount of static lockset
+  // reasoning can see that, and concluding a global is protected would
+  // suppress exactly the report the annotation exists to produce. So in a
+  // module that opens one, we conclude nothing.
   if (moduleIgnoresSync(M)) {
     LLVM_DEBUG(dbgs() << "Module ignores synchronization; lock ownership "
                          "concludes nothing\n");
@@ -781,7 +767,12 @@ bool LockOwnershipInfo::findLockUnlockFunctions() {
   // a user block_alloc -- an acquisition, and if its first argument resolved
   // to a global it was recorded as a lock held for the rest of the function,
   // so accesses under it looked protected when nothing was held. The set is
-  // the standard C/C++/POSIX/C11 primitives, matched by full name.
+  // the POSIX primitives the TSan runtime intercepts, matched by full name.
+  // C11's mtx_* and OpenMP's omp_*_lock are not among them: the runtime does
+  // not intercept them (glibc's mtx_lock calls its internal pthread
+  // functions; libomp's locks reach TSan only through Archer), so stock
+  // orders nothing across them and reports the accesses they guard. As locks
+  // here they dropped exactly those reports (L1).
   static const StringSet<> LockNames = {"pthread_mutex_lock",
                                         "pthread_mutex_trylock",
                                         "pthread_mutex_timedlock",
@@ -792,16 +783,10 @@ bool LockOwnershipInfo::findLockUnlockFunctions() {
                                         "pthread_rwlock_timedrdlock",
                                         "pthread_rwlock_wrlock",
                                         "pthread_rwlock_trywrlock",
-                                        "pthread_rwlock_timedwrlock",
-                                        "mtx_lock",
-                                        "mtx_trylock",
-                                        "mtx_timedlock",
-                                        "omp_set_lock",
-                                        "omp_set_nest_lock"};
+                                        "pthread_rwlock_timedwrlock"};
 
   static const StringSet<> UnlockNames = {
-      "pthread_mutex_unlock", "pthread_spin_unlock", "pthread_rwlock_unlock",
-      "mtx_unlock",           "omp_unset_lock",      "omp_unset_nest_lock"};
+      "pthread_mutex_unlock", "pthread_spin_unlock", "pthread_rwlock_unlock"};
   auto matchPatterns = [](const Function &F, StringRef CurrFuncName,
                           const StringSet<> &FuncNames,
                           SmallPtrSet<const Function *, 4> &FuncSet) {
@@ -880,7 +865,7 @@ void LockOwnershipInfo::findProtectedGlobalVariables(SingleThreadedInfo &STI) {
     // external one is accessed by other translation units under locks (or
     // none) that this module never sees, and a declaration has no accesses
     // here at all. Same rule as the single-writer analysis.
-    if ((!TsanWholeProgram && !GV.hasLocalLinkage()) || GV.isDeclaration())
+    if (isNamedOutsideProgram(GV) || GV.isDeclaration())
       continue;
     // Local, but accessible from code this unit's IR does not show, under
     // locks it cannot see (shape 31).

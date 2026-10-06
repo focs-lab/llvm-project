@@ -3,8 +3,8 @@
 // still blocks it: here the other thread acquires that store and writes x,
 // and the store to x after the release races with that write.
 //
-// RUN: %clang_tsan -O2 %s -o %t -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-de-fence-nosync && %deflake %run %t 2>&1 | FileCheck %s
-// RUN: %clang_tsan -O2 -DTWIN %s -o %t.twin -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-de-fence-nosync && %deflake %run %t.twin 2>&1 | FileCheck %s
+// RUN: %clang_tsan -O2 %s -o %t -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-de-fence-nosync && %deflake %run %t 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-MAIN
+// RUN: %clang_tsan -O2 -DTWIN %s -o %t.twin -mllvm -tsan-use-dominance-analysis-dom -mllvm -tsan-de-fence-nosync && %deflake %run %t.twin 2>&1 | FileCheck %s --check-prefixes=CHECK,PIN-TWIN
 //
 // Control: with a fence in place of the release (TWIN), the flag does remove
 // the second store's check, and without it the check stays.
@@ -65,3 +65,8 @@ int main() {
 }
 
 // CHECK: WARNING: ThreadSanitizer: data race
+// Pinned: the report names the access the analysis must keep -- the covered
+// access in the negative variant, the cover in the twin, whose check stays
+// when the covered access's goes.
+// PIN-MAIN: #{{[0-9]+}} body {{.*}}de_fence_nosync.c:45{{[: ]}}
+// PIN-TWIN: #{{[0-9]+}} body {{.*}}de_fence_nosync.c:38{{[: ]}}

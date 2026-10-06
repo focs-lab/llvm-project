@@ -95,3 +95,8 @@ TSAN_FLAG(bool, trace_evictions, false,
           "Print every eviction of a concurrent access of another thread "
           "(address, evicting tid, evicted sid/epoch).")
 #endif
+TSAN_FLAG(bool, dynstc_rt, false,
+          "Skip plain memory-access checks while the thread is the only live "
+          "thread and every other thread's accesses happen before its own: "
+          "from the start of main until it creates a thread, and after the "
+          "acquiring join that leaves it the only one (runtime DynSTC).")

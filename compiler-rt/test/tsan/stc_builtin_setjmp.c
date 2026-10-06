@@ -20,5 +20,5 @@ int main(int argc, char **argv) {
 // CHECK: stc_builtin_setjmp.c:[[@LINE-1]]{{[: ]}}
   if (rounds++ == 0) { pthread_create(&t1, 0, reader, 0); usleep(500); jump(); }
   pthread_join(t1, 0);
-  return G;
+  return G < 0; // 0: %deflake takes a nonzero exit for a report and stops
 }

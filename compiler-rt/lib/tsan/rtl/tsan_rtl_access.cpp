@@ -530,10 +530,67 @@ ALWAYS_INLINE USED void MemoryAccess(ThreadState* thr, uptr pc, uptr addr,
     return;
   if (UNLIKELY(fast_state.GetIgnoreBit()))
     return;
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
+    return;
+#endif
   if (!TryTraceMemoryAccess(thr, pc, addr, size, typ))
     return TraceRestartMemoryAccess(thr, pc, addr, size, typ);
   CheckRaces(thr, shadow_mem, cur, shadow, access, typ);
 }
+
+// N1: compiled code built with -tsan-inline-hit-test runs MemoryAccess's
+// fast-path test itself and calls a *_miss2 entry only when it fails, handing
+// over what it computed: the thread, the shadow cell and the access word. The
+// entry continues exactly where MemoryAccess continues after its own test.
+ALWAYS_INLINE void MemoryAccessGivenTest(ThreadState* thr, uptr pc, uptr addr,
+                                         uptr size, AccessType typ,
+                                         RawShadow* shadow_mem, u32 cur_raw) {
+  Shadow cur(static_cast<RawShadow>(cur_raw));
+  LOAD_CURRENT_SHADOW(cur, shadow_mem);
+  if (UNLIKELY(thr->fast_state.GetIgnoreBit()))
+    return;
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
+    return;
+#endif
+  if (!TryTraceMemoryAccess(thr, pc, addr, size, typ))
+    return TraceRestartMemoryAccess(thr, pc, addr, size, typ);
+  CheckRaces(thr, shadow_mem, cur, shadow, access, typ);
+}
+
+#if !SANITIZER_GO
+// The constants the inline test compiles in (ThreadSanitizer.cpp,
+// -tsan-inline-hit-test; design note n1-inline-spec.md). Checked
+// once at start: a runtime that disagrees would have compiled code read the
+// wrong memory without a word, so it aborts instead.
+void CheckInlineHitTestAbi(ThreadState* thr) {
+#  if SANITIZER_LINUX && defined(__x86_64__) && !SANITIZER_ANDROID
+  CHECK_EQ(reinterpret_cast<uptr>(&thr->fast_state) - reinterpret_cast<uptr>(thr),
+           0);
+  CHECK_EQ(reinterpret_cast<uptr>(&thr->current) - reinterpret_cast<uptr>(thr),
+           40);
+  CHECK_EQ(reinterpret_cast<uptr>(thr),
+           reinterpret_cast<uptr>(__tsan_thread_placeholder));
+  CHECK_EQ(static_cast<u32>(Shadow::kRodata), 0x40000000u);
+  // Access word: the first u32 of the thread (as compiled code loads it) |
+  // byte mask | read bit.
+  const u32 fs_word = *reinterpret_cast<const u32*>(thr);
+  Shadow w(thr->fast_state, 0x1003, 2, kAccessRead);
+  CHECK_EQ(static_cast<u32>(w.raw()), fs_word | (3u << 3) | 0x40000000u);
+  // Shadow cell: a global, the stack, and addresses in the heap and the
+  // executable's ranges (the mapping is arithmetic; nothing is dereferenced).
+  static char probe_global;
+  char probe_stack;
+  const uptr probes[] = {reinterpret_cast<uptr>(&probe_global),
+                         reinterpret_cast<uptr>(&probe_stack),
+                         0x7b0000001008ull, 0x55555555a010ull};
+  for (uptr a : probes)
+    CHECK_EQ(reinterpret_cast<uptr>(MemToShadow(a)),
+             0x100000000000ull + ((a & 0xffff8ffffffffff8ull) << 1));
+#  endif
+}
+#endif
 
 void MemoryAccess16(ThreadState* thr, uptr pc, uptr addr, AccessType typ);
 
@@ -550,6 +607,10 @@ ALWAYS_INLINE USED void MemoryAccess16(ThreadState* thr, uptr pc, uptr addr,
   FastState fast_state = thr->fast_state;
   if (UNLIKELY(fast_state.GetIgnoreBit()))
     return;
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
+    return;
+#endif
   Shadow cur(fast_state, 0, 8, typ);
   RawShadow* shadow_mem = MemToShadow(addr);
   bool traced = false;
@@ -587,6 +648,10 @@ ALWAYS_INLINE USED void UnalignedMemoryAccess(ThreadState* thr, uptr pc,
   FastState fast_state = thr->fast_state;
   if (UNLIKELY(fast_state.GetIgnoreBit()))
     return;
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
+    return;
+#endif
   RawShadow* shadow_mem = MemToShadow(addr);
   bool traced = false;
   uptr size1 = Min<uptr>(size, RoundUp(addr + 1, kShadowCell) - addr);
@@ -803,6 +868,10 @@ void MemoryAccessRangeT(ThreadState* thr, uptr pc, uptr addr, uptr size) {
   FastState fast_state = thr->fast_state;
   if (UNLIKELY(fast_state.GetIgnoreBit()))
     return;
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
+    return;
+#endif
 
   if (!TryTraceMemoryAccessRange(thr, pc, addr, size, typ))
     return RestartMemoryAccessRange<is_read>(thr, pc, addr, size);
@@ -883,7 +952,70 @@ template void MemoryAccessRangeAllT<true>(ThreadState* thr, uptr pc,
 template void MemoryAccessRangeAllT<false>(ThreadState* thr, uptr pc,
                                            uptr addr, uptr size);
 
+#if !SANITIZER_GO
+#  if SANITIZER_LINUX && defined(__x86_64__) && !SANITIZER_ANDROID
+// The batch entries' byte masks, row log2(size), column addr & 7.
+extern "C" const u8 __tsan_batch_mask_table[4][8];
+#  endif
+
+// The constants tsan_rtl_amd64.S's batch check entries hard-code. Checked
+// once at start: a runtime that disagreed would have them read the wrong
+// memory, or compare the wrong words, without a word.
+void CheckBatchEntryAbi(ThreadState* thr) {
+#  if SANITIZER_LINUX && defined(__x86_64__) && !SANITIZER_ANDROID
+  CHECK_EQ(reinterpret_cast<uptr>(&thr->fast_state) - reinterpret_cast<uptr>(thr),
+           0);
+  CHECK_EQ(reinterpret_cast<uptr>(&thr->current) - reinterpret_cast<uptr>(thr),
+           40);
+  CHECK_EQ(reinterpret_cast<uptr>(thr),
+           reinterpret_cast<uptr>(__tsan_thread_placeholder));
+  CHECK_EQ(static_cast<u32>(Shadow::kRodata), 0x40000000u);
+  // Access word: the first u32 of the thread | byte mask | read bit, the mask
+  // from the table for every size and offset.
+  const u32 fs_word = *reinterpret_cast<const u32*>(thr);
+  for (u32 lg = 0; lg < 4; lg++)
+    for (u32 off = 0; off < 8; off++) {
+      Shadow w(thr->fast_state, off, 1u << lg, kAccessRead);
+      CHECK_EQ(static_cast<u32>(w.raw()),
+               fs_word | __tsan_batch_mask_table[lg][off] | 0x40000000u);
+    }
+  // Shadow cell: a global, the stack, and addresses in the heap and the
+  // executable's ranges (the mapping is arithmetic; nothing is dereferenced).
+  static char probe_global;
+  char probe_stack;
+  const uptr probes[] = {reinterpret_cast<uptr>(&probe_global),
+                         reinterpret_cast<uptr>(&probe_stack),
+                         0x7b0000001008ull, 0x55555555a010ull};
+  for (uptr a : probes)
+    CHECK_EQ(reinterpret_cast<uptr>(MemToShadow(a)),
+             0x100000000000ull + ((a & 0xffff8ffffffffff8ull) << 1));
+#  endif
+}
+#endif
+
 }  // namespace __tsan
+
+#if !SANITIZER_GO
+// The miss entries of the inline hit test (see MemoryAccessGivenTest).
+#  define TSAN_MISS2(NAME, SIZE, TYP)                                          \
+    extern "C" SANITIZER_INTERFACE_ATTRIBUTE void NAME(void* thr, void* addr,  \
+                                                       void* shadow, __sanitizer::u32 cur) { \
+      __tsan::MemoryAccessGivenTest(static_cast<__tsan::ThreadState*>(thr),    \
+                                    (__sanitizer::uptr)__builtin_return_address(0), \
+                                    (__sanitizer::uptr)addr, SIZE, __tsan::TYP,  \
+                                    static_cast<__tsan::RawShadow*>(shadow),   \
+                                    cur);                                      \
+    }
+TSAN_MISS2(__tsan_read1_miss2, 1, kAccessRead)
+TSAN_MISS2(__tsan_read2_miss2, 2, kAccessRead)
+TSAN_MISS2(__tsan_read4_miss2, 4, kAccessRead)
+TSAN_MISS2(__tsan_read8_miss2, 8, kAccessRead)
+TSAN_MISS2(__tsan_write1_miss2, 1, kAccessWrite)
+TSAN_MISS2(__tsan_write2_miss2, 2, kAccessWrite)
+TSAN_MISS2(__tsan_write4_miss2, 4, kAccessWrite)
+TSAN_MISS2(__tsan_write8_miss2, 8, kAccessWrite)
+#  undef TSAN_MISS2
+#endif  // !SANITIZER_GO
 
 #if !SANITIZER_GO
 // Must be included in this file to make sure everything is inlined.

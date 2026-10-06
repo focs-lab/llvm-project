@@ -107,6 +107,17 @@ int ThreadCount(ThreadState *thr) {
   return (int)result;
 }
 
+#if !SANITIZER_GO
+// dynstc_rt: set for good once some thread's clock fails to reach a joiner
+// that acquires it -- a join that did not acquire (ignore_sync, a reset in
+// between), a thread finishing under ignore_sync, a detached thread
+// finishing. A later count of one then no longer means that every other
+// thread's accesses happen before the survivor's: the thread whose clock was
+// dropped may have been joined, without acquire, by one that is joined with
+// acquire.
+static atomic_uint32_t dynstc_chain_broken;
+#endif
+
 struct OnCreatedArgs {
   VectorClock *sync;
   uptr sync_epoch;
@@ -115,6 +126,11 @@ struct OnCreatedArgs {
 
 Tid ThreadCreate(ThreadState *thr, uptr pc, uptr uid, bool detached) {
   atomic_fetch_add(&__tsan_active_thread_count, 1, memory_order_seq_cst);
+#if !SANITIZER_GO
+  // The child is not running yet: the creator stops skipping before it can.
+  if (thr)
+    thr->dynstc_single = 0;
+#endif
 
   // The main thread and GCD workers don't have a parent thread.
   Tid parent = kInvalidTid;
@@ -156,6 +172,12 @@ void ThreadStart(ThreadState *thr, Tid tid, tid_t os_id,
   // NOTE: __tsan_active_thread_count is incremented in ThreadCreate.
 
   ctx->thread_registry.StartThread(tid, os_id, thread_type, thr);
+#if !SANITIZER_GO
+  // Main starts as the only thread (ThreadCreate has counted just it).
+  thr->dynstc_single =
+      tid == kMainTid && flags()->dynstc_rt &&
+      atomic_load(&__tsan_active_thread_count, memory_order_seq_cst) == 1;
+#endif
   if (!thr->ignore_sync) {
     SlotAttachAndLock(thr);
     if (thr->tctx->sync_epoch == ctx->global_epoch)
@@ -241,7 +263,17 @@ void ThreadFinish(ThreadState *thr) {
       thr->tctx->sync_epoch = ctx->global_epoch;
       IncrementEpoch(thr);
     }
+#if !SANITIZER_GO
+    else {
+      atomic_store(&dynstc_chain_broken, 1, memory_order_relaxed);
+    }
+#endif
   }
+#if !SANITIZER_GO
+  else {
+    atomic_store(&dynstc_chain_broken, 1, memory_order_relaxed);
+  }
+#endif
 #if !SANITIZER_GO
   UnmapOrDie(thr->shadow_stack, kShadowStackSize * sizeof(uptr));
 #else
@@ -339,8 +371,25 @@ void ThreadJoin(ThreadState *thr, uptr pc, Tid tid) {
   // nothing: the joined thread's accesses stay racy with ours, and dropping
   // the count skipped exactly the checks that report them (shape 36). The
   // count then stays too high, which again costs only elimination.
-  if (acquired)
-    atomic_fetch_sub(&__tsan_active_thread_count, 1, memory_order_seq_cst);
+  if (!acquired) {
+#if !SANITIZER_GO
+    atomic_store(&dynstc_chain_broken, 1, memory_order_relaxed);
+#endif
+    return;
+  }
+  UNUSED const s32 before =
+      atomic_fetch_sub(&__tsan_active_thread_count, 1, memory_order_seq_cst);
+#if !SANITIZER_GO
+  // Count 1 after a join means every created thread has been joined, along a
+  // chain of joins ending in this one, and a joined thread never runs again.
+  // Skip only if every link of that chain carried its thread's clock. A join
+  // that acquired nothing leaves the count high for good, so the count cannot
+  // reach 1 after one; dynstc_chain_broken records the same independently of
+  // the count.
+  if (before == 2 && flags()->dynstc_rt &&
+      !atomic_load(&dynstc_chain_broken, memory_order_relaxed))
+    thr->dynstc_single = 1;
+#endif
 }
 
 void ThreadContext::OnJoined(void *ptr) {
