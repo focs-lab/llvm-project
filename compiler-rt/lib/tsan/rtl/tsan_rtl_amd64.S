@@ -249,7 +249,7 @@ ASM_SIZE(ASM_SYMBOL_INTERCEPTOR(__sigsetjmp))
   movzbl (%r11,%rax), %eax
 .endif
   // the thread: `current` at byte 40 of the TLS placeholder; its fast state first
-  movq __tsan_thread_placeholder@GOTTPOFF(%rip), %r11
+  movq __tsan_thread_placeholder_local@GOTTPOFF(%rip), %r11
   movq %fs:40(%r11), %r11
   orl (%r11), %eax
 .if \isread
@@ -422,7 +422,7 @@ __tsan_batch_mask_table:
   push %r10
   CFI_ADJUST_CFA_OFFSET(8)
   CFI_REL_OFFSET(%r10, 0)
-  movq __tsan_thread_placeholder@GOTTPOFF(%rip), %r11
+  movq __tsan_thread_placeholder_local@GOTTPOFF(%rip), %r11
   movq %fs:40(%r11), %r11
   movl (%r11), %r10d
   movq %rdi, %rbx
@@ -520,7 +520,7 @@ TSAN_CHECK_BATCH __tsan_check_batch4, 4
 \name:
   CFI_STARTPROC
   _CET_ENDBR
-  movq __tsan_thread_placeholder@GOTTPOFF(%rip), %r11
+  movq __tsan_thread_placeholder_local@GOTTPOFF(%rip), %r11
   movq %fs:40(%r11), %r11
   movd (%r11), %xmm6
 .if \rd0 + \rd1 + \rd2 + \rd3

@@ -254,6 +254,8 @@ bool llvm::isNamedOutsideProgram(const GlobalValue &GV, bool CountEntry) {
   return !TsanWholeProgram || externalSymbols().contains(GV.getName());
 }
 
+bool llvm::tsanSummaryMismatchFatal() { return ClSummaryMismatchFatal; }
+
 bool llvm::openSummary(std::ifstream &In, const std::string &FileName) {
   // A summary is read only under an id the build names, and the same one it
   // was written under. The directory is relative to the working directory by

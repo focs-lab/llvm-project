@@ -40,6 +40,11 @@ __tsan_lo_obj_held_or_private
 __tsan_lo_obj_private_enable
 __tsan_lo_obj_enable
 __tsan_lo_obj_latch
+__tsan_phase_*
+__tsan_ignore_thread_begin
+__tsan_ignore_thread_end
+__tsan_disable
+__tsan_enable
 __tsan_get_current_fiber
 __tsan_create_fiber
 __tsan_destroy_fiber

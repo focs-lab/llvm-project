@@ -60,18 +60,18 @@ constexpr int kLoObjPrivateRoots = 4;
 #if !SANITIZER_GO && !SANITIZER_APPLE
 // -tsan-lo-obj-spec's fast path, defined in tsan_rtl.cpp.
 extern "C" {
-extern THREADLOCAL __sanitizer::u32 __tsan_lo_obj_any_held
-    __attribute__((tls_model("initial-exec")));
-extern THREADLOCAL __sanitizer::uptr __tsan_lo_obj_cached_owner
-    __attribute__((tls_model("initial-exec")));
-extern THREADLOCAL __sanitizer::uptr __tsan_lo_obj_cached_private
-    __attribute__((tls_model("initial-exec")));
+extern THREADLOCAL __sanitizer::u32 __tsan_lo_obj_any_held_local
+    __attribute__((tls_model("initial-exec"), visibility("hidden")));
+extern THREADLOCAL __sanitizer::uptr __tsan_lo_obj_cached_owner_local
+    __attribute__((tls_model("initial-exec"), visibility("hidden")));
+extern THREADLOCAL __sanitizer::uptr __tsan_lo_obj_cached_private_local
+    __attribute__((tls_model("initial-exec"), visibility("hidden")));
 // G-EA: the root blocks cached with a private answer ({beg, end} pairs).
 extern THREADLOCAL __sanitizer::uptr
-    __tsan_lo_obj_cached_proots[2 * kLoObjPrivateRoots]
-    __attribute__((tls_model("initial-exec")));
-extern THREADLOCAL __sanitizer::u64 __tsan_lo_obj_cached_pepoch
-    __attribute__((tls_model("initial-exec")));
+    __tsan_lo_obj_cached_proots_local[2 * kLoObjPrivateRoots]
+    __attribute__((tls_model("initial-exec"), visibility("hidden")));
+extern THREADLOCAL __sanitizer::u64 __tsan_lo_obj_cached_pepoch_local
+    __attribute__((tls_model("initial-exec"), visibility("hidden")));
 extern __sanitizer::u64 __tsan_lo_obj_private_epoch;
 }
 #endif
@@ -400,24 +400,26 @@ void set_cur_thread(ThreadState *thr);
 void cur_thread_finalize();
 inline ThreadState *cur_thread_init() { return cur_thread(); }
 #  else
-// The thread's state. Exported under a C name because compiled code reads it
-// directly: with -tsan-inline-hit-test the pass loads `current` (byte 40) and
-// the fast state from here, in the executable and in shared libraries alike.
+// The thread's state, under a C name because compiled code reads it directly:
+// with -tsan-inline-hit-test the pass loads `current` (byte 40) and the fast
+// state from here. The runtime, and compiled code in an executable, use this
+// hidden name; shared libraries use the exported alias
+// __tsan_thread_placeholder (tsan_rtl.cpp).
 extern "C" {
-__attribute__((tls_model("initial-exec")))
-extern SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL char __tsan_thread_placeholder[];
+__attribute__((tls_model("initial-exec"), visibility("hidden")))
+extern THREADLOCAL char __tsan_thread_placeholder_local[];
 }
 inline ThreadState *cur_thread() {
-  return reinterpret_cast<ThreadState *>(__tsan_thread_placeholder)->current;
+  return reinterpret_cast<ThreadState *>(__tsan_thread_placeholder_local)->current;
 }
 inline ThreadState *cur_thread_init() {
-  ThreadState *thr = reinterpret_cast<ThreadState *>(__tsan_thread_placeholder);
+  ThreadState *thr = reinterpret_cast<ThreadState *>(__tsan_thread_placeholder_local);
   if (UNLIKELY(!thr->current))
     thr->current = thr;
   return thr->current;
 }
 inline void set_cur_thread(ThreadState *thr) {
-  reinterpret_cast<ThreadState *>(__tsan_thread_placeholder)->current = thr;
+  reinterpret_cast<ThreadState *>(__tsan_thread_placeholder_local)->current = thr;
 }
 inline void cur_thread_finalize() { }
 #  endif  // SANITIZER_APPLE || SANITIZER_ANDROID

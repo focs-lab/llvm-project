@@ -496,7 +496,7 @@ void __tsan_lo_obj_latch() {
   // the one it was given at, so every thread's next private test comes here.
   __atomic_fetch_add(&__tsan_lo_obj_private_epoch, 1, __ATOMIC_RELEASE);
 #if !SANITIZER_APPLE
-  __tsan_lo_obj_cached_owner = 0;
+  __tsan_lo_obj_cached_owner_local = 0;
 #endif
 }
 
@@ -522,7 +522,7 @@ int __tsan_lo_obj_held(void *owner, uptr lock_off, int lock_is_ptr) {
   if (!m || !thr->mset.HoldsWrite(m))
     return 0;
 #if !SANITIZER_APPLE
-  __tsan_lo_obj_cached_owner = o;
+  __tsan_lo_obj_cached_owner_local = o;
 #endif
   return 1;
 }
@@ -736,9 +736,9 @@ static bool LoObjPrivateOwnedBy(ThreadState *thr, uptr owner, uptr root,
       return false;
   }
 #if !SANITIZER_APPLE
-  uptr *roots = __tsan_lo_obj_cached_proots;
-  if (owner != __tsan_lo_obj_cached_private ||
-      epoch != __tsan_lo_obj_cached_pepoch) {
+  uptr *roots = __tsan_lo_obj_cached_proots_local;
+  if (owner != __tsan_lo_obj_cached_private_local ||
+      epoch != __tsan_lo_obj_cached_pepoch_local) {
     // The cached root blocks were checked for another owner, or before a
     // free.
     for (int i = 0; i < 2 * kLoObjPrivateRoots; i++)
@@ -758,8 +758,8 @@ static bool LoObjPrivateOwnedBy(ThreadState *thr, uptr owner, uptr root,
       roots[1] = rbeg + rsize;
     }
   }
-  __tsan_lo_obj_cached_pepoch = epoch;
-  __tsan_lo_obj_cached_private = owner;
+  __tsan_lo_obj_cached_pepoch_local = epoch;
+  __tsan_lo_obj_cached_private_local = owner;
 #endif
   return true;
 }

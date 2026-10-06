@@ -71,6 +71,9 @@ std::string summaryHeader();
 /// Open a summary for reading and check its stamp; false when the file is
 /// missing or was written under a different -tsan-summary-id.
 bool openSummary(std::ifstream &In, const std::string &FileName);
+/// Whether -tsan-summary-mismatch-fatal is set: a compile that finds itself at
+/// odds with a summary fails instead of warning.
+bool tsanSummaryMismatchFatal();
 
 const std::string SingleThreadedSummaryFileName = "st_summary.txt";
 const std::string SummaryHeaderST = "--- Single-Threaded Functions ---";

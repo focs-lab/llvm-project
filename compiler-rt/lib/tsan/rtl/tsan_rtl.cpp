@@ -54,38 +54,60 @@ int (*on_finalize)(int);
 
 #if !SANITIZER_GO && !SANITIZER_APPLE
 extern "C" {
-__attribute__((tls_model("initial-exec")))
-SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL char
-    __tsan_thread_placeholder[sizeof(ThreadState)] ALIGNED(
+// The thread-locals compiled code reads are defined hidden, under a _local
+// name, and exported under their public names as aliases (below). A hidden
+// symbol resolves inside the link, so the linker turns an initial-exec access
+// to it into an immediate: the runtime's own accesses, and compiled code's in
+// an executable (-tsan-tls-hidden), need no GOT load. Exported, every access
+// to them went through the GOT, because the dynamic list exports them from
+// every executable (a dependent load at each access entry: 3 % more cycles on
+// Redis). Shared libraries reach the same storage through the public names.
+__attribute__((tls_model("initial-exec"), visibility("hidden"))) THREADLOCAL char
+    __tsan_thread_placeholder_local[sizeof(ThreadState)] ALIGNED(
         SANITIZER_CACHE_LINE_SIZE);
 // -tsan-lo-obj-spec's fast path: the size of the running thread's mutex set,
 // kept by RecordMutexLock/Unlock and MutexDestroy. The instrumentation calls
 // __tsan_lo_obj_held only when it is not zero. A stale value is safe either
 // way: zero skips the test, and the checks run; non-zero only costs the call.
-__attribute__((tls_model("initial-exec")))
-SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL u32 __tsan_lo_obj_any_held;
+__attribute__((tls_model("initial-exec"), visibility("hidden"))) THREADLOCAL u32
+    __tsan_lo_obj_any_held_local;
 // The last owner __tsan_lo_obj_held found held, 0 for none. Cleared on every
 // unlock, at the start of an ignore-sync region and at a fiber switch, so
 // while it is set the thread has released nothing since that answer: the
 // instrumentation skips the call when the owner equals it.
-__attribute__((tls_model("initial-exec")))
-SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL uptr __tsan_lo_obj_cached_owner;
+__attribute__((tls_model("initial-exec"), visibility("hidden"))) THREADLOCAL uptr
+    __tsan_lo_obj_cached_owner_local;
 // G-EA (a private directive): the last owner __tsan_lo_obj_held_or_private
 // found private (its lock pointer null). Privacy does not depend on what the
 // thread holds, so unlocks leave it; a free of the owner and a fiber switch
 // clear it, and the instrumentation reads the owner's lock pointer again
 // before it trusts a match.
-__attribute__((tls_model("initial-exec")))
-SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL uptr __tsan_lo_obj_cached_private;
+__attribute__((tls_model("initial-exec"), visibility("hidden"))) THREADLOCAL uptr
+    __tsan_lo_obj_cached_private_local;
 // With it: up to kLoObjPrivateRoots root blocks, as {beg, end} pairs, that
 // answers for this owner were given for (a root that is the owner itself needs
 // none; an empty pair is {0, 0}), and the global epoch at the time. One cache
 // line, which the fast path compares whole.
-__attribute__((tls_model("initial-exec"), aligned(64)))
-SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL uptr
-    __tsan_lo_obj_cached_proots[2 * kLoObjPrivateRoots];
-__attribute__((tls_model("initial-exec")))
-SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL u64 __tsan_lo_obj_cached_pepoch;
+__attribute__((tls_model("initial-exec"), aligned(64), visibility("hidden")))
+THREADLOCAL uptr __tsan_lo_obj_cached_proots_local[2 * kLoObjPrivateRoots];
+__attribute__((tls_model("initial-exec"), visibility("hidden"))) THREADLOCAL u64
+    __tsan_lo_obj_cached_pepoch_local;
+// The public names (tsan.syms.extra), for compiled code in shared libraries.
+SANITIZER_INTERFACE_ATTRIBUTE extern THREADLOCAL char
+    __tsan_thread_placeholder[sizeof(ThreadState)]
+    __attribute__((alias("__tsan_thread_placeholder_local")));
+SANITIZER_INTERFACE_ATTRIBUTE extern THREADLOCAL u32 __tsan_lo_obj_any_held
+    __attribute__((alias("__tsan_lo_obj_any_held_local")));
+SANITIZER_INTERFACE_ATTRIBUTE extern THREADLOCAL uptr __tsan_lo_obj_cached_owner
+    __attribute__((alias("__tsan_lo_obj_cached_owner_local")));
+SANITIZER_INTERFACE_ATTRIBUTE extern THREADLOCAL uptr
+    __tsan_lo_obj_cached_private
+    __attribute__((alias("__tsan_lo_obj_cached_private_local")));
+SANITIZER_INTERFACE_ATTRIBUTE extern THREADLOCAL uptr
+    __tsan_lo_obj_cached_proots[2 * kLoObjPrivateRoots]
+    __attribute__((alias("__tsan_lo_obj_cached_proots_local")));
+SANITIZER_INTERFACE_ATTRIBUTE extern THREADLOCAL u64 __tsan_lo_obj_cached_pepoch
+    __attribute__((alias("__tsan_lo_obj_cached_pepoch_local")));
 // G-EA: bumped whenever any thread frees a block of a size that some private
 // answer was given for (an owner's or a root's), so that no thread's cached
 // private answer outlives the block it was given for.
@@ -797,7 +819,7 @@ void Initialize(ThreadState *thr) {
 #if !SANITIZER_GO && !SANITIZER_APPLE
   // EA's interceptor toggle (ThreadSanitizer.cpp, disableInterceptorForInstr)
   // adds 1 to the int at byte 8 of the running state, which it finds at byte
-  // 40 of __tsan_thread_placeholder (ThreadState::current).
+  // 40 of __tsan_thread_placeholder_local (ThreadState::current).
   CHECK_EQ(reinterpret_cast<uptr>(&thr->ignore_interceptors) -
                reinterpret_cast<uptr>(thr),
            8);
@@ -1245,7 +1267,7 @@ void ThreadIgnoreSyncBegin(ThreadState *thr, uptr pc) {
   DPrintf("#%d: ThreadIgnoreSyncBegin\n", thr->tid);
   thr->ignore_sync++;
 #if !SANITIZER_GO && !SANITIZER_APPLE
-  __tsan_lo_obj_cached_owner = 0;
+  __tsan_lo_obj_cached_owner_local = 0;
 #endif
   CHECK_GT(thr->ignore_sync, 0);
 #if !SANITIZER_GO

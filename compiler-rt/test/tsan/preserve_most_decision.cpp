@@ -34,7 +34,7 @@ using namespace __tsan;
 // the fast state as the first word of the thread it points to.
 extern "C" {
 __attribute__((tls_model("initial-exec"), aligned(64))) __thread char
-    __tsan_thread_placeholder[128];
+    __tsan_thread_placeholder_local[128];
 }
 
 static struct {
@@ -194,7 +194,7 @@ int main(int argc, char **argv) {
     perror("mmap shadow");
     return 1;
   }
-  char *const thr = __tsan_thread_placeholder;
+  char *const thr = __tsan_thread_placeholder_local;
   memcpy(thr + 40, &thr, sizeof(thr)); // current: the placeholder itself
 
   long hits = 0, misses = 0, wrong = 0, ref_disagree = 0, cell_changed = 0;

@@ -1112,7 +1112,7 @@ TSAN_INTERCEPTOR(void, pthread_exit, void *retval) {
   {
     SCOPED_INTERCEPTOR_RAW(pthread_exit, retval);
 #if !SANITIZER_APPLE && !SANITIZER_ANDROID
-    CHECK_EQ(thr, &__tsan_thread_placeholder);
+    CHECK_EQ(thr, &__tsan_thread_placeholder_local);
 #endif
   }
   REAL(pthread_exit)(retval);
@@ -2144,7 +2144,7 @@ static void CallUserSignalHandler(ThreadState *thr, bool sync, bool acquire,
     // -tsan-lo-obj-spec: an answer the handler cached does not hold inside an
     // ignore-sync region (tsan_rtl.cpp).
     if (ignore_sync)
-      __tsan_lo_obj_cached_owner = 0;
+      __tsan_lo_obj_cached_owner_local = 0;
 #endif
     thr->in_symbolizer = in_symbolizer;
   }

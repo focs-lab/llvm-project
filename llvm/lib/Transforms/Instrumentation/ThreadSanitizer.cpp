@@ -26,6 +26,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/EscapeAnalysis.h"
 #include "llvm/Analysis/LockOwnership.h"
@@ -43,6 +44,7 @@
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DebugProgramInstruction.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
@@ -84,6 +86,8 @@
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 
+#include <map>
+#include <set>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
@@ -477,6 +481,13 @@ static cl::opt<unsigned> ClInlineFuncExitMax(
     cl::desc("With -tsan-inline-func-entry-exit, a function with more exits "
              "than this keeps the call at its exits (its entry is inlined)"),
     cl::Hidden);
+static cl::opt<bool> ClTlsHidden(
+    "tsan-tls-hidden", cl::init(true),
+    cl::desc("In a module built for an executable (PIE), reach the runtime's "
+             "thread-locals through their hidden names, which resolve inside "
+             "the link and need no GOT load; turn off when the runtime is a "
+             "shared library (-shared-libsan)"),
+    cl::Hidden);
 static cl::opt<bool> ClInlineHitTest(
     "tsan-inline-hit-test", cl::init(false),
     cl::desc("Emit the runtime's fast-path hit test inline for plain aligned "
@@ -553,6 +564,25 @@ static cl::opt<bool> ClPhaseGuardStrict(
     cl::desc("Phase guard: make a failed check a compile error instead of a "
              "warning and a run-time latch"),
     cl::Hidden);
+static cl::opt<bool> ClPhaseConfigTableProof(
+    "tsan-phase-config-table-proof", cl::init(false),
+    cl::desc("Phase guard: a config table's module refuses the table unless "
+             "the whole-program record says the table's entries and copies are "
+             "read only by the table's own unit (tsan-phase-summary's proof), "
+             "instead of resting on that as a premise"),
+    cl::Hidden);
+static cl::opt<std::string> ClPhaseProgramDigest(
+    "tsan-phase-program-digest", cl::init(""),
+    cl::desc("Phase guard: the digest of the linked program this build is "
+             "(tsan-phase-print-program-digest over its linked IR); a config "
+             "table's proof is used only when the record names that program. "
+             "Required by -tsan-phase-config-table-proof"),
+    cl::Hidden);
+static cl::opt<bool> ClPhasePrintProgramDigest(
+    "tsan-phase-print-program-digest", cl::init(false),
+    cl::desc("tsan-phase-summary: print the linked program's digest (the value "
+             "for -tsan-phase-program-digest) and write nothing"),
+    cl::Hidden);
 static cl::opt<std::string> ClInlineHotList(
     "tsan-inline-hot-list", cl::init(""),
     cl::desc("Profile-guided placement: with -tsan-inline-hit-test, emit the "
@@ -585,6 +615,88 @@ static cl::opt<std::string> ClEvConfSpec(
              "whose address comes only from such a field is checked only while "
              "the guard fails; see the spec format at parseEvConfSpec"),
     cl::Hidden);
+// EVCONF-RANGES (4 Oct 2026): the spec's confinement applied to memory
+// intrinsics. A memset, memcpy or memmove whose destination is an object the
+// spec confines to its owner's event loop is checked only while the guard says
+// a hand-off path may be active, like a covered plain access; otherwise the
+// intrinsic runs with the interceptors toggled off (EA's toggle), so neither
+// the pass nor the libc interceptor checks it. Constant lengths only, inside
+// the object a GEP's type names (audit A46). A source that the spec does not
+// cover keeps its read range. The argument: libevent-confinement.md, "Ranges
+// on response objects".
+static cl::opt<bool> ClEvConfRanges(
+    "tsan-evconf-ranges", cl::init(false),
+    cl::desc("With -tsan-evconf-spec, also guard memory intrinsics whose "
+             "destination is a confined object"),
+    cl::Hidden);
+// EVCONF v5 (5 Oct 2026; libevent-confinement.md, "EVCONF v5"). IN-BOUNDS (no
+// access leaves the object its pointer was derived from) keeps a range through
+// a covered pointer inside the allocation the covered field points into, which
+// the claim covers whole: any length then qualifies, not only a constant one
+// inside the object a GEP's type names (A46 M2).
+static cl::opt<bool> ClEvConfRangesInBounds(
+    "tsan-evconf-ranges-in-bounds", cl::init(false),
+    cl::desc("With -tsan-evconf-ranges, guard a covered half of a memory "
+             "intrinsic of any length (IN-BOUNDS)"),
+    cl::Hidden);
+// EVCONF-INTERCEPT: the C library's memchr and strlen on a covered pointer,
+// and bcmp and memcmp with a covered side, run with the interceptors toggled
+// off while the guard holds; an uncovered side is checked explicitly.
+static cl::opt<bool> ClEvConfIntercept(
+    "tsan-evconf-intercept", cl::init(false),
+    cl::desc("With -tsan-evconf-spec, also guard the C library's memchr, "
+             "strlen, bcmp and memcmp on covered memory"),
+    cl::Hidden);
+// EVCONF-FIELDS: the spec's owner-reads fields are loaded unchecked while the
+// guard holds, outside the foreign readers and the functions they reach; every
+// write to them stays checked.
+static cl::opt<bool> ClEvConfFields(
+    "tsan-evconf-fields", cl::init(false),
+    cl::desc("With -tsan-evconf-spec, guard the loads of the spec's "
+             "owner-reads fields outside its foreign readers"),
+    cl::Hidden);
+static bool evconfFieldsOn();
+static cl::opt<std::string> ClEvConfFieldsReport(
+    "tsan-evconf-fields-report", cl::init(""),
+    cl::desc("Under -tsan-whole-program with -tsan-evconf-fields, write the "
+             "foreign set, the writers of the owner-reads structs' fields and "
+             "where their pointers are stored, loaded and passed, to this file"),
+    cl::Hidden);
+// EVCONF-ARGS (4 Oct 2026): the spec's confinement carried into a callee's
+// pointer argument. A covered-arg directive names a function and one of its
+// arguments. The unit that defines the function gets a clone in which that
+// argument is covered, and a call that passes a covered pointer there calls
+// the clone instead when its callee is the function: decided at run time for
+// an indirect call, and for a unit that does not define the function, by
+// whether the clone was linked in. The argument: libevent-confinement.md,
+// "EVCONF-ARGS".
+static cl::opt<bool> ClEvConfArgs(
+    "tsan-evconf-args", cl::init(false),
+    cl::desc("With -tsan-evconf-spec, give each covered-arg function a clone "
+             "in which that argument is covered, and call the clone where the "
+             "argument passed is covered"),
+    cl::Hidden);
+static cl::opt<bool> ClEvConfArgsUnsoundEntry(
+    "tsan-evconf-args-unsound-entry", cl::init(false),
+    cl::desc("Negative-test control only, UNSOUND: read a covered-arg clone's "
+             "guard once at its entry even when the clone may set the latch"),
+    cl::Hidden);
+// Audit A54 L7: the unsound entry-guard control is refused unless this is given
+// too, so that neither can reach a build by a stray flag; gates grep timed
+// flags for both.
+static cl::opt<bool> ClAllowUnsoundControls(
+    "tsan-allow-unsound-controls", cl::init(false),
+    cl::desc("Negative tests only: allow -tsan-evconf-args-unsound-entry"),
+    cl::Hidden);
+// Called by the module pass and by the function pass (A54b I1): a
+// function-only run over IR that already holds a clone must refuse it too.
+static void refuseUnallowedUnsoundControls() {
+  if (ClEvConfArgsUnsoundEntry && !ClAllowUnsoundControls)
+    report_fatal_error("-tsan-evconf-args-unsound-entry is an unsound "
+                       "negative-test control; it needs "
+                       "-tsan-allow-unsound-controls",
+                       /*gen_crash_diag=*/false);
+}
 static cl::opt<bool> ClBatchChecks(
     "tsan-batch-checks", cl::init(false),
     cl::desc("Check a call-free run of plain accesses in one basic block with "
@@ -783,6 +895,11 @@ STATISTIC(NumMergedNotInlined,
           "would take, kept as calls");
 STATISTIC(NumGuardedByThreadCount,
           "Number of accesses guarded by the active-thread-count check");
+STATISTIC(NumEvConfRanges, "Memory intrinsics guarded by event-loop confinement");
+STATISTIC(NumEvConfIntercepted,
+          "C library calls guarded by event-loop confinement");
+STATISTIC(NumEvConfOwnerReads,
+          "Loads of owner-reads fields guarded by event-loop confinement");
 STATISTIC(NumEvConfGuarded,
           "Number of accesses checked only while the event-loop confinement "
           "guard fails (-tsan-evconf-spec)");
@@ -790,6 +907,10 @@ STATISTIC(NumEvConfHoisted,
           "Number of those whose guard is read in a call-free loop's preheader");
 STATISTIC(NumEvConfLatches, "Number of lend-function entries that set the "
                             "event-loop confinement latch");
+STATISTIC(NumEvConfArgClones,
+          "Number of covered-arg clones made (-tsan-evconf-args)");
+STATISTIC(NumEvConfArgCalls,
+          "Number of calls that may call a covered-arg clone");
 STATISTIC(NumBatches, "Number of batch calls (-tsan-batch-checks)");
 STATISTIC(NumBatchedChecks, "Number of accesses checked by a batch call");
 STATISTIC(NumBatchExcludedMerged,
@@ -2489,12 +2610,32 @@ private:
   bool instrumentLoadOrStore(const InstructionInfo &II, const DataLayout &DL);
   bool instrumentAtomic(Instruction *I, const DataLayout &DL);
   void disableInterceptorForInstr(Instruction *I, InstrumentationIRBuilder &IRB);
+  /// -tsan-evconf-ranges: guard memory intrinsic \p I, whose destination is
+  /// \p Dst (and source \p Src, or null for a memset), by event-loop
+  /// confinement. True when it did, having replaced \p I.
+  bool evconfGuardRange(Instruction *I, Value *Dst, Value *Src,
+                        InstrumentationIRBuilder &IRB);
+  /// -tsan-evconf-intercept: guard call \p CI to the C library's memchr,
+  /// strlen, bcmp or memcmp by event-loop confinement. True when it did,
+  /// having replaced \p CI.
+  bool evconfGuardCall(CallInst *CI, const TargetLibraryInfo &TLI);
   bool instrumentInterceptedCalls(
       CallInst *CI, const TargetLibraryInfo &TLI,
       EscapeAnalysisGlobalInfo *EAIGlobal);
   bool
   instrumentMemIntrinsic(Instruction *I, const TargetLibraryInfo &TLI,
                          EscapeAnalysisGlobalInfo *EAIGlobal);
+  /// Whether EA lets memory intrinsic \p I run with the interceptors toggled
+  /// off: the program leaves the libc function to libc and no pointer
+  /// argument has escaped.
+  bool memIntrinsicToggleOK(Instruction *I, const TargetLibraryInfo &TLI,
+                            EscapeAnalysisGlobalInfo *EAIGlobal);
+  /// memIntrinsicToggleOK for each of the function's intrinsics, taken before
+  /// any is instrumented: -tsan-evconf-ranges splits blocks, and EA keeps its
+  /// per-block states for the original blocks only (audit A46b DL2).
+  DenseMap<const Instruction *, bool> MemIntrinToggle;
+  /// The calls EA's interceptor toggle took in the current function.
+  SmallPtrSet<const CallInst *, 8> EAToggledCalls;
   void chooseInstructionsToInstrument(
       SmallVectorImpl<Instruction *> &Local,
       SmallVectorImpl<InstructionInfo> &All, const TargetLibraryInfo &TLI,
@@ -2796,6 +2937,8 @@ private:
   FunctionCallee MemmoveFn, MemcpyFn, MemsetFn;
   FunctionCallee MemmoveNoSrcFn, MemcpyNoSrcFn;
   FunctionCallee TsanReadRangeAll, TsanWriteRangeAll;
+  /// -tsan-evconf-ranges: a covered copy's source, when it is not covered.
+  FunctionCallee TsanReadRange;
   // -tsan-de-merge's checks, by log2 of the run's size (1-3).
   FunctionCallee TsanReadMerged[kNumberOfAccessSizes];
   FunctionCallee TsanWriteMerged[kNumberOfAccessSizes];
@@ -2940,6 +3083,93 @@ phaseConfigField(Module &M, const PhaseSpec &Spec, StringRef Table) {
   if (!L.G)
     return std::nullopt;
   return std::make_pair(L.Offset, L.Stride);
+}
+
+/// The source file a function or global was compiled in, by its debug info
+/// (null without any). On the linked program it tells the units apart:
+/// nothing is inlined across units before the link, and a file node is its
+/// directory, name and checksum, so two files of one name differ (A57 L2).
+static const DIFile *phaseUnitOf(const Function &F) {
+  if (const DISubprogram *SP = F.getSubprogram())
+    return SP->getFile();
+  return nullptr;
+}
+static const DIFile *phaseUnitOf(const GlobalVariable &G) {
+  SmallVector<DIGlobalVariableExpression *, 1> GVEs;
+  G.getDebugInfo(GVEs);
+  return GVEs.empty() ? nullptr : GVEs[0]->getVariable()->getFile();
+}
+/// A unit's name in messages.
+static StringRef phaseUnitName(const DIFile *U) {
+  return U ? sys::path::filename(U->getFilename()) : StringRef("no debug info");
+}
+/// The directory a unit's source is in.
+static std::string phaseUnitDir(const DIFile *U) {
+  SmallString<128> P(U->getFilename());
+  if (!sys::path::is_absolute(P)) {
+    P = U->getDirectory();
+    sys::path::append(P, U->getFilename());
+  }
+  return sys::path::parent_path(P).str();
+}
+/// A unit's source checksum ("" without one).
+static StringRef phaseUnitSum(const DIFile *U) {
+  return U && U->getChecksum() ? U->getChecksum()->Value : StringRef();
+}
+/// The linked program's sources and how they were compiled: a digest of every
+/// source file its debug info names (headers included) by name and checksum,
+/// and of every compile unit's producer and recorded flags, so a record names
+/// the program it was proved on (A57 L3, A57c L3b).
+static std::string phaseProgramSum(const Module &M) {
+  DebugInfoFinder DIF;
+  DIF.processModule(M);
+  std::set<std::string> Items;
+  auto File = [&](const DIFile *F) {
+    if (F)
+      Items.insert(("file " + sys::path::filename(F->getFilename()) + " " +
+                    phaseUnitSum(F))
+                       .str());
+  };
+  for (const DICompileUnit *CU : DIF.compile_units()) {
+    File(CU->getFile());
+    Items.insert(("unit " + sys::path::filename(CU->getFilename()) + " " +
+                  CU->getProducer() + " " + CU->getFlags())
+                     .str());
+  }
+  for (const DISubprogram *SP : DIF.subprograms())
+    File(SP->getFile());
+  for (const DIGlobalVariableExpression *GVE : DIF.global_variables())
+    File(GVE->getVariable()->getFile());
+  for (const DIType *T : DIF.types())
+    File(T->getFile());
+  for (const DIScope *Sc : DIF.scopes())
+    File(Sc->getFile());
+  std::string All;
+  for (const std::string &I : Items)
+    All += I + "\n";
+  return utohexstr(xxh3_64bits(All));
+}
+
+/// The whole-program record's line for a config table the CFG-TABLE check
+/// proved: the table, a digest of the spec's field and the layout the proof
+/// used, so a record written for another spec or layout proves nothing; the
+/// checksum of the table's source, which the table's own compile must match,
+/// so the record proves only that source's table (A57 L2); and the program's
+/// digest (phaseProgramSum), reported where the record is used (A57 L3).
+/// The proof's version, in the digest: raised with every change to what
+/// phaseProveConfigTable checks, so a record from older code proves nothing
+/// (A57b L3). The code before it: 1 1ecdb893a521, 2 77c73e9c8698, 3
+/// 35e636e6b1d3, 4 f26257f8b4b6.
+static constexpr unsigned PhaseConfigProofVersion = 5;
+static std::string phaseConfigProofLine(StringRef Table, StringRef Field,
+                                        uint64_t D, uint64_t S,
+                                        StringRef UnitSum, StringRef ProgSum) {
+  return ("config-table " + Table + " proved " +
+          utohexstr(xxh3_64bits((Table + " " + Field + " " + Twine(D) + " " +
+                                 Twine(S) + " v" + Twine(PhaseConfigProofVersion))
+                                    .str())) +
+          " unit " + UnitSum + " program " + ProgSum)
+      .str();
 }
 
 /// Whether every use of the constant C, which holds the address at byte Pos
@@ -3530,6 +3760,60 @@ void phaseCheckConfigTable(Module &M, const PhaseSpec &Spec,
                                   (Why.empty() ? "no field " + Field.str() : Why));
       D = L.Offset;
       S = L.Stride;
+    }
+    // CFG-TABLE (no other unit reads entries or copies, or gets a member
+    // pointer): proved by the whole-program record, or a premise. Under
+    // -tsan-phase-config-table-proof only the record will do.
+    // The record's line must name this table's own source by its checksum
+    // (A57 L2), so a definition without one cannot be matched.
+    {
+      bool Proved = false;
+      std::string Program;
+      const StringRef Own = phaseUnitSum(phaseUnitOf(*G));
+      std::ifstream In;
+      if (!Own.empty() && TsanUseAnalysisSummaries && !TsanWholeProgram &&
+          openSummary(In, PhaseSummaryFileName)) {
+        const std::string Want =
+            phaseConfigProofLine(E.getKey(), Field, D, S, Own, "");
+        for (std::string Line; std::getline(In, Line);)
+          if (StringRef(Line).starts_with(Want)) {
+            Proved = true;
+            Program = Line.substr(Want.size());
+          }
+      }
+      // The record must name the program this build is (A57c L3b).
+      if (ClPhaseConfigTableProof && ClPhaseProgramDigest.empty())
+        report_fatal_error("tsan phase guard: -tsan-phase-config-table-proof "
+                           "needs -tsan-phase-program-digest",
+                           /*gen_crash_diag=*/false);
+      // The digest, or "@file" holding it (as printed).
+      std::string Expected = ClPhaseProgramDigest;
+      if (StringRef(Expected).starts_with("@")) {
+        std::ifstream DF(Expected.substr(1));
+        Expected.clear();
+        if (!(DF >> Expected))
+          report_fatal_error("tsan phase guard: cannot read the program digest "
+                             "from " + Twine(ClPhaseProgramDigest.getValue()),
+                             /*gen_crash_diag=*/false);
+      }
+      const bool OtherProgram = Proved && !Expected.empty() && Program != Expected;
+      Proved &= !OtherProgram;
+      const char *Missing =
+          Own.empty()    ? "its definition has no source checksum to match the "
+                           "whole-program record"
+          : OtherProgram ? "the whole-program record is for another program"
+                         : "no line for it and this source in the whole-program "
+                           "record";
+      if (!Proved && ClPhaseConfigTableProof)
+        return phaseRefuse(M, "config-table " + E.getKey() +
+                                  " is not proved over the whole program (" +
+                                  Missing + ")");
+      errs() << "remark: tsan phase guard: config-table " << E.getKey() << ": "
+             << (Proved ? "read only by its own unit (proved over the whole "
+                          "program, sources " +
+                              Program + ")"
+                        : "rests on CFG-TABLE (" + std::string(Missing) + ")")
+             << "\n";
     }
     // Whether an address is the field of some entry: through GEPs, the
     // constant offset from the base is the field's, modulo whole entries, and
@@ -4329,6 +4613,7 @@ static bool tryPeelLoops(Function &F, LoopInfo *LI, ScalarEvolution *SE,
 
 PreservedAnalyses ThreadSanitizerPass::run(Function &F,
                                            FunctionAnalysisManager &FAM) {
+  refuseUnallowedUnsoundControls();
   ThreadSanitizer TSan;
   // The per-function (local) escape analysis, when asked for, joins the
   // module-level analyses in the one call below. A separate first call that
@@ -4399,11 +4684,14 @@ SyncFreeInfo SyncFreeAnalysis::run(Module &M, ModuleAnalysisManager &MAM) {
 }
 
 static bool versionLoObjFunctions(Module &M, ModuleAnalysisManager &MAM);
+static bool insertEvConfArgs(Module &M);
+static bool checkEvConfSummaryCalls(Module &M);
 static bool insertLoObjLatches(Module &M);
 static bool prepareLoObjParamRoots(Module &M);
 
 PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
                                                  ModuleAnalysisManager &MAM) {
+  refuseUnallowedUnsoundControls();
   ////
   // First try to peel loops (before any analysis)
   // Try to peel loops to allow domination-based optimization
@@ -4452,6 +4740,12 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
       versionLoObjFunctions(M, MAM))
     MAM.invalidate(M, PreservedAnalyses::none());
   if (!ClLoObjSpec.empty() && prepareLoObjParamRoots(M))
+    MAM.invalidate(M, PreservedAnalyses::none());
+  // EVCONF-ARGS' clones and calls, before any analysis sees the functions, so
+  // that both are analysed and instrumented as any code is.
+  if (ClEvConfArgs && !ClEvConfSpec.empty() && insertEvConfArgs(M))
+    MAM.invalidate(M, PreservedAnalyses::none());
+  if (!ClEvConfSpec.empty() && checkEvConfSummaryCalls(M))
     MAM.invalidate(M, PreservedAnalyses::none());
 
   LLVM_DEBUG({
@@ -4738,6 +5032,11 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
         M.getOrInsertFunction("__tsan_memcpy_nosrc", Attr, IRB.getPtrTy(),
                               IRB.getPtrTy(), IRB.getPtrTy(), IntptrTy);
   }
+  // Declared only with the flag, so that every other module stays as it was.
+  if ((ClEvConfRanges || ClEvConfIntercept) && !ClEvConfSpec.empty())
+    TsanReadRange = M.getOrInsertFunction("__tsan_read_range", Attr,
+                                          IRB.getVoidTy(), IRB.getPtrTy(),
+                                          IntptrTy);
   // Declared only when they can be used, so that without the flag, or
   // without dominance-based elimination, every module stays as it was.
   if (ClDELoopRanges &&
@@ -7219,6 +7518,14 @@ static void unifyReturns(Function &F) {
 //   guard-null <global>       check while this pointer is non-null
 //   latch <function>          a lend function: its entry sets the latch, and
 //                             accesses are checked once it is set
+//   checked-field <offset>    a pointer field of the named struct above that
+//                             is covered only where the whole-program pass
+//                             found every store to it storing NULL or a
+//                             covered pointer, into stack objects nothing else
+//                             writes (A50 M2); the summary carries the verdict
+//   covered-arg <function> <n>  with -tsan-evconf-args: a function whose
+//                             argument n is covered in a clone that the calls
+//                             passing a covered pointer there call instead
 // ---------------------------------------------------------------------------
 namespace {
 struct EvConfSpec {
@@ -7228,6 +7535,8 @@ struct EvConfSpec {
     SmallVector<uint64_t, 0> Shape; // an anonymous struct's member offsets
     SmallVector<std::string, 0> Types; // and their TBAA type names
     SmallVector<uint64_t, 4> Fields;
+    SmallVector<uint64_t, 2> Checked; // checked-field: verified, see A50 M2
+    SmallVector<uint64_t, 8> OwnerReads; // owner-reads: the field's loads only
   };
   SmallVector<StructFields, 4> Structs;
   SmallVector<std::string, 2> PtrIntoArg0;
@@ -7235,6 +7544,17 @@ struct EvConfSpec {
   SmallVector<ZeroTerm, 2> Zero;
   SmallVector<std::string, 2> Null;
   SmallVector<std::string, 4> Latch;
+  struct CoveredArg { std::string Fn; unsigned ArgNo; };
+  SmallVector<CoveredArg, 2> CoveredArgs;
+  /// EVCONF-FIELDS: the functions that read fields of an object their thread
+  /// does not own; their loads, and those of every function they reach, stay
+  /// checked.
+  SmallVector<std::string, 4> ForeignReaders;
+  /// EVCONF-FIELDS: external functions the target library does not know that
+  /// call no function of the program (the library's contract, A2-LIB); a
+  /// foreign reader's call to any other unknown external may call back every
+  /// address-taken function.
+  SmallVector<std::string, 8> CallbackFree;
 };
 } // namespace
 
@@ -7276,6 +7596,10 @@ static const EvConfSpec &evconfSpec() {
     } else if (W[0] == "field" && W.size() == 2 && !W[1].getAsInteger(10, N) &&
                !Spec.Structs.empty())
       Spec.Structs.back().Fields.push_back(N);
+    else if (W[0] == "checked-field" && W.size() == 2 &&
+             !W[1].getAsInteger(10, N) && !Spec.Structs.empty() &&
+             !Spec.Structs.back().Name.empty())
+      Spec.Structs.back().Checked.push_back(N);
     else if (W[0] == "ptr-into-arg0" && W.size() == 2)
       Spec.PtrIntoArg0.push_back(W[1].str());
     else if (W[0] == "guard-zero" && W.size() == 4 &&
@@ -7286,6 +7610,17 @@ static const EvConfSpec &evconfSpec() {
       Spec.Null.push_back(W[1].str());
     else if (W[0] == "latch" && W.size() == 2)
       Spec.Latch.push_back(W[1].str());
+    else if (W[0] == "owner-reads" && W.size() == 2 &&
+             !W[1].getAsInteger(10, N) && !Spec.Structs.empty())
+      Spec.Structs.back().OwnerReads.push_back(N);
+    else if (W[0] == "foreign-reader" && W.size() == 2)
+      Spec.ForeignReaders.push_back(W[1].str());
+    else if (W[0] == "callback-free" && W.size() == 2)
+      Spec.CallbackFree.push_back(W[1].str());
+    else if (W[0] == "covered-arg" && W.size() == 3 &&
+             !W[2].getAsInteger(10, N) && N < 64 &&
+             !W[1].contains(".evconf"))
+      Spec.CoveredArgs.push_back({W[1].str(), unsigned(N)});
     else
       Bad();
   }
@@ -7294,7 +7629,7 @@ static const EvConfSpec &evconfSpec() {
   // members.
   Spec.Valid = !Spec.Structs.empty() && !Spec.Latch.empty() &&
                llvm::all_of(Spec.Structs, [](const auto &St) {
-                 return !St.Fields.empty() &&
+                 return (!St.Fields.empty() || !St.Checked.empty()) &&
                         (!St.Name.empty() || !St.Shape.empty());
                });
   if (!Spec.Valid)
@@ -7415,8 +7750,15 @@ static std::string evconfFileChecksum(const Function &F) {
 }
 
 static constexpr const char *EvConfSummaryFileName = "evconf_summary.txt";
+// EVCONF-FIELDS: "evconf-foreign-set <n>", then one "evconf-foreign <name>" per
+// member of the foreign set; without the first line a unit skips no load.
+static const std::string EvConfForeignSetPrefix = "evconf-foreign-set ";
+static const std::string EvConfForeignPrefix = "evconf-foreign ";
 // The first line after the summary header (openSummary skips every '#' line).
 static const std::string EvConfSpecPrefix = "evconf-spec ";
+// A checked field the whole-program pass verified: "<struct> <offset>", then
+// the counts the build's gate pins (A50 M2).
+static const std::string EvConfFieldPrefix = "evconf-field ";
 
 /// Whether the struct-path base type node \p Base is \p St: by name, or for
 /// an anonymous struct by the exact list of its members' offsets and type
@@ -7441,24 +7783,81 @@ static bool evconfBaseIs(const MDNode *Base, StringRef Name,
   return true;
 }
 
+/// The checked fields taken as covered for the module whose info was computed
+/// last, as (index of the struct in the spec, offset): verified on the whole
+/// program, or verified there according to the summary (A50 M2).
+static DenseSet<std::pair<unsigned, uint64_t>> EvConfVerified;
+
+/// The struct-path TBAA tag of \p I: its base type node, that type's name and
+/// the offset.
+static bool evconfTag(const Instruction &I, const MDNode *&Base,
+                      StringRef &Name, uint64_t &Off) {
+  const MDNode *Tag = I.getMetadata(LLVMContext::MD_tbaa);
+  if (!Tag || Tag->getNumOperands() < 3 || !isa<MDNode>(Tag->getOperand(0)))
+    return false;
+  Base = cast<MDNode>(Tag->getOperand(0));
+  const auto *N =
+      Base->getNumOperands() ? dyn_cast<MDString>(Base->getOperand(0)) : nullptr;
+  const auto *O = mdconst::dyn_extract<ConstantInt>(Tag->getOperand(2));
+  if (!N || !O)
+    return false;
+  Name = N->getString();
+  Off = O->getZExtValue();
+  return true;
+}
+
 /// A load of an owner-memory field: its TBAA struct-path tag names one of the
-/// spec's structs as the base type, at one of that struct's offsets.
+/// spec's structs as the base type, at one of that struct's field offsets, or
+/// at a checked field verified for this program.
 static bool isEvConfFieldLoad(const LoadInst *LI, const EvConfSpec &S) {
   if (!LI->getType()->isPointerTy())
     return false;
-  const MDNode *Tag = LI->getMetadata(LLVMContext::MD_tbaa);
-  if (!Tag || Tag->getNumOperands() < 3 || !isa<MDNode>(Tag->getOperand(0)))
+  const MDNode *Base;
+  StringRef Name;
+  uint64_t Off;
+  if (!evconfTag(*LI, Base, Name, Off))
     return false;
-  const auto *Base = cast<MDNode>(Tag->getOperand(0));
-  const auto *Name =
-      Base->getNumOperands() ? dyn_cast<MDString>(Base->getOperand(0)) : nullptr;
-  const auto *Off = mdconst::dyn_extract<ConstantInt>(Tag->getOperand(2));
-  if (!Name || !Off)
-    return false;
-  for (const EvConfSpec::StructFields &St : S.Structs)
-    if (evconfBaseIs(Base, Name->getString(), St) &&
-        llvm::is_contained(St.Fields, Off->getZExtValue()))
+  for (unsigned I = 0, E = S.Structs.size(); I != E; ++I) {
+    const EvConfSpec::StructFields &St = S.Structs[I];
+    if (evconfBaseIs(Base, Name, St) &&
+        (llvm::is_contained(St.Fields, Off) ||
+         (llvm::is_contained(St.Checked, Off) &&
+          EvConfVerified.contains({I, Off}))))
       return true;
+  }
+  return false;
+}
+
+static constexpr const char *EvConfCloneAttr = "tsan-evconf-clone";
+
+/// The clone's name carries the argument and the spec's digest (A50 L3): a unit
+/// built under another spec, whose guard may have other terms, finds no clone
+/// of that name, and its call stays as it was.
+static std::string evconfCloneName(StringRef Fn, unsigned ArgNo) {
+  static const std::string Digest = evconfSpecDigest();
+  return (Fn + ".evconf" + Twine(ArgNo) + "." + Digest).str();
+}
+
+/// The covered argument of a covered-arg clone (-tsan-evconf-args), or null
+/// for any other function.
+static const Argument *evconfCloneArg(const Function &F) {
+  const Attribute A = F.getFnAttribute(EvConfCloneAttr);
+  unsigned N;
+  if (!A.isStringAttribute() || A.getValueAsString().getAsInteger(10, N) ||
+      N >= F.arg_size())
+    return nullptr;
+  return F.getArg(N);
+}
+
+/// Whether \p I may set the latch: a call (other than an intrinsic without side
+/// effects), or a latch store inlined from a lend function's body (A35b).
+static bool evconfMayLend(const Instruction &I) {
+  if (isEvConfLatchStore(I))
+    return true;
+  if (const auto *CB = dyn_cast<CallBase>(&I))
+    return !isa<IntrinsicInst>(CB) ||
+           (CB->mayHaveSideEffects() && !isa<DbgInfoIntrinsic>(CB) &&
+            !CB->isLifetimeStartOrEnd());
   return false;
 }
 
@@ -7470,6 +7869,15 @@ namespace {
 struct EvConfModuleInfo {
   const Module *Mod = nullptr;
   DenseSet<const Argument *> Args;
+  /// The summary's lines that carry a source checksum, as "<function> <n>":
+  /// the parameters some unit may trust, which this unit's calls must pass a
+  /// covered pointer, and whose functions it must not take the address of
+  /// (A50 L1, A54 L1).
+  StringSet<> Claims;
+  /// EVCONF-FIELDS: the foreign set (plain names), and whether it is known:
+  /// computed on the whole program, or read from its summary.
+  StringSet<> Foreign;
+  bool ForeignKnown = false;
 };
 } // namespace
 
@@ -7503,6 +7911,651 @@ static bool evconfCovered(const Value *V, const EvConfSpec &S,
   return false;
 }
 
+/// Whether every call of \p F is a direct call in this module: \p F has local
+/// linkage, or under -tsan-whole-program nothing outside the program names it,
+/// and nothing takes its address.
+static bool evconfAllCallsHere(const Function &F) {
+  if (F.isDeclaration() || F.use_empty() ||
+      !(F.hasLocalLinkage() ||
+        (TsanWholeProgram && !isNamedOutsideProgram(F))))
+    return false;
+  for (const Use &U : F.uses()) {
+    const auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (!CB || !CB->isCallee(&U))
+      return false;
+  }
+  return true;
+}
+
+/// A value a checked field may hold: NULL, a covered pointer, or a phi or
+/// select of such values. NULL is no object's address, so a field holding it
+/// gives no access the in-bounds premise allows.
+static bool evconfStoredOK(const Value *V, const EvConfSpec &S,
+                           const DenseSet<const Argument *> &Args,
+                           SmallPtrSetImpl<const Value *> &Visited) {
+  V = V->stripPointerCasts();
+  if (isa<ConstantPointerNull>(V))
+    return true;
+  if (isa<PHINode>(V) || isa<SelectInst>(V)) {
+    if (!Visited.insert(V).second)
+      return true; // a cycle adds no new source
+    if (const auto *Sel = dyn_cast<SelectInst>(V))
+      return evconfStoredOK(Sel->getTrueValue(), S, Args, Visited) &&
+             evconfStoredOK(Sel->getFalseValue(), S, Args, Visited);
+    return llvm::all_of(cast<PHINode>(V)->incoming_values(),
+                        [&](const Value *In) {
+                          return evconfStoredOK(In, S, Args, Visited);
+                        });
+  }
+  SmallPtrSet<const Value *, 16> CoveredVisited;
+  return evconfCovered(V, S, Args, CoveredVisited);
+}
+
+/// A50 M2: whether the whole program \p M keeps checked field \p Off of the
+/// spec's struct \p StIdx as the spec says, with \p Args the covered
+/// arguments under the assumption that it does.
+///  1. Every store tagged with the field stores NULL or a covered pointer. The
+///     field's own loads count as covered: by induction over the stores, as a
+///     slot's first value comes from elsewhere.
+///  2. Every object an access tagged with the struct reaches is a stack
+///     object, reached through GEPs, phis, selects and the parameters of
+///     functions whose every call is here; and nothing writes such an object
+///     but stores tagged with the struct: no memory intrinsic, no other store,
+///     no callee outside that set, and its address is never stored.
+/// The objects are found from the tagged accesses, not from IR types, which
+/// llvm-link may merge with an identical struct type.
+static bool evconfFieldVerified(const Module &M, const EvConfSpec &S,
+                                unsigned StIdx, uint64_t Off,
+                                const DenseSet<const Argument *> &Args,
+                                unsigned &NStores, unsigned &NObjects,
+                                std::string &Why) {
+  const EvConfSpec::StructFields &St = S.Structs[StIdx];
+  auto isSt = [&](const Instruction &I, uint64_t &O) {
+    const MDNode *Base;
+    StringRef Name;
+    return evconfTag(I, Base, Name, O) && evconfBaseIs(Base, Name, St);
+  };
+  NStores = NObjects = 0;
+  SmallVector<const Value *, 16> Back;
+  for (const Function &F : M)
+    for (const Instruction &I : instructions(F)) {
+      uint64_t O;
+      if (!(isa<LoadInst>(I) || isa<StoreInst>(I)) || !isSt(I, O))
+        continue;
+      Back.push_back(getLoadStorePointerOperand(&I));
+      const auto *SI = dyn_cast<StoreInst>(&I);
+      if (!SI || O != Off)
+        continue;
+      ++NStores;
+      SmallPtrSet<const Value *, 16> Visited;
+      if (!evconfStoredOK(SI->getValueOperand(), S, Args, Visited)) {
+        Why = ("a store in " + F.getName() + " stores a pointer that is not "
+               "covered").str();
+        return false;
+      }
+    }
+  // 2, backwards: the objects.
+  SmallPtrSet<const Value *, 8> Roots;
+  SmallPtrSet<const Value *, 32> SeenBack;
+  while (!Back.empty()) {
+    const Value *V = Back.pop_back_val()->stripPointerCasts();
+    if (!SeenBack.insert(V).second)
+      continue;
+    if (isa<AllocaInst>(V)) {
+      Roots.insert(V);
+    } else if (const auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
+      Back.push_back(GEP->getPointerOperand());
+    } else if (const auto *PN = dyn_cast<PHINode>(V)) {
+      for (const Value *In : PN->incoming_values())
+        Back.push_back(In);
+    } else if (const auto *Sel = dyn_cast<SelectInst>(V)) {
+      Back.push_back(Sel->getTrueValue());
+      Back.push_back(Sel->getFalseValue());
+    } else if (const auto *A = dyn_cast<Argument>(V);
+               A && evconfAllCallsHere(*A->getParent())) {
+      for (const User *U : A->getParent()->users()) {
+        const auto *CB = cast<CallBase>(U);
+        if (A->getArgNo() >= CB->arg_size()) {
+          Why = "a call passes too few arguments";
+          return false;
+        }
+        Back.push_back(CB->getArgOperand(A->getArgNo()));
+      }
+    } else {
+      Why = "an object holding the struct is not a stack object";
+      return false;
+    }
+  }
+  // 2, forwards: nothing else writes them.
+  SmallVector<const Value *, 32> Fwd(Roots.begin(), Roots.end());
+  SmallPtrSet<const Value *, 32> SeenFwd;
+  while (!Fwd.empty()) {
+    const Value *V = Fwd.pop_back_val();
+    if (!SeenFwd.insert(V).second)
+      continue;
+    for (const Use &U : V->uses()) {
+      const auto *I = dyn_cast<Instruction>(U.getUser());
+      uint64_t O;
+      if (!I) {
+        Why = "an object holding the struct is used by a constant";
+        return false;
+      }
+      if (isa<GetElementPtrInst>(I) || isa<PHINode>(I) || isa<SelectInst>(I) ||
+          isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I)) {
+        Fwd.push_back(I);
+        continue;
+      }
+      if (isa<LoadInst>(I) || isa<ICmpInst>(I))
+        continue;
+      if (const auto *SI = dyn_cast<StoreInst>(I)) {
+        if (U.getOperandNo() == SI->getPointerOperandIndex() && isSt(*SI, O))
+          continue;
+        Why = ("in " + I->getFunction()->getName() +
+               ", a store not tagged with the struct writes an object holding "
+               "it, or its address is stored")
+                  .str();
+        return false;
+      }
+      if (const auto *CB = dyn_cast<CallBase>(I)) {
+        if (CB->isLifetimeStartOrEnd())
+          continue;
+        const Function *Callee = CB->getCalledFunction();
+        if (Callee && CB->isArgOperand(&U) && evconfAllCallsHere(*Callee) &&
+            CB->getArgOperandNo(&U) < Callee->arg_size()) {
+          Fwd.push_back(Callee->getArg(CB->getArgOperandNo(&U)));
+          continue;
+        }
+        Why = ("in " + I->getFunction()->getName() +
+               ", an object holding the struct is passed to a call that may "
+               "write it")
+                  .str();
+        return false;
+      }
+      Why = ("in " + I->getFunction()->getName() + ", an object holding the "
+             "struct is used by an instruction that may let it be written")
+                .str();
+      return false;
+    }
+  }
+  NObjects = Roots.size();
+  return true;
+}
+
+/// -tsan-evconf-fields, with verified dominance elimination whenever DE runs
+/// (audit A58 L8): in removal mode a guarded owner-read could cover a load the
+/// owner-read test does not take (one with no debug location, a scalar tag or
+/// a foreign frame), which would go unchecked whenever the owner-read is
+/// skipped. Verified DE keeps the covered load's own hit test.
+static bool evconfFieldsOn() {
+  if (!ClEvConfFields)
+    return false;
+  if ((ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
+       ClUseDominanceAnalysisPostDom) &&
+      !ClDEVerified) {
+    static bool Warned = false;
+    if (!Warned) {
+      Warned = true;
+      errs() << "warning: -tsan-evconf-fields needs -tsan-de-verified with the "
+                "dominance analysis; no owner-reads load is guarded\n";
+    }
+    return false;
+  }
+  return true;
+}
+
+/// A function's name without the suffixes the whole-program link and
+/// EVCONF-ARGS add (".<n>" to a renamed local, ".evconf<n>.<digest>" to a
+/// clone): the name a unit's compile knows it by.
+static StringRef evconfPlainName(StringRef N) {
+  N = N.split(".evconf").first;
+  auto [Head, Tail] = N.rsplit('.');
+  if (!Tail.empty() && Head != N && llvm::all_of(Tail, isDigit))
+    return Head;
+  return N;
+}
+
+/// The names of the functions whose code \p F holds: its own, and the
+/// DISubprogram of every frame of its instructions' inlining chains.
+static void evconfCodeNames(const Function &F, StringSet<> &Names) {
+  Names.insert(evconfPlainName(F.getName()));
+  for (const Instruction &I : instructions(F))
+    for (const DILocation *L = I.getDebugLoc().get(); L; L = L->getInlinedAt())
+      if (const DISubprogram *SP = L->getScope()->getSubprogram()) {
+        Names.insert(SP->getName());
+        if (!SP->getLinkageName().empty())
+          Names.insert(SP->getLinkageName());
+      }
+}
+
+/// EVCONF-FIELDS: whether \p F holds a member of the foreign set's code (A58
+/// M2): the decision is the function's as a whole, so a load whose debug
+/// location a merge reduced to the function's own scope is still taken as the
+/// member's.
+static bool evconfHoldsForeign(const Function &F, const StringSet<> &Foreign) {
+  StringSet<> Names;
+  evconfCodeNames(F, Names);
+  return llvm::any_of(Names.keys(),
+                      [&](StringRef N) { return Foreign.contains(N); });
+}
+
+/// EVCONF-FIELDS, on the whole program: the foreign set, as names. A function
+/// is a member when its code holds a member's (its own name, or a frame
+/// inlined into it), starting from the foreign readers the spec names; and so
+/// is every function a member calls: a direct callee, every address-taken
+/// function of an indirect call's type, and every address-taken function after
+/// an external call that may call back (one given a function's address, one
+/// known to take callbacks, or one the target library does not know, unless
+/// the spec calls it callback-free). Every frame inlined into a member is put
+/// in the set too, so a unit that keeps such a helper out of line finds it
+/// (A58 M2). False, with no set, when a named reader is nowhere in the
+/// program.
+static bool evconfForeignSet(const Module &M, const EvConfSpec &S,
+                             StringSet<> &Out) {
+  TargetLibraryInfoImpl TLII(Triple(M.getTargetTriple()));
+  TargetLibraryInfo TLI(TLII);
+  SmallVector<const Function *, 32> AddrTaken;
+  DenseMap<const Function *, StringSet<>> Code;
+  for (const Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    evconfCodeNames(F, Code[&F]);
+    if (F.hasAddressTaken())
+      AddrTaken.push_back(&F);
+  }
+  for (const std::string &N : S.ForeignReaders) {
+    if (llvm::none_of(Code,
+                      [&](const auto &E) { return E.second.contains(N); })) {
+      errs() << "warning: -tsan-evconf-spec: foreign-reader " << N
+             << " is not in the program; no owner-reads load is guarded\n";
+      return false;
+    }
+    Out.insert(N);
+  }
+  static const char *const Takers[] = {
+      "qsort",  "qsort_r",       "bsearch", "atexit", "at_quick_exit",
+      "__cxa_atexit", "on_exit", "pthread_once", "pthread_create", "tsearch",
+      "tfind",  "tdelete",       "twalk",   "lfind",  "lsearch"};
+  auto mayCallBack = [&](const Function &Callee) {
+    const StringRef Name = Callee.getName();
+    if (llvm::any_of(Takers, [&](const char *T) { return Name == T; }))
+      return true;
+    if (llvm::is_contained(S.CallbackFree, Name))
+      return false;
+    LibFunc LF;
+    return !(TLI.getLibFunc(Callee, LF) && TLI.has(LF));
+  };
+  SmallPtrSet<const Function *, 32> In;
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    SmallVector<const Function *, 32> Work;
+    auto add = [&](const Function *F) {
+      if (In.insert(F).second)
+        Work.push_back(F);
+    };
+    for (const auto &E : Code)
+      if (!In.contains(E.first) &&
+          llvm::any_of(E.second.keys(),
+                       [&](StringRef N) { return Out.contains(N); }))
+        add(E.first);
+    while (!Work.empty()) {
+      const Function *F = Work.pop_back_val();
+      Changed = true;
+      for (const auto &E : Code[F])
+        Out.insert(E.getKey());
+      for (const Instruction &I : instructions(*F)) {
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || CB->isInlineAsm() || isa<IntrinsicInst>(CB))
+          continue;
+        const auto *Callee =
+            dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+        if (Callee && !Callee->isDeclaration()) {
+          add(Callee);
+          continue;
+        }
+        if (Callee) {
+          if (mayCallBack(*Callee) || llvm::any_of(CB->args(), [](const Use &A) {
+                return isa<Function>(A->stripPointerCasts());
+              }))
+            for (const Function *G : AddrTaken)
+              add(G);
+          continue;
+        }
+        for (const Function *G : AddrTaken)
+          if (G->getFunctionType() == CB->getFunctionType())
+            add(G);
+      }
+    }
+  }
+  return true;
+}
+
+/// EVCONF-FIELDS: whether \p LI reads an owner-reads field in code that is no
+/// foreign reader's: neither its function nor any function inlined at its
+/// position is in \p Foreign. A load without a debug location cannot show
+/// what was inlined there, and is not taken.
+static bool evconfOwnerRead(const LoadInst &LI, const EvConfSpec &S,
+                            const StringSet<> &Foreign) {
+  if (!LI.isSimple())
+    return false;
+  const MDNode *Base;
+  StringRef Name;
+  uint64_t Off;
+  if (!evconfTag(LI, Base, Name, Off) ||
+      llvm::none_of(S.Structs, [&](const EvConfSpec::StructFields &St) {
+        return llvm::is_contained(St.OwnerReads, Off) &&
+               evconfBaseIs(Base, Name, St);
+      }))
+    return false;
+  if (Foreign.contains(evconfPlainName(LI.getFunction()->getName())))
+    return false;
+  const DILocation *L = LI.getDebugLoc().get();
+  if (!L)
+    return false;
+  for (; L; L = L->getInlinedAt()) {
+    const DISubprogram *SP = L->getScope()->getSubprogram();
+    if (!SP || Foreign.contains(SP->getName()) ||
+        (!SP->getLinkageName().empty() &&
+         Foreign.contains(SP->getLinkageName())))
+      return false;
+  }
+  return true;
+}
+
+/// -tsan-evconf-fields-report, on the whole program, for the gate's code
+/// facts: the foreign set; every write to a field of a struct with owner-reads
+/// lines; and where such a struct's pointers come from and go: "source"
+/// lines for the loads and external calls that give one, "sink" lines for the
+/// places one is stored to (its store's TBAA field, or a global), "call" lines
+/// for the external and indirect callees one is passed to, "param" lines for
+/// an address-taken function's parameter that is one (its indirect callers are
+/// not seen).
+static void evconfFieldsReport(const Module &M, const EvConfSpec &S,
+                               const StringSet<> &Foreign) {
+  std::error_code EC;
+  raw_fd_ostream OS(ClEvConfFieldsReport, EC, sys::fs::OF_Text);
+  if (EC) {
+    errs() << "warning: -tsan-evconf-fields-report: " << EC.message() << "\n";
+    return;
+  }
+  StringSet<> Lines;
+  for (const auto &E : Foreign)
+    Lines.insert(("foreign " + E.getKey()).str());
+  auto structOf = [&](const Instruction &I,
+                      uint64_t &Off) -> const EvConfSpec::StructFields * {
+    const MDNode *Base;
+    StringRef Name;
+    if (!evconfTag(I, Base, Name, Off))
+      return nullptr;
+    for (const EvConfSpec::StructFields &St : S.Structs)
+      if (!St.OwnerReads.empty() && evconfBaseIs(Base, Name, St))
+        return &St;
+    return nullptr;
+  };
+  // A struct-path tag names a field (its base type is not the access type); a
+  // scalar tag ("any pointer") names no place. Anonymous structs all have the
+  // empty name, so each is named by its shape: its member count and its last
+  // member's offset ("anon18m6928" is memcached's LIBEVENT_THREAD).
+  auto place = [&](const Instruction &I, const Value *Ptr) -> std::string {
+    const MDNode *Base;
+    StringRef Name;
+    uint64_t Off;
+    const MDNode *Tag = I.getMetadata(LLVMContext::MD_tbaa);
+    if (evconfTag(I, Base, Name, Off) &&
+        Tag->getOperand(0) != Tag->getOperand(1)) {
+      if (!Name.empty())
+        return (Name + ":" + Twine(Off)).str();
+      const unsigned N = Base->getNumOperands();
+      const auto *Last =
+          N >= 3 ? mdconst::dyn_extract<ConstantInt>(Base->getOperand(N - 1))
+                 : nullptr;
+      return ("anon" + Twine((N - 1) / 2) + "m" +
+              Twine(Last ? Last->getZExtValue() : 0) + ":" + Twine(Off))
+          .str();
+    }
+    if (const auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(Ptr, 0)))
+      return ("global:" + GV->getName()).str();
+    return "untyped";
+  };
+  auto fn = [](const Instruction &I) {
+    return evconfPlainName(I.getFunction()->getName()).str();
+  };
+  SmallVector<const Function *, 32> AddrTaken;
+  for (const Function &F : M)
+    if (!F.isDeclaration() && F.hasAddressTaken())
+      AddrTaken.push_back(&F);
+  // Two sets. Back: values that are such a pointer, because one is the base of
+  // an access tagged with the struct, or flows into one (a phi's or select's
+  // incoming value, a cast's or zero-offset GEP's operand, a caller's
+  // argument for such a parameter, a defined callee's returned value). Fwd:
+  // values that carry one: Back's, and what they flow into directly (a cast, a
+  // zero-offset GEP, a callee's parameter, a caller's result, and a phi or
+  // select whose every incoming value carries one or is null). A merge with
+  // anything else is not followed, so a phi of a conn and an item never makes
+  // the item's stores a conn's; a place is reported where one is stored, and
+  // found again where a load from it is used as one (a "source").
+  DenseSet<const Value *> Back, Fwd;
+  SmallVector<const Value *, 64> BW, FW;
+  // A constant other than a global (null, undef, an expression) is no
+  // struct's pointer: a phi's null incoming value would otherwise make every
+  // store of null a sink.
+  auto ptr = [](const Value *V) {
+    return V->getType()->isPointerTy() &&
+           (!isa<Constant>(V) || isa<GlobalValue>(V));
+  };
+  auto fwd = [&](const Value *V) {
+    V = V->stripPointerCasts();
+    if (ptr(V) && Fwd.insert(V).second)
+      FW.push_back(V);
+  };
+  auto back = [&](const Value *V) {
+    V = V->stripPointerCasts();
+    if (ptr(V) && Back.insert(V).second)
+      BW.push_back(V);
+    fwd(V);
+  };
+  for (const Function &F : M)
+    for (const Instruction &I : instructions(F)) {
+      const Value *P = nullptr;
+      if (const auto *LI = dyn_cast<LoadInst>(&I))
+        P = LI->getPointerOperand();
+      else if (const auto *SI = dyn_cast<StoreInst>(&I))
+        P = SI->getPointerOperand();
+      else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I))
+        P = RMW->getPointerOperand();
+      else if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I))
+        P = CX->getPointerOperand();
+      if (!P)
+        continue;
+      uint64_t Off;
+      const EvConfSpec::StructFields *St = structOf(I, Off);
+      if (!St)
+        continue;
+      back(getUnderlyingObject(P, 0));
+      if (!isa<LoadInst>(I))
+        Lines.insert(("writer " + (St->Name.empty() ? "anon" : St->Name) +
+                      " " + Twine(Off) + " " + fn(I))
+                         .str());
+    }
+  // A merge carries one when every incoming value does or is null.
+  auto carries = [&](const Value *In) {
+    In = In->stripPointerCasts();
+    return Fwd.contains(In) || isa<ConstantPointerNull>(In) ||
+           isa<UndefValue>(In);
+  };
+  SmallVector<const Instruction *, 16> Merges;
+  for (;;) {
+    while (!BW.empty() || !FW.empty()) {
+      if (!BW.empty()) {
+        const Value *V = BW.pop_back_val();
+        if (const auto *A = dyn_cast<Argument>(V)) {
+          const Function *F = A->getParent();
+          if (F->hasAddressTaken())
+            Lines.insert(("param " + evconfPlainName(F->getName()) + " " +
+                          Twine(A->getArgNo()))
+                             .str());
+          for (const Use &FU : F->uses())
+            if (const auto *CB = dyn_cast<CallBase>(FU.getUser());
+                CB && CB->isCallee(&FU) && A->getArgNo() < CB->arg_size())
+              back(CB->getArgOperand(A->getArgNo()));
+        } else if (const auto *LI = dyn_cast<LoadInst>(V)) {
+          Lines.insert("source " + place(*LI, LI->getPointerOperand()) + " " +
+                       fn(*LI));
+        } else if (const auto *CB = dyn_cast<CallBase>(V)) {
+          const auto *Callee =
+              dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+          if (Callee && !Callee->isDeclaration()) {
+            for (const Instruction &I : instructions(*Callee))
+              if (const auto *R = dyn_cast<ReturnInst>(&I);
+                  R && R->getReturnValue())
+                back(R->getReturnValue());
+          } else {
+            Lines.insert(("source call " +
+                          (Callee ? Callee->getName() : StringRef("indirect")) +
+                          " " + fn(*CB))
+                             .str());
+          }
+        } else if (const auto *PN = dyn_cast<PHINode>(V)) {
+          for (const Value *In : PN->incoming_values())
+            back(In);
+        } else if (const auto *Sel = dyn_cast<SelectInst>(V)) {
+          back(Sel->getTrueValue());
+          back(Sel->getFalseValue());
+        } else if (const auto *GEP = dyn_cast<GEPOperator>(V)) {
+          // An interior pointer taken for the struct's (container_of) is
+          // reported, not followed (A58 L5).
+          if (GEP->hasAllZeroIndices())
+            back(GEP->getPointerOperand());
+          else if (const auto *GI = dyn_cast<Instruction>(V))
+            Lines.insert("source gep " + fn(*GI));
+          else
+            Lines.insert("source gep constant");
+        } else if (const auto *Fr = dyn_cast<FreezeInst>(V)) {
+          back(Fr->getOperand(0));
+        } else if (isa<IntToPtrInst>(V) || isa<ExtractValueInst>(V)) {
+          Lines.insert(std::string("source ") +
+                       (isa<IntToPtrInst>(V) ? "inttoptr " : "extractvalue ") +
+                       fn(*cast<Instruction>(V)));
+        } else if (const auto *GV = dyn_cast<GlobalValue>(V)) {
+          Lines.insert(("source " + GV->getName()).str());
+        }
+        continue;
+      }
+      const Value *V = FW.pop_back_val();
+      for (const User *U : V->users()) {
+        if (const auto *SI = dyn_cast<StoreInst>(U)) {
+          if (SI->getValueOperand()->stripPointerCasts() != V)
+            continue;
+          Lines.insert("sink " + place(*SI, SI->getPointerOperand()) + " " +
+                       fn(*SI));
+        } else if (const auto *CB = dyn_cast<CallBase>(U)) {
+          const auto *Callee =
+              dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+          for (unsigned N = 0, E = CB->arg_size(); N != E; ++N) {
+            if (CB->getArgOperand(N)->stripPointerCasts() != V)
+              continue;
+            if (Callee && !Callee->isDeclaration()) {
+              // A member handing one to a non-member (A58 L3).
+              if (Foreign.contains(fn(*CB)) &&
+                  !Foreign.contains(evconfPlainName(Callee->getName())))
+                Lines.insert(("escape call " + Callee->getName() + " " +
+                              Twine(N) + " " + fn(*CB))
+                                 .str());
+              if (N < Callee->arg_size())
+                fwd(Callee->getArg(N));
+              else
+                Lines.insert(("call vararg " + Callee->getName() + " " +
+                              Twine(N) + " " + fn(*CB))
+                                 .str());
+            } else if (Callee) {
+              if (!isa<IntrinsicInst>(CB))
+                Lines.insert(("call " + Callee->getName() + " " + Twine(N) +
+                              " " + fn(*CB))
+                                 .str());
+            } else {
+              Lines.insert(
+                  ("call indirect " + Twine(N) + " " + fn(*CB)).str());
+              for (const Function *G : AddrTaken)
+                if (G->getFunctionType() == CB->getFunctionType() &&
+                    N < G->arg_size())
+                  fwd(G->getArg(N));
+            }
+          }
+        } else if (const auto *R = dyn_cast<ReturnInst>(U)) {
+          if (Foreign.contains(fn(*R)))
+            Lines.insert("escape return " + fn(*R));
+          for (const User *CU : R->getFunction()->users())
+            if (const auto *CB = dyn_cast<CallBase>(CU))
+              fwd(CB);
+        } else if (isa<PHINode>(U) || isa<SelectInst>(U)) {
+          Merges.push_back(cast<Instruction>(U));
+        } else if (isa<CastInst>(U)) {
+          fwd(U);
+        } else if (const auto *GEP = dyn_cast<GEPOperator>(U);
+                   GEP && GEP->hasAllZeroIndices()) {
+          // The same address; an interior pointer is not the struct's.
+          fwd(U);
+        }
+      }
+    }
+    // The merges seen: one whose every incoming value now carries one carries
+    // one too; until none changes.
+    bool Changed = false;
+    for (const Instruction *I : Merges) {
+      if (Fwd.contains(I))
+        continue;
+      const bool All =
+          isa<PHINode>(I)
+              ? llvm::all_of(cast<PHINode>(I)->incoming_values(), carries)
+              : carries(cast<SelectInst>(I)->getTrueValue()) &&
+                    carries(cast<SelectInst>(I)->getFalseValue());
+      if (All) {
+        fwd(I);
+        Changed = true;
+      }
+    }
+    if (!Changed)
+      break;
+  }
+  // A write through a field's address has no tag (A58 L1): every call or store
+  // that receives the address of an owner-reads field of such a pointer. A
+  // field at offset 0 has the struct's own address, a sink or call above.
+  {
+    const DataLayout &DL = M.getDataLayout();
+    DenseSet<uint64_t> Offs;
+    for (const EvConfSpec::StructFields &St : S.Structs)
+      Offs.insert(St.OwnerReads.begin(), St.OwnerReads.end());
+    for (const Function &F : M)
+      for (const Instruction &I : instructions(F)) {
+        auto check = [&](const Value *P, const Twine &What) {
+          int64_t Off = 0;
+          const Value *B = GetPointerBaseWithConstantOffset(P, Off, DL);
+          if (Off > 0 && Offs.count(uint64_t(Off)) &&
+              Back.contains(B->stripPointerCasts()))
+            Lines.insert(("addr " + Twine(Off) + " " + What + " " + fn(I)).str());
+        };
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          const auto *Callee =
+              dyn_cast<Function>(CB->getCalledOperand()->stripPointerCasts());
+          for (unsigned N = 0, E = CB->arg_size(); N != E; ++N)
+            if (CB->getArgOperand(N)->getType()->isPointerTy())
+              check(CB->getArgOperand(N),
+                    "call " +
+                        (Callee ? Callee->getName() : StringRef("indirect")) +
+                        " " + Twine(N));
+        } else if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+          if (SI->getValueOperand()->getType()->isPointerTy())
+            check(SI->getValueOperand(), "store");
+        }
+      }
+  }
+  std::vector<std::string> Sorted;
+  for (const auto &E : Lines)
+    Sorted.push_back(E.getKey().str());
+  llvm::sort(Sorted);
+  for (const std::string &L : Sorted)
+    OS << L << "\n";
+}
+
 static const EvConfModuleInfo &evconfModuleInfo(const Module &M,
                                                 const EvConfSpec &S) {
   static EvConfModuleInfo Info;
@@ -7510,6 +8563,10 @@ static const EvConfModuleInfo &evconfModuleInfo(const Module &M,
     return Info;
   Info.Mod = &M;
   Info.Args.clear();
+  Info.Claims.clear();
+  Info.Foreign.clear();
+  Info.ForeignKnown = false;
+  EvConfVerified.clear();
   SmallVector<const Function *, 16> Cands;
   // Under -tsan-whole-program (closed world, A12) a function nothing outside
   // the program can name has all its calls in this module, whatever its
@@ -7532,9 +8589,40 @@ static const EvConfModuleInfo &evconfModuleInfo(const Module &M,
         }
         if (!SpecOK || Line.empty())
           continue;
+        if (StringRef(Line).starts_with(EvConfForeignSetPrefix)) {
+          // The count comes last (A58 L4): a summary cut short has none, or
+          // one that does not match the members read before it.
+          unsigned N;
+          Info.ForeignKnown = !StringRef(Line)
+                                   .drop_front(EvConfForeignSetPrefix.size())
+                                   .trim()
+                                   .getAsInteger(10, N) &&
+                              N == Info.Foreign.size();
+          continue;
+        }
+        if (StringRef(Line).starts_with(EvConfForeignPrefix)) {
+          Info.Foreign.insert(
+              StringRef(Line).drop_front(EvConfForeignPrefix.size()).trim());
+          continue;
+        }
+        if (StringRef(Line).starts_with(EvConfFieldPrefix)) {
+          SmallVector<StringRef, 4> FW;
+          StringRef(Line)
+              .drop_front(EvConfFieldPrefix.size())
+              .split(FW, ' ', -1, /*KeepEmpty=*/false);
+          uint64_t O;
+          if (FW.size() >= 2 && !FW[1].getAsInteger(10, O))
+            for (unsigned I = 0, E = S.Structs.size(); I != E; ++I)
+              if (!S.Structs[I].Name.empty() && S.Structs[I].Name == FW[0] &&
+                  llvm::is_contained(S.Structs[I].Checked, O))
+                EvConfVerified.insert(std::make_pair(I, O));
+          continue;
+        }
         SmallVector<StringRef, 3> W;
         StringRef(Line).split(W, ' ', -1, /*KeepEmpty=*/false);
         unsigned ArgNo;
+        if (W.size() >= 3 && W[2] != "-" && !W[1].getAsInteger(10, ArgNo))
+          Info.Claims.insert((W[0] + " " + Twine(ArgNo)).str());
         const Function *F = W.size() >= 2 ? M.getFunction(W[0]) : nullptr;
         if (!F || F->isDeclaration() || F->hasLocalLinkage() ||
             W[1].getAsInteger(10, ArgNo) || ArgNo >= F->arg_size())
@@ -7560,19 +8648,7 @@ static const EvConfModuleInfo &evconfModuleInfo(const Module &M,
     }
   }
   for (const Function &F : M) {
-    if (F.isDeclaration() ||
-        !(F.hasLocalLinkage() ||
-          (TsanWholeProgram && !isNamedOutsideProgram(F))))
-      continue;
-    bool DirectOnly = true;
-    for (const Use &U : F.uses()) {
-      const auto *CB = dyn_cast<CallBase>(U.getUser());
-      if (!CB || !CB->isCallee(&U)) {
-        DirectOnly = false;
-        break;
-      }
-    }
-    if (!DirectOnly || F.use_empty())
+    if (evconfCloneArg(F) || !evconfAllCallsHere(F))
       continue;
     Cands.push_back(&F);
     for (const Argument &A : F.args())
@@ -7580,24 +8656,95 @@ static const EvConfModuleInfo &evconfModuleInfo(const Module &M,
         Info.Args.insert(&A);
   }
   Info.Args.insert(FromSummary.begin(), FromSummary.end());
-  for (bool Changed = true; Changed;) {
-    Changed = false;
-    for (const Function *F : Cands)
-      for (const Argument &A : F->args()) {
-        if (!Info.Args.contains(&A))
-          continue;
-        for (const User *U : F->users()) {
-          const auto *CB = cast<CallBase>(U);
-          SmallPtrSet<const Value *, 16> Visited;
-          if (A.getArgNo() >= CB->arg_size() ||
-              !evconfCovered(CB->getArgOperand(A.getArgNo()), S, Info.Args,
-                             Visited)) {
-            Info.Args.erase(&A);
-            Changed = true;
-            break;
+  // A covered-arg clone is called only where its argument is covered
+  // (insertEvConfArgs), from this unit or from another: the argument is
+  // covered by construction, whatever this unit's calls pass. Not a candidate,
+  // so the fixed point never drops it.
+  for (const Function &F : M)
+    if (const Argument *A = evconfCloneArg(F); A && !F.isDeclaration())
+      Info.Args.insert(A);
+  // A50 M2: under -tsan-whole-program each checked field is first taken as
+  // covered, and dropped if the program does not keep it so; the arguments'
+  // fixed point is then made again without it, and the other fields checked
+  // again. A greatest fixed point, as for the arguments: a field's stores may
+  // store what its loads read.
+  if (TsanWholeProgram)
+    for (unsigned I = 0, E = S.Structs.size(); I != E; ++I)
+      for (uint64_t O : S.Structs[I].Checked)
+        EvConfVerified.insert(std::make_pair(I, O));
+  const DenseSet<const Argument *> Init = Info.Args;
+  DenseMap<std::pair<unsigned, uint64_t>, std::pair<unsigned, unsigned>>
+      FieldCounts;
+  for (;;) {
+    Info.Args = Init;
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (const Function *F : Cands)
+        for (const Argument &A : F->args()) {
+          if (!Info.Args.contains(&A))
+            continue;
+          for (const User *U : F->users()) {
+            const auto *CB = cast<CallBase>(U);
+            SmallPtrSet<const Value *, 16> Visited;
+            if (A.getArgNo() >= CB->arg_size() ||
+                !evconfCovered(CB->getArgOperand(A.getArgNo()), S, Info.Args,
+                               Visited)) {
+              Info.Args.erase(&A);
+              Changed = true;
+              break;
+            }
           }
         }
+    }
+    // A per-unit compile takes a field from the summary only if its own module
+    // keeps it too (audit A54 M1): the line carries no source checksum, and a
+    // unit changed since the summary was made, or compiled under another macro,
+    // must not inherit the verdict. Only local-linkage callees are followed
+    // here (evconfAllCallsHere), and a root that passes rule 2 never leaves its
+    // unit, so the whole program's verdict needs nothing beyond this module.
+    SmallVector<std::pair<unsigned, uint64_t>, 2> Dropped;
+    for (const auto &K : EvConfVerified) {
+      unsigned NStores, NObjects;
+      std::string Why;
+      if (evconfFieldVerified(M, S, K.first, K.second, Info.Args, NStores,
+                              NObjects, Why)) {
+        FieldCounts[K] = {NStores, NObjects};
+        continue;
       }
+      // Per unit the summary vouched for the field: under
+      // -tsan-summary-mismatch-fatal its drop fails the compile, as any
+      // summary this compile cannot use does (A54b I3).
+      if (!TsanWholeProgram && tsanSummaryMismatchFatal())
+        report_fatal_error(Twine(EvConfSummaryFileName) + ": checked-field " +
+                               Twine(K.second) + " of " +
+                               S.Structs[K.first].Name +
+                               " is not covered in this unit: " + Why,
+                           /*gen_crash_diag=*/false);
+      errs() << "warning: -tsan-evconf-spec: checked-field " << K.second
+             << " of " << S.Structs[K.first].Name
+             << (TsanWholeProgram ? " is not covered in this program: "
+                                  : " from the summary is not covered in "
+                                    "this unit: ")
+             << Why << "\n";
+      Dropped.push_back(K);
+    }
+    if (Dropped.empty())
+      break;
+    for (const auto &K : Dropped)
+      EvConfVerified.erase(K);
+  }
+  // EVCONF-FIELDS: the foreign set, on the whole program only; a unit takes it
+  // from the summary (above), and without it skips no load.
+  const bool Fields =
+      evconfFieldsOn() && llvm::any_of(S.Structs, [](const auto &St) {
+        return !St.OwnerReads.empty();
+      });
+  if (Fields && TsanWholeProgram) {
+    Info.ForeignKnown = evconfForeignSet(M, S, Info.Foreign);
+    if (!Info.ForeignKnown)
+      Info.Foreign.clear();
+    else if (!ClEvConfFieldsReport.empty())
+      evconfFieldsReport(M, S, Info.Foreign);
   }
   // The whole-program pass writes its verdicts for externally visible
   // functions (a local name is ambiguous across units), with the spec's digest:
@@ -7607,9 +8754,17 @@ static const EvConfModuleInfo &evconfModuleInfo(const Module &M,
     std::ofstream Out(tsanSummaryDir() + "/" + EvConfSummaryFileName);
     if (Out.is_open()) {
       Out << summaryHeader() << EvConfSpecPrefix << evconfSpecDigest() << "\n";
+      for (unsigned I = 0, E = S.Structs.size(); I != E; ++I)
+        for (uint64_t O : S.Structs[I].Checked)
+          if (const auto It = FieldCounts.find({I, O});
+              It != FieldCounts.end() && EvConfVerified.contains({I, O}))
+            Out << EvConfFieldPrefix << S.Structs[I].Name << " " << O
+                << " stores=" << It->second.first
+                << " objects=" << It->second.second << "\n";
       std::vector<std::string> Lines;
       for (const Argument *A : Info.Args)
-        if (!A->getParent()->hasLocalLinkage())
+        if (!A->getParent()->hasLocalLinkage() &&
+            !evconfCloneArg(*A->getParent()))
           Lines.push_back((A->getParent()->getName() + " " +
                            Twine(A->getArgNo()) + " " +
                            evconfFileChecksum(*A->getParent()))
@@ -7617,9 +8772,234 @@ static const EvConfModuleInfo &evconfModuleInfo(const Module &M,
       llvm::sort(Lines);
       for (const std::string &L : Lines)
         Out << L << "\n";
+      if (Fields) {
+        std::vector<std::string> Names;
+        for (const auto &E : Info.Foreign)
+          Names.push_back(E.getKey().str());
+        llvm::sort(Names);
+        // The members first and their count last (A58 L4); no line at all
+        // without a set, so a unit guards nothing.
+        if (Info.ForeignKnown) {
+          for (const std::string &N : Names)
+            Out << EvConfForeignPrefix << N << "\n";
+          Out << EvConfForeignSetPrefix << Names.size() << "\n";
+        }
+      }
     }
   }
+  if (Fields && !Info.ForeignKnown)
+    errs() << "warning: -tsan-evconf-fields: no foreign set in "
+           << EvConfSummaryFileName << "; no owner-reads load is guarded\n";
   return Info;
+}
+
+/// -tsan-evconf-args, in the module pass before any analysis: a clone of each
+/// covered-arg function this unit defines (externally visible, so that the
+/// other units' calls can reach it), then every call that passes a
+/// covered pointer as such a function's argument, here or in another unit,
+/// made to call the clone.
+///
+/// A direct call of a function cloned here calls the clone. Any other call
+/// tests at run time: an indirect call whether its callee is the function, and
+/// a unit that does not define the function whether the clone was linked in
+/// (an extern_weak reference, null without it). The call that was there runs
+/// otherwise, so another callee behind the same pointer (memcached's jenkins
+/// or XXH3 hash), a unit that defines the function without the flag, and a
+/// call whose argument is not covered keep the call they had.
+static bool insertEvConfArgs(Module &M) {
+  const EvConfSpec &S = evconfSpec();
+  if (S.CoveredArgs.empty())
+    return false;
+  bool Changed = false;
+  // The clones first: evconfModuleInfo takes their arguments as covered.
+  // Only a definition that is the one the program runs (not interposable,
+  // not available_externally, not in a comdat) is cloned.
+  for (const EvConfSpec::CoveredArg &CA : S.CoveredArgs) {
+    Function *F = M.getFunction(CA.Fn);
+    if (!F || F->isDeclaration() || F->isInterposable() ||
+        !F->hasExternalLinkage() || F->hasComdat() ||
+        !F->hasFnAttribute(Attribute::SanitizeThread) ||
+        CA.ArgNo >= F->arg_size() ||
+        !F->getArg(CA.ArgNo)->getType()->isPointerTy() ||
+        M.getNamedValue(evconfCloneName(CA.Fn, CA.ArgNo)))
+      continue;
+    ValueToValueMapTy VMap;
+    Function *C = CloneFunction(F, VMap);
+    C->setName(evconfCloneName(CA.Fn, CA.ArgNo));
+    C->addFnAttr(EvConfCloneAttr, utostr(CA.ArgNo));
+    NumEvConfArgClones++;
+    Changed = true;
+  }
+  const EvConfModuleInfo &MI = evconfModuleInfo(M, S);
+  SmallVector<CallInst *, 16> Calls;
+  for (Function &G : M) {
+    if (G.isDeclaration() || evconfCloneArg(G) ||
+        !G.hasFnAttribute(Attribute::SanitizeThread))
+      continue;
+    for (Instruction &I : instructions(G))
+      if (auto *CI = dyn_cast<CallInst>(&I); CI && !CI->isInlineAsm() &&
+                                             !CI->isMustTailCall() &&
+                                             !CI->hasOperandBundles())
+        Calls.push_back(CI);
+  }
+  for (CallInst *CI : Calls) {
+    for (const EvConfSpec::CoveredArg &CA : S.CoveredArgs) {
+      const Function *Direct = CI->getCalledFunction();
+      if ((Direct && Direct->getName() != CA.Fn) ||
+          CA.ArgNo >= CI->arg_size() ||
+          !CI->getArgOperand(CA.ArgNo)->getType()->isPointerTy())
+        continue;
+      Function *F = M.getFunction(CA.Fn);
+      if ((F && F->getFunctionType() != CI->getFunctionType()) ||
+          (!F && M.getNamedValue(CA.Fn)))
+        continue;
+      SmallPtrSet<const Value *, 16> Visited;
+      if (!evconfCovered(CI->getArgOperand(CA.ArgNo), S, MI.Args, Visited))
+        continue;
+      const std::string CName = evconfCloneName(CA.Fn, CA.ArgNo);
+      Function *C = M.getFunction(CName);
+      const bool Here = C && !C->isDeclaration();
+      // Defined here but not cloned: no unit defines the clone.
+      if (F && !F->isDeclaration() && !Here)
+        continue;
+      if (Direct && Here) {
+        CI->setCalledFunction(C);
+        NumEvConfArgCalls++;
+        Changed = true;
+        break;
+      }
+      if (!F)
+        F = Function::Create(CI->getFunctionType(),
+                             GlobalValue::ExternalLinkage, CA.Fn, M);
+      if (!C) {
+        if (M.getNamedValue(CName))
+          continue;
+        C = Function::Create(F->getFunctionType(),
+                             GlobalValue::ExternalWeakLinkage, CName, M);
+      }
+      if (C->getFunctionType() != CI->getFunctionType())
+        continue;
+      IRBuilder<> B(CI);
+      Value *Cond = nullptr;
+      if (!Direct)
+        Cond = B.CreateICmpEQ(CI->getCalledOperand(), F, "tsan.evconf.is");
+      if (!Here) {
+        // An instruction, not a folded constant expression: the test is
+        // named, and stays visible to the -O2 test that pins it (A50 L2).
+        Value *Linked = B.Insert(
+            new ICmpInst(ICmpInst::ICMP_NE, C,
+                         ConstantPointerNull::get(
+                             PointerType::getUnqual(M.getContext()))),
+            "tsan.evconf.linked");
+        Cond = Cond ? B.CreateAnd(Cond, Linked) : Linked;
+      }
+      Instruction *ThenT = nullptr;
+      Instruction *ElseT = nullptr;
+      SplitBlockAndInsertIfThenElse(Cond, CI, &ThenT, &ElseT);
+      BasicBlock *Tail = ThenT->getSuccessor(0);
+      auto *ToClone = cast<CallInst>(CI->clone());
+      ToClone->setCalledFunction(C);
+      ToClone->insertBefore(ThenT);
+      CI->moveBefore(ElseT);
+      if (!CI->getType()->isVoidTy()) {
+        PHINode *PN = PHINode::Create(CI->getType(), 2, "tsan.evconf.ret");
+        PN->insertBefore(Tail->begin());
+        CI->replaceAllUsesWith(PN);
+        PN->addIncoming(ToClone, ThenT->getParent());
+        PN->addIncoming(CI, ElseT->getParent());
+      }
+      NumEvConfArgCalls++;
+      Changed = true;
+      break;
+    }
+  }
+  return Changed;
+}
+
+/// A50 L1, A54 L1/L2: a covered-arg clone, and any covered access through a
+/// parameter the summary names, trusts the summary's word that every call
+/// passes a covered pointer there, which holds for the calls the
+/// whole-program module had. Whenever this unit reads a summary with such
+/// claims it checks its own uses of the claimed functions: a direct call that
+/// passes an uncovered pointer at a claimed parameter, or any use of a claimed
+/// function other than as a callee (its address taken, so calls this unit
+/// cannot see), references an undefined symbol from a used array, so the link
+/// fails; under -tsan-summary-mismatch-fatal the compile fails at once.
+static bool checkEvConfSummaryCalls(Module &M) {
+  const EvConfSpec &S = evconfSpec();
+  const EvConfModuleInfo &MI = evconfModuleInfo(M, S);
+  if (MI.Claims.empty())
+    return false;
+  // Each claimed function's parameters, from the "<function> <n>" claims.
+  StringMap<SmallVector<unsigned, 2>> Claimed;
+  for (const auto &E : MI.Claims) {
+    auto [Fn, NoStr] = E.getKey().rsplit(' ');
+    unsigned No;
+    if (!NoStr.getAsInteger(10, No))
+      Claimed[Fn].push_back(No);
+  }
+  SmallVector<Constant *, 4> Mismatches;
+  std::string First;
+  auto mismatch = [&](const Twine &Sym, const Twine &Msg) {
+    const std::string Name = Sym.str();
+    errs() << "warning: " << EvConfSummaryFileName << ": " << Msg
+           << "; the link fails on " << Name << "\n";
+    if (First.empty())
+      First = Msg.str();
+    GlobalVariable *GV = M.getGlobalVariable(Name);
+    if (!GV)
+      GV = new GlobalVariable(M, Type::getInt8Ty(M.getContext()),
+                              /*isConstant=*/true, GlobalValue::ExternalLinkage,
+                              nullptr, Name);
+    Mismatches.push_back(GV);
+  };
+  // Every use of a claimed function, whatever this unit declares its type to
+  // be (A54b N1): a call, direct by its callee operand even through an
+  // unprototyped, variadic or conflicting declaration, is checked by operand
+  // position, a claimed parameter it does not pass counting as uncovered; any
+  // other use takes the function's address.
+  for (Function &F : M) {
+    const auto It = Claimed.find(F.getName());
+    if (It == Claimed.end())
+      continue;
+    bool AddrTaken = false;
+    for (const Use &U : F.uses()) {
+      const auto *CB = dyn_cast<CallBase>(U.getUser());
+      if (!CB || !CB->isCallee(&U)) {
+        AddrTaken = true;
+        continue;
+      }
+      for (unsigned N : It->second) {
+        if (N < CB->arg_size()) {
+          SmallPtrSet<const Value *, 16> Visited;
+          if (evconfCovered(CB->getArgOperand(N), S, MI.Args, Visited))
+            continue;
+        }
+        mismatch("__tsan_evconf_summary_mismatch." + F.getName() + "." +
+                     Twine(N),
+                 "it says every call of " + F.getName() +
+                     " passes a covered argument " + Twine(N) +
+                     ", but a call in " + CB->getFunction()->getName() +
+                     " does not");
+      }
+    }
+    if (AddrTaken)
+      mismatch("__tsan_evconf_summary_mismatch." + F.getName() + ".addr",
+               "it names parameters of " + F.getName() +
+                   ", whose address this unit takes");
+  }
+  if (Mismatches.empty())
+    return false;
+  if (tsanSummaryMismatchFatal())
+    report_fatal_error(Twine(EvConfSummaryFileName) + ": " + First,
+                       /*gen_crash_diag=*/false);
+  auto *ArrTy =
+      ArrayType::get(PointerType::getUnqual(M.getContext()), Mismatches.size());
+  appendToUsed(M, {new GlobalVariable(M, ArrTy, /*isConstant=*/true,
+                                      GlobalValue::PrivateLinkage,
+                                      ConstantArray::get(ArrTy, Mismatches),
+                                      "__tsan_evconf_summary_checks")});
+  return true;
 }
 
 /// The guard's "check now" value: any term of the spec says a hand-off path may
@@ -7664,18 +9044,1544 @@ PreservedAnalyses EvConfLatchPass::run(Module &M, ModuleAnalysisManager &) {
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
+/// The byte offset and size of member Member in the C struct Struct, by the
+/// module's debug info (DIF, filled from it; definitions, not forward
+/// declarations). Every definition of that name must agree, so a second struct
+/// of the name in the program is no answer (A57b L2).
+static std::optional<std::pair<uint64_t, uint64_t>>
+phaseDIMemberRange(const DebugInfoFinder &DIF, StringRef Struct, StringRef Member) {
+  std::optional<std::pair<uint64_t, uint64_t>> R;
+  for (const DIType *T : DIF.types()) {
+    const auto *CT = dyn_cast<DICompositeType>(T);
+    if (!CT || CT->getName() != Struct || CT->isForwardDecl() ||
+        CT->getTag() != dwarf::DW_TAG_structure_type)
+      continue;
+    std::optional<std::pair<uint64_t, uint64_t>> Here;
+    for (const DINode *E : CT->getElements())
+      if (const auto *DT = dyn_cast<DIDerivedType>(E);
+          DT && DT->getTag() == dwarf::DW_TAG_member && DT->getName() == Member)
+        Here = std::make_pair(DT->getOffsetInBits() / 8, DT->getSizeInBits() / 8);
+    if (!Here || (R && *R != *Here))
+      return std::nullopt;
+    R = Here;
+  }
+  return R;
+}
+static std::optional<uint64_t> phaseDIMemberOffset(const DebugInfoFinder &DIF,
+                                                   StringRef Struct,
+                                                   StringRef Member) {
+  if (auto R = phaseDIMemberRange(DIF, Struct, Member))
+    return R->first;
+  return std::nullopt;
+}
+
+/// Whether parameter No of F is used only to be freed: compared, or passed to
+/// libc's free or malloc_usable_size (which read no byte of the block: the
+/// free premise next to no-use-after-free), or to a defined function whose
+/// parameter obeys the same (dictVanillaFree, zfree).
+static bool phaseFreesOnly(const Function &F, unsigned No, unsigned Depth = 0) {
+  if (Depth > 4 || F.isDeclaration() || F.isInterposable() || No >= F.arg_size())
+    return false;
+  SmallVector<const Value *, 8> Work{F.getArg(No)};
+  SmallPtrSet<const Value *, 16> Seen;
+  while (!Work.empty()) {
+    const Value *V = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (const Use &U : V->uses()) {
+      const User *Usr = U.getUser();
+      // Against null only: another comparison yields bits of the address
+      // (A57 L1).
+      if (const auto *C = dyn_cast<ICmpInst>(Usr)) {
+        if (!isa<ConstantPointerNull>(C->getOperand(1 - U.getOperandNo())))
+          return false;
+        continue;
+      }
+      if (isa<BitCastInst>(Usr) || isa<PHINode>(Usr) || isa<SelectInst>(Usr)) {
+        Work.push_back(Usr);
+        continue;
+      }
+      const auto *CB = dyn_cast<CallBase>(Usr);
+      if (CB && (isa<DbgInfoIntrinsic>(CB) || CB->isLifetimeStartOrEnd()))
+        continue;
+      const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+      if (!Callee || !CB->isArgOperand(&U))
+        return false;
+      if (Callee->isDeclaration() && (Callee->getName() == "free" ||
+                                      Callee->getName() == "malloc_usable_size"))
+        continue;
+      if (Callee->isVarArg() || CB->getFunctionType() != Callee->getFunctionType() ||
+          !phaseFreesOnly(*Callee, CB->getArgOperandNo(&U), Depth + 1))
+        return false;
+    }
+  }
+  return true;
+}
+
+/// CFG-TABLE by a check rather than a premise (cfg-table-proof.md), on the
+/// linked program (-tsan-whole-program): whether the bytes of the config table
+/// G's entries (D: the member-pointer field's offset, S: the entry size), and
+/// of the copies its unit makes of them, are read only by G's own unit, and no
+/// member pointer's value reaches another unit, whole or in pieces. Why: the
+/// first route found against it.
+///
+/// A capability is a value that may point into an entry or a copy, with its
+/// offset in the entry when known. It starts at the table. It may be loaded
+/// from at a constant offset (a load overlapping the member pointer only as the
+/// whole field, whose value then stays an address in the unit), stored
+/// through, compared with null or another capability, derived from (GEP,
+/// cast, phi, select), copied whole into a fresh allocation (the copy is a
+/// capability), passed to a function of the unit or to an interface function
+/// its entries hold (all of the unit), added to a dict as the value, and
+/// freed. Every such use is in the unit. Every capability is also defined by
+/// the table, the unit's own memory, another capability, a dict's value, an
+/// array of entries, or a parameter or call result whose every source is one,
+/// so its bytes are the table's or were written through capabilities.
+/// A dict a capability is added to is a capability dict: created in the unit
+/// with a type that neither duplicates nor reads values (valDup null,
+/// valDestructor null or a function that only frees) and whose callbacks make
+/// no use of the dict, held in the unit's own global (null until the unit
+/// stores it) or a local, and passed only to the dict functions that store,
+/// find, iterate, delete and free; no other dict has its type, and the unit
+/// reads only its integer counters. A value read back from it (an entry's
+/// value slot, dictFetchValue) is a capability again. dict.c itself is trusted
+/// not to dereference a value or keep the dict, its entries or values but in
+/// its own tables: the premise P-DICT, far narrower than CFG-TABLE.
+static bool phaseProveConfigTable(Module &M, GlobalVariable &G, uint64_t D,
+                                  uint64_t S, std::string &Why) {
+  const DataLayout &DL = M.getDataLayout();
+  const DIFile *TU = phaseUnitOf(G);
+  if (!TU || G.isDeclaration() || !S) {
+    Why = "has no definition with debug info naming its unit";
+    return false;
+  }
+  if (phaseUnitSum(TU).empty()) {
+    Why = "has no source checksum to bind the record to";
+    return false;
+  }
+  if (G.hasSection() || isNamedOutsideProgram(G)) {
+    Why = "is named outside the program's IR";
+    return false;
+  }
+  uint64_t Stride, Count;
+  if (!phaseTableLayout(G, Stride, Count, Why) || Stride != S) {
+    Why = Why.empty() ? "has entries of another size than the spec's field"
+                      : Why;
+    return false;
+  }
+  DebugInfoFinder DIF;
+  DIF.processModule(M);
+  const auto ValRange = phaseDIMemberRange(DIF, "dictEntry", "v");
+  const std::optional<uint64_t> ValSlot =
+      ValRange ? std::optional<uint64_t>(ValRange->first) : std::nullopt;
+  const std::optional<uint64_t> ValDup =
+      phaseDIMemberOffset(DIF, "dictType", "valDup");
+  const std::optional<uint64_t> ValDtor =
+      phaseDIMemberOffset(DIF, "dictType", "valDestructor");
+  // The dict type's callbacks that dict.c hands the dict itself (A57 M2).
+  SmallVector<std::optional<uint64_t>, 6> DictArgCallbacks;
+  for (StringRef F : {"keyDup", "valDup", "keyCompare", "keyDestructor",
+                      "valDestructor", "dictEntryMetadataBytes"})
+    DictArgCallbacks.push_back(phaseDIMemberOffset(DIF, "dictType", F));
+  // A dict's integer members, the only bytes of it read in the unit: a pointer
+  // member read as an integer walks its tables by hand (A57 M3).
+  SmallVector<std::pair<uint64_t, uint64_t>, 4> DictInts;
+  for (StringRef F : {"ht_used", "rehashidx", "pauserehash", "ht_size_exp"})
+    if (auto R = phaseDIMemberRange(DIF, "dict", F))
+      DictInts.push_back(*R);
+  if (!ValRange || !ValDup || !ValDtor || DictInts.size() != 4 ||
+      any_of(DictArgCallbacks,
+             [](const std::optional<uint64_t> &O) { return !O; })) {
+    Why = "the debug info has no single layout of dict, dictEntry and dictType";
+    return false;
+  }
+  // A function at an offset in its entry that is not a multiple of the
+  // pointer size would escape the interface-field scan below (A57b N2): the
+  // constant C of Size bytes, its byte 0 at Base in an entry.
+  Type *FnPtrTy = PointerType::getUnqual(M.getContext());
+  const uint64_t PS = DL.getPointerSize();
+  auto MisalignedFn = [&](Constant *C, uint64_t Size, uint64_t Base) {
+    for (uint64_t O = 0; O + PS <= Size; ++O)
+      if ((Base + O) % S % PS)
+        if (Constant *F = ConstantFoldLoadFromConst(C, FnPtrTy, APInt(64, O), DL);
+            F && isa<Function>(F->stripPointerCasts()))
+          return true;
+    return false;
+  };
+  if (MisalignedFn(G.getInitializer(), Count * S, 0)) {
+    Why = "holds a function at an offset that is not a multiple of the "
+          "pointer size";
+    return false;
+  }
+  auto Fail = [&](const Instruction *I, const Twine &What) {
+    Why = (What + " in " + I->getFunction()->getName() + " (" +
+           phaseUnitName(phaseUnitOf(*I->getFunction())) + ")")
+              .str();
+    return false;
+  };
+  auto InUnit = [&](const Instruction *I) {
+    return phaseUnitOf(*I->getFunction()) == TU;
+  };
+  auto Mod = [&](int64_t X) { return ((X % int64_t(S)) + int64_t(S)) % int64_t(S); };
+
+  DenseMap<const Value *, std::optional<int64_t>> Cap;
+  SmallVector<const Value *, 32> Work;
+  auto AddCap = [&](const Value *V, std::optional<int64_t> Off) {
+    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V))
+      return; // no bytes
+    auto [It, New] = Cap.try_emplace(V, Off);
+    if (!New) {
+      if (!It->second || It->second == Off)
+        return;
+      It->second = std::nullopt; // reached at two offsets
+    }
+    Work.push_back(V);
+  };
+  // A holder: memory of the unit's own (a local, or a fresh allocation made
+  // in the unit) that an entry's address is stored into, read back as an
+  // entry (configSetCommand's set_configs), with the stored entries' offset.
+  DenseMap<const Value *, std::optional<int64_t>> Holder;
+  SmallVector<const Value *, 8> HWork;
+  auto AddHolder = [&](const Value *V, std::optional<int64_t> Off) {
+    auto [It, New] = Holder.try_emplace(V, Off);
+    if (!New) {
+      if (!It->second || It->second == Off)
+        return;
+      It->second = std::nullopt;
+    }
+    HWork.push_back(V);
+  };
+  auto FreshAlloc = [](const Function *F) {
+    return F && (F->getName() == "zmalloc" || F->getName() == "zcalloc" ||
+                 F->getName() == "malloc" || F->getName() == "calloc");
+  };
+  SmallPtrSet<const Value *, 16> Dicts, Iters, Entries;
+  SmallPtrSet<const GlobalVariable *, 4> DictHomes;
+  SmallVector<std::pair<const Value *, const Value *>, 16> Stores; // (address, value)
+  SmallVector<std::pair<const CallBase *, unsigned>, 8> Indirect;  // (call, argument)
+  SmallPtrSet<const Argument *, 16> MemberParams;
+  // For the checks once every capability is known: loads from capabilities
+  // at a known offset, comparisons (the compared value's operand number),
+  // values read back from capability dicts, and stores into holders.
+  SmallVector<std::pair<const LoadInst *, int64_t>, 32> CapLoads;
+  SmallVector<std::pair<const ICmpInst *, unsigned>, 16> CapCmps, HolderCmps,
+      DictCmps;
+  SmallPtrSet<const Value *, 16> FromDict;
+  SmallVector<const StoreInst *, 8> HolderStores;
+  SmallVector<const MemTransferInst *, 8> CopySrcs; // whole copies of entries
+  SmallVector<const Instruction *, 16> CapStores;    // stores and memsets into entries
+
+  // A member pointer's value: an address in the unit, as phaseMemberPtrUses,
+  // but never followed out of the unit.
+  std::function<std::optional<std::string>(const Value *)> MemberStays =
+      [&](const Value *V0) -> std::optional<std::string> {
+    SmallVector<const Value *, 8> W{V0};
+    SmallPtrSet<const Value *, 16> Seen;
+    while (!W.empty()) {
+      const Value *V = W.pop_back_val();
+      if (!Seen.insert(V).second)
+        continue;
+      for (const Use &U : V->uses()) {
+        const auto *I = dyn_cast<Instruction>(U.getUser());
+        if (!I)
+          return std::string("is used by a constant");
+        if (!InUnit(I))
+          return "reaches " + I->getFunction()->getName().str();
+        if (isa<LoadInst>(I))
+          continue;
+        // Against null only: another comparison yields bits of the address
+        // (A57 L1).
+        if (isa<ICmpInst>(I)) {
+          if (!isa<ConstantPointerNull>(I->getOperand(1 - U.getOperandNo())))
+            return std::string("is compared with something other than null");
+          continue;
+        }
+        if (const auto *SI = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() == SI->getPointerOperandIndex())
+            continue;
+          return std::string("is stored to memory");
+        }
+        if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
+            isa<PHINode>(I) || isa<SelectInst>(I)) {
+          W.push_back(I);
+          continue;
+        }
+        if (const auto *CB = dyn_cast<CallBase>(I)) {
+          if (isa<DbgInfoIntrinsic>(CB) || CB->isLifetimeStartOrEnd())
+            continue;
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee && !Callee->isDeclaration() && CB->isArgOperand(&U) &&
+              phaseUnitOf(*Callee) == TU && !Callee->isInterposable() &&
+              Callee->hasExactDefinition() && !Callee->isVarArg() &&
+              CB->getFunctionType() == Callee->getFunctionType()) {
+            const Argument *A = Callee->getArg(CB->getArgOperandNo(&U));
+            if (MemberParams.insert(A).second)
+              if (auto Bad = MemberStays(A))
+                return Bad;
+            continue;
+          }
+          return "is passed to " + (Callee ? Callee->getName().str()
+                                           : std::string("a call through a pointer"));
+        }
+        return "escapes through " + std::string(I->getOpcodeName());
+      }
+    }
+    return std::nullopt;
+  };
+
+  // dict.c: the one beside the table's source, not another file of that name
+  // (A57 L2).
+  const std::string TUDir = phaseUnitDir(TU);
+  auto DictCallee = [&](const CallBase *CB) -> StringRef {
+    const Function *F = CB->getCalledFunction();
+    const DIFile *U = F && !F->isDeclaration() ? phaseUnitOf(*F) : nullptr;
+    return U && phaseUnitName(U) == "dict.c" && phaseUnitDir(U) == TUDir
+               ? F->getName()
+               : StringRef();
+  };
+  // The dict type T a capability dict is created with: no valDup, a
+  // valDestructor that only frees, and no callback that uses the dict it is
+  // handed (dict.c passes it to all that take it: A57 M2).
+  SmallPtrSet<const GlobalVariable *, 4> DictTypes;
+  auto TypeOk = [&](const Value *T) {
+    const auto *TG = dyn_cast<GlobalVariable>(T->stripPointerCasts());
+    if (!TG || !TG->hasDefinitiveInitializer() || TG->hasSection() ||
+        isNamedOutsideProgram(*TG) || !ValDup || !ValDtor)
+      return false;
+    // Its initializer is what every dict of the type sees only if nothing
+    // writes it: every use, in any unit, reads it or creates a dict with it,
+    // and unless the type is constant, a dict of the unit's (each a
+    // capability dict, checked once they are all known): another dict of
+    // the type could rewrite it through its own type pointer.
+    for (const User *U : TG->users()) {
+      const auto *I = dyn_cast<Instruction>(U);
+      const auto *CB = dyn_cast_or_null<CallBase>(I);
+      if (const auto *L = dyn_cast_or_null<LoadInst>(I);
+          L && L->getPointerOperand() == TG)
+        continue;
+      if (!CB || DictCallee(CB) != "dictCreate" || CB->getCalledOperand() == TG ||
+          (!TG->isConstant() && !InUnit(CB)))
+        return false;
+    }
+    Type *PtrTy = PointerType::getUnqual(M.getContext());
+    Constant *Init = const_cast<Constant *>(TG->getInitializer());
+    auto Field = [&](uint64_t Off) {
+      return ConstantFoldLoadFromConst(Init, PtrTy, APInt(64, Off), DL);
+    };
+    Constant *Dup = Field(*ValDup);
+    Constant *Dtor = Field(*ValDtor);
+    if (!Dup || !Dtor || !Dup->isNullValue())
+      return false;
+    if (!Dtor->isNullValue()) {
+      const auto *DF = dyn_cast<Function>(Dtor->stripPointerCasts());
+      if (!DF || DF->arg_size() != 2 || !phaseFreesOnly(*DF, 1))
+        return false;
+    }
+    for (const std::optional<uint64_t> &CO : DictArgCallbacks) {
+      Constant *C = CO ? Field(*CO) : nullptr;
+      if (!C)
+        return false;
+      if (C->isNullValue())
+        continue;
+      const auto *CF = dyn_cast<Function>(C->stripPointerCasts());
+      if (!CF || CF->isDeclaration() || CF->isInterposable() ||
+          !CF->hasExactDefinition() || CF->arg_size() < 1 ||
+          !CF->getArg(0)->use_empty())
+        return false;
+    }
+    DictTypes.insert(TG);
+    return true;
+  };
+  // Where a capability dict comes from: a load of a global of the unit that
+  // only ever holds dictCreate(T) results, or a dictCreate(T) of the unit.
+  auto AddDictOrigin = [&](const Value *DV, const Instruction *At) -> bool {
+    const Value *O = DV->stripPointerCasts();
+    if (const auto *CB = dyn_cast<CallBase>(O);
+        CB && DictCallee(CB) == "dictCreate" && CB->arg_size() >= 1) {
+      if (!InUnit(CB) || !TypeOk(CB->getArgOperand(0)))
+        return Fail(At, "adds an entry to a dict whose type may duplicate or "
+                        "read its values");
+      Dicts.insert(CB);
+      return true;
+    }
+    const auto *LI = dyn_cast<LoadInst>(O);
+    const auto *GD =
+        LI ? dyn_cast<GlobalVariable>(LI->getPointerOperand()->stripPointerCasts())
+           : nullptr;
+    if (!GD || GD->isDeclaration() || GD->hasSection() || isNamedOutsideProgram(*GD))
+      return Fail(At, "adds an entry to a dict of unknown origin");
+    // It holds no dict before the unit stores one (A57 H1).
+    if (!GD->hasDefinitiveInitializer() || GD->isExternallyInitialized() ||
+        GD->isInterposable() || !GD->getInitializer()->isNullValue())
+      return Fail(At, "adds an entry to " + GD->getName() +
+                          ", which may hold a dict before the unit stores one");
+    if (!DictHomes.insert(GD).second)
+      return true;
+    for (const User *U : GD->users()) {
+      const auto *I = dyn_cast<Instruction>(U);
+      if (!I || !InUnit(I))
+        return Fail(At, "adds an entry to " + GD->getName() +
+                            ", which another unit names");
+      if (const auto *L = dyn_cast<LoadInst>(I);
+          L && L->getPointerOperand() == GD) {
+        Dicts.insert(L);
+        continue;
+      }
+      const auto *SI = dyn_cast<StoreInst>(I);
+      const auto *New = SI && SI->getPointerOperand() == GD
+                            ? dyn_cast<CallBase>(SI->getValueOperand())
+                            : nullptr;
+      if (!New || DictCallee(New) != "dictCreate" || New->arg_size() < 1 ||
+          !TypeOk(New->getArgOperand(0)))
+        return Fail(I, GD->getName() + " gets something other than a dict "
+                                       "created with a type that never reads "
+                                       "values");
+      // The created dict's other uses are a capability dict's too (A57 H1).
+      Dicts.insert(New);
+    }
+    return true;
+  };
+
+  // The functions an entry's field at offset Fo may hold: the table's
+  // initializer there, and what is stored there through capabilities (each
+  // capability's bytes are one or the other, checked below). Null, or why not.
+  auto FieldTargets = [&](int64_t Fo, SmallPtrSetImpl<const Function *> &Targets)
+      -> const char * {
+    for (uint64_t K = 0; K < Count; ++K) {
+      Constant *C = ConstantFoldLoadFromConst(G.getInitializer(), FnPtrTy,
+                                              APInt(64, K * S + Fo), DL);
+      if (!C)
+        return "the table's interface field cannot be read";
+      if (C->isNullValue())
+        continue;
+      const auto *F = dyn_cast<Function>(C->stripPointerCasts());
+      if (!F)
+        return "the table's interface field holds something other than a "
+               "function";
+      Targets.insert(F);
+    }
+    for (const auto &[Addr, Val] : Stores) {
+      const std::optional<int64_t> SO = Cap.lookup(Addr);
+      const int64_t Size = DL.getTypeStoreSize(Val->getType());
+      if (SO && (Fo < *SO || Fo >= *SO + Size))
+        continue; // another field
+      const Value *Held = Val;
+      if (!SO || *SO != Fo || Size != int64_t(DL.getPointerSize())) {
+        // A wider store over the field, or one at an unknown offset: its
+        // value at the field, if it is a constant whose bytes there tell.
+        auto *CV = dyn_cast<Constant>(const_cast<Value *>(Val));
+        Held = CV && SO ? ConstantFoldLoadFromConst(CV, FnPtrTy,
+                                                    APInt(64, Fo - *SO), DL)
+                        : nullptr;
+        if (!Held)
+          return "an entry's interface field may be written with something "
+                 "other than a function";
+      }
+      if (const auto *HC = dyn_cast<Constant>(Held); HC && HC->isNullValue())
+        continue; // no function: never called
+      const auto *F = dyn_cast<Function>(Held->stripPointerCasts());
+      if (!F)
+        return "an entry's interface field may be written with something "
+               "other than a function";
+      Targets.insert(F);
+    }
+    return nullptr;
+  };
+
+  AddCap(&G, 0);
+  bool Changed = true; // a round finds capabilities through dicts and interfaces
+  while (Changed) {
+    Changed = false;
+    // Capabilities.
+    while (!Work.empty()) {
+      const Value *V = Work.pop_back_val();
+      const std::optional<int64_t> Off = Cap.lookup(V);
+      // A parameter that may hold an entry: what its direct calls pass is the
+      // same object, and their earlier stores into it are its contents.
+      if (const auto *A = dyn_cast<Argument>(V))
+        for (const User *FU : A->getParent()->users())
+          if (const auto *Call = dyn_cast<CallBase>(FU);
+              Call && Call->getCalledOperand() == A->getParent() &&
+              A->getArgNo() < Call->arg_size())
+            AddCap(Call->getArgOperand(A->getArgNo()), Off);
+      for (const Use &U : V->uses()) {
+        const User *Usr = U.getUser();
+        if (const auto *CE = dyn_cast<ConstantExpr>(Usr)) {
+          if (CE->getOpcode() == Instruction::GetElementPtr) {
+            const auto *GEP = cast<GEPOperator>(CE);
+            APInt C(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+            AddCap(CE, GEP->accumulateConstantOffset(DL, C) && Off
+                           ? std::optional<int64_t>(Mod(*Off + C.getSExtValue()))
+                           : std::nullopt);
+          } else if (CE->isCast() && CE->getType()->isPointerTy())
+            AddCap(CE, Off);
+          else {
+            Why = "an entry's address is used by a constant expression";
+            return false;
+          }
+          continue;
+        }
+        const auto *I = dyn_cast<Instruction>(Usr);
+        if (!I) {
+          Why = "an entry's address is held by another global's initializer";
+          return false;
+        }
+        if (!InUnit(I))
+          return Fail(I, "an entry or a copy is used");
+        if (const auto *LI = dyn_cast<LoadInst>(I)) {
+          const uint64_t Size = DL.getTypeStoreSize(LI->getType());
+          if (!Off)
+            return Fail(I, "an entry is loaded from at an unknown offset");
+          if (*Off < int64_t(D + 8) && *Off + int64_t(Size) > int64_t(D)) {
+            if (*Off != int64_t(D) || Size != 8 || !LI->getType()->isPointerTy())
+              return Fail(I, "a load covers part of the member-pointer field");
+            if (auto Bad = MemberStays(LI))
+              return Fail(I, "a member pointer " + *Bad);
+          }
+          CapLoads.push_back({LI, Mod(*Off)});
+          continue;
+        }
+        if (const auto *SI = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() == SI->getPointerOperandIndex()) {
+            Stores.push_back({V, SI->getValueOperand()});
+            CapStores.push_back(SI);
+            continue;
+          }
+          // The address itself, stored: only into a holder of the unit.
+          const Value *Obj = getUnderlyingObject(SI->getPointerOperand(), 0);
+          const auto *Alloc = dyn_cast<CallBase>(Obj);
+          if (!(isa<AllocaInst>(Obj) ||
+                (Alloc && FreshAlloc(Alloc->getCalledFunction()))) ||
+              !InUnit(cast<Instruction>(Obj)))
+            return Fail(I, "an entry's address is stored to memory");
+          AddHolder(Obj, Off);
+          continue;
+        }
+        if (const auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+          const unsigned Bits = DL.getIndexTypeSizeInBits(GEP->getType());
+          MapVector<Value *, APInt> Vars;
+          APInt C(Bits, 0);
+          bool Whole = GEP->collectOffset(DL, Bits, Vars, C);
+          for (const auto &[Var, Scale] : Vars)
+            Whole &= Scale.getSExtValue() % int64_t(S) == 0;
+          AddCap(GEP, Whole && Off ? std::optional<int64_t>(Mod(*Off + C.getSExtValue()))
+                                   : std::nullopt);
+          continue;
+        }
+        if (isa<BitCastInst>(I) || isa<AddrSpaceCastInst>(I) || isa<PHINode>(I) ||
+            isa<SelectInst>(I) || isa<FreezeInst>(I)) {
+          AddCap(I, Off);
+          continue;
+        }
+        if (const auto *C = dyn_cast<ICmpInst>(I)) {
+          CapCmps.push_back({C, U.getOperandNo()});
+          continue;
+        }
+        if (const auto *MT = dyn_cast<MemTransferInst>(I)) {
+          if (U.getOperandNo() == 0) {
+            // Written into: what the source holds (an interface function, a
+            // member pointer) the entry holds now, so the source is one too.
+            AddCap(MT->getSource(), Off);
+            continue;
+          }
+          const auto *Len = dyn_cast<ConstantInt>(MT->getLength());
+          const auto *Dst = dyn_cast<CallBase>(MT->getDest()->stripPointerCasts());
+          const Function *DF = Dst ? Dst->getCalledFunction() : nullptr;
+          // One entry's memory, no more (A57c N1a).
+          const auto *DSz = DF && Dst->arg_size() == 1
+                                ? dyn_cast<ConstantInt>(Dst->getArgOperand(0))
+                                : nullptr;
+          if (!Off || *Off != 0 || !Len || Len->getZExtValue() != S || !DF ||
+              !(DF->getName() == "zmalloc" || DF->getName() == "malloc") || !DSz ||
+              DSz->getZExtValue() != S)
+            return Fail(I, "an entry is copied other than whole into a fresh "
+                           "allocation");
+          CopySrcs.push_back(MT);
+          AddCap(Dst, 0);
+          continue;
+        }
+        if (const auto *MS = dyn_cast<MemSetInst>(I); MS && U.getOperandNo() == 0) {
+          CapStores.push_back(MS);
+          continue;
+        }
+        if (const auto *CB = dyn_cast<CallBase>(I)) {
+          if (isa<DbgInfoIntrinsic>(CB) || CB->isLifetimeStartOrEnd())
+            continue;
+          if (!CB->isArgOperand(&U))
+            return Fail(I, "an entry is used as a callee");
+          const unsigned No = CB->getArgOperandNo(&U);
+          const Function *Callee = CB->getCalledFunction();
+          if (!Callee) {
+            Indirect.push_back({CB, No});
+            continue;
+          }
+          if ((DictCallee(CB) == "dictAdd" || DictCallee(CB) == "dictReplace") &&
+              No == 2) {
+            if (!Off || *Off != 0)
+              return Fail(I, "a dict gets a pointer into the middle of an entry");
+            if (!AddDictOrigin(CB->getArgOperand(0), I))
+              return false;
+            continue;
+          }
+          if (phaseFreesOnly(*Callee, No) ||
+              (Callee->isDeclaration() && Callee->getName() == "free"))
+            continue;
+          if (!Callee->isDeclaration() && phaseUnitOf(*Callee) == TU &&
+              !Callee->isInterposable() && Callee->hasExactDefinition() &&
+              !Callee->isVarArg() && CB->getFunctionType() == Callee->getFunctionType()) {
+            AddCap(Callee->getArg(No), Off);
+            continue;
+          }
+          return Fail(I, "an entry is passed to " + Callee->getName());
+        }
+        if (isa<ReturnInst>(I)) {
+          const Function *F = I->getFunction();
+          for (const User *FU : F->users()) {
+            const auto *Call = dyn_cast<CallBase>(FU);
+            if (!Call || Call->getCalledOperand() != F)
+              return Fail(I, "a function returning an entry has its address taken");
+            AddCap(Call, Off);
+          }
+          continue;
+        }
+        return Fail(I, "an entry is used by " + Twine(I->getOpcodeName()));
+      }
+    }
+    // Holders: read back as entries; indexed, compared, zeroed, freed, or
+    // passed to a function of the unit; nothing else.
+    while (!HWork.empty()) {
+      const Value *H = HWork.pop_back_val();
+      const std::optional<int64_t> HO = Holder.lookup(H);
+      if (const auto *A = dyn_cast<Argument>(H))
+        for (const User *FU : A->getParent()->users())
+          if (const auto *Call = dyn_cast<CallBase>(FU);
+              Call && Call->getCalledOperand() == A->getParent() &&
+              A->getArgNo() < Call->arg_size())
+            AddHolder(Call->getArgOperand(A->getArgNo()), HO);
+      for (const Use &U : H->uses()) {
+        const auto *I = dyn_cast<Instruction>(U.getUser());
+        if (!I) {
+          Why = "an array of entries is used by a constant";
+          return false;
+        }
+        if (!InUnit(I))
+          return Fail(I, "an array of entries is used");
+        if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) || isa<PHINode>(I) ||
+            isa<SelectInst>(I)) {
+          AddHolder(I, HO);
+          continue;
+        }
+        if (const auto *LI = dyn_cast<LoadInst>(I)) {
+          if (!LI->getType()->isPointerTy())
+            return Fail(I, "an array of entries is read as something other than "
+                           "pointers");
+          AddCap(LI, HO);
+          continue;
+        }
+        if (const auto *SI = dyn_cast<StoreInst>(I)) {
+          if (U.getOperandNo() == SI->getPointerOperandIndex()) {
+            // An element written: an entry or null, checked once every
+            // capability is known (A57 M1).
+            HolderStores.push_back(SI);
+            continue;
+          }
+          return Fail(I, "an array of entries has its address stored");
+        }
+        if (const auto *C = dyn_cast<ICmpInst>(I)) {
+          HolderCmps.push_back({C, U.getOperandNo()});
+          continue;
+        }
+        if (const auto *MS = dyn_cast<MemSetInst>(I); MS && U.getOperandNo() == 0)
+          continue;
+        if (const auto *CB = dyn_cast<CallBase>(I)) {
+          if (isa<DbgInfoIntrinsic>(CB) || CB->isLifetimeStartOrEnd())
+            continue;
+          const Function *Callee = CB->getCalledFunction();
+          if (Callee && CB->isArgOperand(&U)) {
+            const unsigned No = CB->getArgOperandNo(&U);
+            if (phaseFreesOnly(*Callee, No) ||
+                (Callee->isDeclaration() && Callee->getName() == "free"))
+              continue;
+            if (!Callee->isDeclaration() && phaseUnitOf(*Callee) == TU &&
+                !Callee->isInterposable() && Callee->hasExactDefinition() &&
+                !Callee->isVarArg() &&
+                CB->getFunctionType() == Callee->getFunctionType()) {
+              AddHolder(Callee->getArg(No), HO);
+              continue;
+            }
+          }
+          return Fail(I, "an array of entries is passed to " +
+                             (Callee ? Callee->getName()
+                                     : StringRef("a call through a pointer")));
+        }
+        return Fail(I, "an array of entries is used by " +
+                           Twine(I->getOpcodeName()));
+      }
+    }
+    // Capability dicts, their iterators and entries.
+    SmallVector<const Value *, 16> DW(Dicts.begin(), Dicts.end());
+    SmallPtrSet<const Value *, 16> DSeen;
+    while (!DW.empty()) {
+      const Value *V = DW.pop_back_val();
+      if (!DSeen.insert(V).second)
+        continue;
+      const bool IsDict = Dicts.contains(V), IsIter = Iters.contains(V);
+      SmallPtrSetImpl<const Value *> &Kind = IsDict ? Dicts : IsIter ? Iters : Entries;
+      for (const Use &U : V->uses()) {
+        const auto *I = dyn_cast<Instruction>(U.getUser());
+        if (!I) {
+          Why = "a config dict, iterator or entry is used by a constant";
+          return false;
+        }
+        if (!InUnit(I))
+          return Fail(I, "a config dict, iterator or entry is used");
+        if (const auto *C = dyn_cast<ICmpInst>(I)) {
+          DictCmps.push_back({C, U.getOperandNo()});
+          continue;
+        }
+        if (isa<BitCastInst>(I) || isa<PHINode>(I) || isa<SelectInst>(I)) {
+          Kind.insert(I);
+          DW.push_back(I);
+          continue;
+        }
+        if (const auto *SI = dyn_cast<StoreInst>(I)) {
+          if (IsDict && U.getOperandNo() == 0 &&
+              DictHomes.contains(dyn_cast<GlobalVariable>(
+                  SI->getPointerOperand()->stripPointerCasts())))
+            continue;
+          return Fail(I, "a config dict, iterator or entry is stored to memory");
+        }
+        if (const auto *CB = dyn_cast<CallBase>(I)) {
+          if (isa<DbgInfoIntrinsic>(CB))
+            continue;
+          const StringRef N = DictCallee(CB);
+          const bool Arg0 = CB->isArgOperand(&U) && CB->getArgOperandNo(&U) == 0;
+          if (IsDict && Arg0) {
+            if (N == "dictFind") {
+              if (Entries.insert(CB).second)
+                DW.push_back(CB);
+              continue;
+            }
+            if (N == "dictFetchValue") {
+              FromDict.insert(CB);
+              AddCap(CB, 0);
+              continue;
+            }
+            if (N == "dictGetIterator" || N == "dictGetSafeIterator") {
+              if (Iters.insert(CB).second)
+                DW.push_back(CB);
+              continue;
+            }
+            if (N == "dictAdd" || N == "dictReplace") {
+              // Every value of the dict is read back as an entry, so whatever
+              // is added is one: its contents (interface functions written
+              // when it was built) count.
+              AddCap(CB->getArgOperand(2), 0);
+              continue;
+            }
+            if (N == "dictDelete" || N == "dictRelease" || N == "dictExpand" ||
+                N == "dictTryExpand" || N == "dictResize")
+              continue;
+            // dictEmpty hands its callback the dict (A57 M2): none.
+            if (N == "dictEmpty" && CB->arg_size() == 2 &&
+                isa<ConstantPointerNull>(CB->getArgOperand(1)))
+              continue;
+          }
+          if (IsIter && Arg0) {
+            if (N == "dictNext") {
+              if (Entries.insert(CB).second)
+                DW.push_back(CB);
+              continue;
+            }
+            if (N == "dictReleaseIterator")
+              continue;
+          }
+          return Fail(I, "a config dict, iterator or entry is passed to " +
+                             (N.empty() ? StringRef("a function outside dict.c's list")
+                                        : N));
+        }
+        // The dict's own counters (dictSize): integers read inside its integer
+        // members. Its pointers, read in any type, could walk its tables by
+        // hand (A57 M3). An entry: its key (at its own address, ending before
+        // the value slot) or its value slot, read.
+        auto Slot = [&](const Value *Ptr) -> std::optional<uint64_t> {
+          if (Ptr == V)
+            return 0;
+          const auto *GEP = dyn_cast<GetElementPtrInst>(Ptr);
+          APInt C(64, 0);
+          if (!GEP || GEP->getPointerOperand() != V ||
+              !GEP->accumulateConstantOffset(DL, C))
+            return std::nullopt;
+          return C.getZExtValue();
+        };
+        // Whether Ptr (the dict, the entry, or offset At from it) is only
+        // read, each read inside one of the members it may read.
+        auto ReadOnly = [&](const Value *Ptr, uint64_t At) -> bool {
+          SmallVector<const LoadInst *, 4> Loads;
+          if (const auto *LI = dyn_cast<LoadInst>(I); LI && Ptr == V)
+            Loads.push_back(LI);
+          else
+            for (const User *PU : Ptr->users()) {
+              const auto *LI = dyn_cast<LoadInst>(PU);
+              if (!LI || LI->getPointerOperand() != Ptr)
+                return false;
+              Loads.push_back(LI);
+            }
+          for (const LoadInst *LI : Loads) {
+            const uint64_t Size = DL.getTypeStoreSize(LI->getType());
+            if (IsDict) {
+              if (!LI->getType()->isIntegerTy() ||
+                  none_of(DictInts, [&](const std::pair<uint64_t, uint64_t> &R) {
+                    return At >= R.first && At + Size <= R.first + R.second;
+                  }))
+                return false;
+              continue;
+            }
+            if (At == 0 && Size <= *ValSlot)
+              continue; // the key
+            if (At != *ValSlot || Size > ValRange->second)
+              return false;
+            // The value: an entry again.
+            FromDict.insert(LI);
+            AddCap(LI, 0);
+          }
+          return true;
+        };
+        if (!IsIter && (isa<LoadInst>(I) || isa<GetElementPtrInst>(I))) {
+          const Value *Ptr = isa<LoadInst>(I) ? V : I;
+          const std::optional<uint64_t> At = Slot(Ptr);
+          if (At && (IsDict || ValSlot) && ReadOnly(Ptr, *At))
+            continue;
+        }
+        return Fail(I, "a config dict, iterator or entry is used by " +
+                           Twine(I->getOpcodeName()));
+      }
+    }
+    // Interface calls: the callee is loaded from an entry's field at a known
+    // offset, and every value that field ever holds (the table's initializer,
+    // stores into entries) is a function of the unit.
+    for (const auto &[CB, No] : Indirect) {
+      const auto *L = dyn_cast<LoadInst>(CB->getCalledOperand()->stripPointerCasts());
+      const auto It = L ? Cap.find(L->getPointerOperand()) : Cap.end();
+      if (It == Cap.end() || !It->second)
+        return Fail(CB, "an entry is passed through a function pointer that is "
+                        "not an entry's own field");
+      SmallPtrSet<const Function *, 8> Targets;
+      if (const char *Bad = FieldTargets(Mod(*It->second), Targets))
+        return Fail(CB, Bad);
+      for (const Function *F : Targets) {
+        if (F->isDeclaration() || phaseUnitOf(*F) != TU || F->isVarArg() ||
+            F->isInterposable() || No >= F->arg_size() ||
+            F->getFunctionType() != CB->getFunctionType())
+          return Fail(CB, "an entry is passed to " + F->getName() +
+                              " through its interface");
+        AddCap(F->getArg(No), Cap.lookup(CB->getArgOperand(No)));
+      }
+    }
+    // Another round while the holders, dicts or interfaces found more.
+    Changed = !Work.empty() || !HWork.empty();
+  }
+
+  // Every capability, holder, dict, iterator and entry is now known. Where
+  // each comes from (A57 H1, M1): the walk above follows uses, so a value it
+  // reached may also be defined by something it never saw, and then its
+  // bytes (interface functions, a member pointer) are not the table's.
+  auto FailAt = [&](const Value *V, const Twine &What) {
+    if (const auto *I = dyn_cast<Instruction>(V))
+      return Fail(I, What);
+    if (const auto *A = dyn_cast<Argument>(V))
+      Why = (What + " in " + A->getParent()->getName() + " (" +
+             phaseUnitName(phaseUnitOf(*A->getParent())) + ")")
+                .str();
+    else
+      Why = (What + " (" + V->getName() + ")").str();
+    return false;
+  };
+  auto Nullish = [](const Value *X) {
+    // Not undef: that is no value, and may hold anything (A57b N1).
+    return isa<ConstantPointerNull>(X);
+  };
+  // A cast, GEP, freeze, phi or select of values of the kind In accepts.
+  auto Derived = [&](const Value *V, function_ref<bool(const Value *)> In) {
+    if (const auto *GEP = dyn_cast<GEPOperator>(V))
+      return In(GEP->getPointerOperand());
+    if (isa<BitCastInst>(V) || isa<AddrSpaceCastInst>(V) || isa<FreezeInst>(V))
+      return In(cast<Instruction>(V)->getOperand(0));
+    if (const auto *CE = dyn_cast<ConstantExpr>(V); CE && CE->isCast())
+      return In(CE->getOperand(0));
+    if (const auto *Phi = dyn_cast<PHINode>(V))
+      return all_of(Phi->incoming_values(),
+                    [&](const Value *X) { return Nullish(X) || In(X); });
+    if (const auto *Sel = dyn_cast<SelectInst>(V))
+      return (Nullish(Sel->getTrueValue()) || In(Sel->getTrueValue())) &&
+             (Nullish(Sel->getFalseValue()) || In(Sel->getFalseValue()));
+    return false;
+  };
+  auto InCap = [&](const Value *X) { return Cap.count(X) != 0; };
+  auto InHolder = [&](const Value *X) { return Holder.count(X) != 0; };
+  auto OwnMemory = [&](const Value *V) {
+    if (const auto *AI = dyn_cast<AllocaInst>(V))
+      return InUnit(AI);
+    const auto *CB = dyn_cast<CallBase>(V);
+    return CB && FreshAlloc(CB->getCalledFunction()) && InUnit(CB);
+  };
+  // Whether a function's address appears only in the table's initializer.
+  std::function<bool(const Constant *)> OnlyInTable = [&](const Constant *C) {
+    for (const User *U : C->users()) {
+      if (U == &G)
+        continue;
+      const auto *UC = dyn_cast<Constant>(U);
+      if (!UC || isa<GlobalValue>(UC) || !OnlyInTable(UC))
+        return false;
+    }
+    return !C->use_empty();
+  };
+  // A parameter: every call of its function passes a value of the kind (each
+  // direct call's argument was added as one); the address of a function that
+  // takes an entry is only in the table or stored into an entry, so it is
+  // called otherwise only through an interface field (checked below).
+  auto ParamOk = [&](const Argument *A, bool Iface) -> bool {
+    const Function *F = A->getParent();
+    for (const Use &U : F->uses()) {
+      const User *Usr = U.getUser();
+      if (const auto *Call = dyn_cast<CallBase>(Usr); Call && Call->isCallee(&U)) {
+        if (Call->getFunctionType() != F->getFunctionType())
+          return FailAt(Call, F->getName() + ", which takes an entry, is called "
+                                             "with another type");
+        continue;
+      }
+      if (Iface) {
+        if (const auto *C = dyn_cast<Constant>(Usr); C && OnlyInTable(C))
+          continue;
+        if (const auto *SI = dyn_cast<StoreInst>(Usr);
+            SI && SI->getValueOperand() == F && InCap(SI->getPointerOperand()))
+          continue;
+      }
+      return FailAt(A, F->getName() + ", which takes an entry, has its address "
+                                      "taken other than in an entry's "
+                                      "interface");
+    }
+    return true;
+  };
+  auto UnitFunction = [&](const CallBase *CB) -> const Function * {
+    const Function *F = CB->getCalledFunction();
+    return F && !F->isDeclaration() && phaseUnitOf(*F) == TU &&
+                   !F->isInterposable() && F->hasExactDefinition() &&
+                   CB->getFunctionType() == F->getFunctionType()
+               ? F
+               : nullptr;
+  };
+  // Memory the unit allocates (A57b N1): what is written into it from its
+  // allocation (an alloca: each lifetime start) to its first other use in that
+  // block. Zeroed memory (zcalloc, calloc) is written whole.
+  struct Prefix {
+    SmallVector<std::pair<int64_t, int64_t>, 8> Written;
+    // The integer constants it holds at the prefix's end, by offset (size,
+    // value), and the prefix's writes.
+    std::map<int64_t, std::pair<uint64_t, APInt>> Consts;
+    SmallPtrSet<const Instruction *, 16> Writes;
+    void forget(int64_t Lo, int64_t Hi) {
+      for (auto It = Consts.begin(); It != Consts.end();)
+        It = It->first < Hi && Lo < It->first + int64_t(It->second.first)
+                 ? Consts.erase(It)
+                 : std::next(It);
+    }
+    bool covers(int64_t Lo, int64_t Hi) const { // every byte, by any write
+      for (int64_t B = Lo; B < Hi; ++B)
+        if (none_of(Written, [&](const std::pair<int64_t, int64_t> &R) {
+              return R.first <= B && B < R.second;
+            }))
+          return false;
+      return true;
+    }
+  };
+  auto AllocSize = [&](const Instruction *I, bool &Zeroed) -> std::optional<uint64_t> {
+    Zeroed = false;
+    if (const auto *AI = dyn_cast<AllocaInst>(I)) {
+      if (std::optional<TypeSize> Sz = AI->getAllocationSize(DL); Sz && !Sz->isScalable())
+        return Sz->getFixedValue();
+      return std::nullopt;
+    }
+    const auto *CB = cast<CallBase>(I);
+    const StringRef N = CB->getCalledFunction()->getName();
+    Zeroed = N == "zcalloc" || N == "calloc";
+    if (const auto *Sz = dyn_cast<ConstantInt>(CB->getArgOperand(0)); Sz && !Zeroed)
+      return Sz->getZExtValue();
+    return std::nullopt; // zeroed: no size needed
+  };
+  auto StartsOf = [&](const Instruction *I) {
+    SmallVector<const Instruction *, 2> Starts;
+    if (isa<AllocaInst>(I))
+      for (const User *U : I->users())
+        if (const auto *II = dyn_cast<IntrinsicInst>(U);
+            II && II->getIntrinsicID() == Intrinsic::lifetime_start)
+          Starts.push_back(II);
+    if (Starts.empty())
+      Starts.push_back(I);
+    return Starts;
+  };
+  // Whether undef or poison may reach V through phi, select, freeze, casts or
+  // arithmetic: an uninitialized local, after promotion (A57c N1d). Call
+  // results, arguments and loads count as values.
+  auto MaybeUndef = [](const Value *V0) {
+    SmallVector<const Value *, 8> W{V0};
+    SmallPtrSet<const Value *, 16> Seen;
+    while (!W.empty()) {
+      const Value *X = W.pop_back_val();
+      if (!Seen.insert(X).second)
+        continue;
+      if (isa<UndefValue>(X))
+        return true;
+      if (isa<ConstantExpr>(X) || isa<ConstantAggregate>(X) || isa<PHINode>(X) ||
+          isa<SelectInst>(X) || isa<FreezeInst>(X) || isa<CastInst>(X) ||
+          isa<BinaryOperator>(X) || isa<UnaryOperator>(X) || isa<CmpInst>(X) ||
+          isa<InsertValueInst>(X) || isa<ExtractValueInst>(X) ||
+          isa<InsertElementInst>(X) || isa<ExtractElementInst>(X) ||
+          isa<ShuffleVectorInst>(X) || isa<GetElementPtrInst>(X))
+        for (const Value *Op : cast<User>(X)->operands())
+          W.push_back(Op);
+    }
+    return false;
+  };
+  auto ScanPrefix = [&](const Value *V, const Instruction *Start) {
+    Prefix P;
+    // Every pointer derived from it, wherever it is made (a GEP hoisted before
+    // an alloca's lifetime start: A57c N1b); those at a constant offset, with
+    // the offset.
+    DenseMap<const Value *, int64_t> At{{V, 0}};
+    SmallPtrSet<const Value *, 16> Derived{V};
+    SmallVector<const Value *, 8> DW{V};
+    while (!DW.empty()) {
+      const Value *X = DW.pop_back_val();
+      for (const User *U : X->users()) {
+        const auto *UI = dyn_cast<Instruction>(U);
+        if (!UI || !(isa<GetElementPtrInst>(UI) || isa<BitCastInst>(UI) ||
+                     isa<AddrSpaceCastInst>(UI) || isa<PHINode>(UI) ||
+                     isa<SelectInst>(UI) || isa<FreezeInst>(UI)))
+          continue;
+        if (const auto *GEP = dyn_cast<GetElementPtrInst>(UI);
+            GEP && GEP->getPointerOperand() != X)
+          continue; // an index, not the pointer
+        if (!Derived.insert(UI).second)
+          continue;
+        APInt C(64, 0);
+        if (const auto *GEP = dyn_cast<GetElementPtrInst>(UI);
+            GEP && At.count(X) && GEP->accumulateConstantOffset(DL, C))
+          At[UI] = At[X] + C.getSExtValue();
+        else if ((isa<BitCastInst>(UI) || isa<AddrSpaceCastInst>(UI)) && At.count(X))
+          At[UI] = At[X];
+        DW.push_back(UI);
+      }
+    }
+    for (const Instruction *J = Start->getNextNode(); J; J = J->getNextNode()) {
+      if (isa<DbgInfoIntrinsic>(J) || Derived.contains(J))
+        continue; // a pointer computed, nothing read or written
+      if (none_of(J->operands(), [&](const Use &Op) { return Derived.contains(Op.get()); }))
+        continue; // it has no pointer into this memory
+      if (const auto *II = dyn_cast<IntrinsicInst>(J); II && II->isLifetimeStartOrEnd())
+        continue;
+      if (const auto *SI = dyn_cast<StoreInst>(J);
+          SI && At.count(SI->getPointerOperand()) && !Derived.contains(SI->getValueOperand())) {
+        const int64_t O = At[SI->getPointerOperand()];
+        const uint64_t Sz = DL.getTypeStoreSize(SI->getValueOperand()->getType());
+        P.forget(O, O + int64_t(Sz));
+        if (!MaybeUndef(SI->getValueOperand())) {
+          P.Written.push_back({O, O + int64_t(Sz)});
+          if (const auto *CI = dyn_cast<ConstantInt>(SI->getValueOperand()))
+            P.Consts.emplace(O, std::make_pair(Sz, CI->getValue()));
+        }
+        P.Writes.insert(SI);
+        continue;
+      }
+      // A memset or memcpy into it (a memcpy's source is a capability, so
+      // the bytes it brings are checked as one); one that also reads it ends
+      // the prefix (A57c N1c).
+      if (const auto *MI = dyn_cast<MemIntrinsic>(J); MI && At.count(MI->getDest())) {
+        const auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+        if (!Len)
+          break;
+        if (const auto *MT = dyn_cast<MemTransferInst>(MI);
+            MT && Derived.contains(MT->getSource()))
+          break;
+        const int64_t O = At[MI->getDest()];
+        P.forget(O, O + int64_t(Len->getZExtValue()));
+        if (const auto *MS = dyn_cast<MemSetInst>(MI); !MS || !MaybeUndef(MS->getValue()))
+          P.Written.push_back({O, O + int64_t(Len->getZExtValue())});
+        P.Writes.insert(MI);
+        continue;
+      }
+      break; // any other use ends the prefix
+    }
+    return P;
+  };
+  // Whether memory the unit allocates is written whole before it is used.
+  auto WrittenWhole = [&](const Value *V, uint64_t Need) {
+    bool Zeroed;
+    AllocSize(cast<Instruction>(V), Zeroed);
+    return Zeroed || all_of(StartsOf(cast<Instruction>(V)), [&](const Instruction *St) {
+             return ScanPrefix(V, St).covers(0, int64_t(Need));
+           });
+  };
+
+  for (const auto &KV : Cap) {
+    const Value *V = KV.first;
+    if (OwnMemory(V))
+      continue; // what it holds is checked below, once dispatch is known
+    if ((isa<PHINode>(V) || isa<SelectInst>(V)) &&
+        any_of(cast<User>(V)->operands(),
+               [](const Use &Op) { return isa<UndefValue>(Op.get()); }))
+      return FailAt(V, "an entry may be undefined on some path");
+    if (V == &G || Derived(V, InCap) || FromDict.contains(V))
+      continue;
+    if (const auto *LI = dyn_cast<LoadInst>(V); LI && InHolder(LI->getPointerOperand()))
+      continue;
+    if (const auto *A = dyn_cast<Argument>(V)) {
+      if (!ParamOk(A, true))
+        return false;
+      continue;
+    }
+    // A call of the unit's that returns only entries.
+    if (const auto *CB = dyn_cast<CallBase>(V)) {
+      const Function *F = UnitFunction(CB);
+      if (F && all_of(instructions(*F), [&](const Instruction &I) {
+            const auto *R = dyn_cast<ReturnInst>(&I);
+            return !R || (R->getReturnValue() && (Nullish(R->getReturnValue()) ||
+                                                  InCap(R->getReturnValue())));
+          }))
+        continue;
+    }
+    return FailAt(V, "an entry may come from outside the table and the unit's "
+                     "own memory");
+  }
+  for (const auto &KV : Holder) {
+    const Value *H = KV.first;
+    if (OwnMemory(H)) {
+      bool Zeroed;
+      const std::optional<uint64_t> Size = AllocSize(cast<Instruction>(H), Zeroed);
+      if (!Zeroed && !(Size && WrittenWhole(H, *Size)))
+        return FailAt(H, "an array of entries may be read before anything "
+                         "writes it");
+      continue;
+    }
+    if (Derived(H, InHolder))
+      continue;
+    if (const auto *A = dyn_cast<Argument>(H)) {
+      if (!ParamOk(A, false))
+        return false;
+      continue;
+    }
+    return FailAt(H, "an array of entries may come from outside the unit's own "
+                     "memory");
+  }
+  for (const StoreInst *SI : HolderStores)
+    if (!Nullish(SI->getValueOperand()) && !InCap(SI->getValueOperand()))
+      return Fail(SI, "an array of entries gets something other than an entry");
+  auto InDict = [&](const Value *X) { return Dicts.contains(X); };
+  auto InIter = [&](const Value *X) { return Iters.contains(X); };
+  auto InEntry = [&](const Value *X) { return Entries.contains(X); };
+  auto Made = [&](const Value *V, std::initializer_list<StringRef> Names) {
+    const auto *CB = dyn_cast<CallBase>(V);
+    return CB && is_contained(Names, DictCallee(CB));
+  };
+  for (const Value *V : Dicts)
+    if (!Made(V, {"dictCreate"}) && !Derived(V, InDict) &&
+        !(isa<LoadInst>(V) &&
+          DictHomes.contains(dyn_cast<GlobalVariable>(
+              cast<LoadInst>(V)->getPointerOperand()->stripPointerCasts()))))
+      return FailAt(V, "a config dict may be another dict");
+  for (const Value *V : Iters)
+    if (!Made(V, {"dictGetIterator", "dictGetSafeIterator"}) && !Derived(V, InIter))
+      return FailAt(V, "a config dict's iterator may be another dict's");
+  for (const Value *V : Entries)
+    if (!Made(V, {"dictFind", "dictNext"}) && !Derived(V, InEntry))
+      return FailAt(V, "a config dict's entry may be another dict's");
+  // No other dict carries a config dict's type, which it could rewrite
+  // through its own type pointer (A57 M2).
+  for (const GlobalVariable *TG : DictTypes)
+    if (!TG->isConstant())
+      for (const User *U : TG->users())
+        if (const auto *CB = dyn_cast<CallBase>(U); CB && !Dicts.contains(CB))
+          return Fail(CB, "a dict of a config dict's type " + TG->getName() +
+                              " is not a config dict");
+
+  // Comparisons only against null or a value of the same kind: another
+  // yields bits of an address (A57 L1).
+  auto CmpOk = [&](ArrayRef<std::pair<const ICmpInst *, unsigned>> Cmps,
+                   function_ref<bool(const Value *)> In) -> const ICmpInst * {
+    for (const auto &[C, No] : Cmps) {
+      const Value *Other = C->getOperand(1 - No);
+      if (!Nullish(Other) && !In(Other))
+        return C;
+    }
+    return nullptr;
+  };
+  if (const ICmpInst *C = CmpOk(CapCmps, InCap))
+    return Fail(C, "an entry's address is compared with another value");
+  if (const ICmpInst *C = CmpOk(HolderCmps, InHolder))
+    return Fail(C, "an array of entries' address is compared with another value");
+  if (const ICmpInst *C = CmpOk(DictCmps, [&](const Value *X) {
+        return InDict(X) || InIter(X) || InEntry(X);
+      }))
+    return Fail(C, "a config dict, iterator or entry is compared with another "
+                   "value");
+
+  // An interface field that may hold a function taking an entry: read only
+  // whole, as a pointer, to be called or compared with null, and every call
+  // through it passes entries where its targets take them (A57 M1). Its
+  // address is nowhere else (ParamOk), so these are all its indirect calls.
+  auto TakesEntry = [&](const Function *F) {
+    return any_of(F->args(), [&](const Argument &A) { return InCap(&A); });
+  };
+  SmallDenseSet<int64_t, 8> EntryFnFields;
+  for (uint64_t K = 0; K < Count; ++K)
+    for (uint64_t O = 0; O + DL.getPointerSize() <= S; O += DL.getPointerSize())
+      if (Constant *C = ConstantFoldLoadFromConst(G.getInitializer(), FnPtrTy,
+                                                  APInt(64, K * S + O), DL))
+        if (const auto *F = dyn_cast<Function>(C->stripPointerCasts());
+            F && TakesEntry(F))
+          EntryFnFields.insert(O);
+  for (const auto &[Addr, Val] : Stores) {
+    auto *CV = dyn_cast<Constant>(const_cast<Value *>(Val));
+    if (!CV)
+      continue; // not a function's address (ParamOk)
+    const std::optional<int64_t> SO = Cap.lookup(Addr);
+    const uint64_t Size = DL.getTypeStoreSize(Val->getType());
+    if (SO && MisalignedFn(CV, Size, uint64_t(Mod(*SO))))
+      return FailAt(Addr, "a function is stored into an entry at an offset "
+                          "that is not a multiple of the pointer size");
+    for (uint64_t O = 0; O + DL.getPointerSize() <= Size; O += DL.getPointerSize())
+      if (Constant *C = ConstantFoldLoadFromConst(CV, FnPtrTy, APInt(64, O), DL))
+        if (const auto *F = dyn_cast<Function>(C->stripPointerCasts());
+            F && TakesEntry(F)) {
+          if (!SO)
+            return FailAt(Addr, "a function taking an entry is stored at an "
+                                "unknown offset");
+          EntryFnFields.insert(Mod(*SO + int64_t(O)));
+        }
+  }
+  for (const auto &[LI, Off] : CapLoads) {
+    const int64_t Size = DL.getTypeStoreSize(LI->getType());
+    for (const int64_t Fo : EntryFnFields) {
+      if (Fo + int64_t(DL.getPointerSize()) <= Off || Fo >= Off + Size)
+        continue;
+      if (Off != Fo || !LI->getType()->isPointerTy())
+        return Fail(LI, "an interface field that holds a function taking an "
+                        "entry is read in part");
+      SmallPtrSet<const Function *, 8> Targets;
+      for (const Use &U : LI->uses()) {
+        const User *Usr = U.getUser();
+        if (const auto *C = dyn_cast<ICmpInst>(Usr);
+            C && isa<ConstantPointerNull>(C->getOperand(1 - U.getOperandNo())))
+          continue;
+        const auto *CB = dyn_cast<CallBase>(Usr);
+        if (!CB || !CB->isCallee(&U))
+          return Fail(LI, "a function taking an entry leaves an interface field "
+                          "other than to be called");
+        if (Targets.empty())
+          if (const char *Bad = FieldTargets(Fo, Targets))
+            return Fail(CB, Bad);
+        for (const Function *F : Targets)
+          if (F->getFunctionType() == CB->getFunctionType())
+            for (const Argument &A : F->args())
+              if (InCap(&A) && !Nullish(CB->getArgOperand(A.getArgNo())) &&
+                  !InCap(CB->getArgOperand(A.getArgNo())))
+                return Fail(CB, "an interface function that takes an entry, " +
+                                    F->getName() +
+                                    ", is called with something else");
+      }
+    }
+  }
+
+  // An entry made in memory the unit allocates and not written whole before
+  // its first other use (A57b N1; Redis's addModule*Config build one in place
+  // and write only their own variant of the data union) must have every byte
+  // written there that a load which may see it reads; and it is never copied.
+  // A load may see it when the pointer it reads through may come from it, from
+  // any entry (read back from a dict or an array of entries, or a call's
+  // result), or from an interface call that loaded its callee from the same
+  // entry's own field (self-dispatch) when that callee is one this entry was
+  // given. Each entry-taking parameter's sources: objects (the table, an
+  // allocation of the unit), nullptr (any entry), or a function (self-dispatch
+  // to it), closed over the direct calls and the interface calls.
+  using Sources = SmallPtrSet<const Value *, 4>;
+  DenseMap<const Argument *, Sources> Src;
+  auto SourcesOf = [&](const Value *V0, Sources &Out) {
+    SmallVector<const Value *, 8> W{V0};
+    SmallPtrSet<const Value *, 16> Seen;
+    while (!W.empty()) {
+      const Value *X = W.pop_back_val();
+      if (!Seen.insert(X).second || isa<ConstantPointerNull>(X))
+        continue;
+      if (X == &G || OwnMemory(X)) {
+        Out.insert(X);
+        continue;
+      }
+      if (const auto *A = dyn_cast<Argument>(X)) {
+        if (auto It = Src.find(A); It != Src.end())
+          Out.insert(It->second.begin(), It->second.end());
+        continue;
+      }
+      if (const auto *GEP = dyn_cast<GEPOperator>(X)) {
+        W.push_back(GEP->getPointerOperand());
+        continue;
+      }
+      if (isa<BitCastInst>(X) || isa<AddrSpaceCastInst>(X) || isa<FreezeInst>(X)) {
+        W.push_back(cast<Instruction>(X)->getOperand(0));
+        continue;
+      }
+      if (const auto *CE = dyn_cast<ConstantExpr>(X); CE && CE->isCast()) {
+        W.push_back(CE->getOperand(0));
+        continue;
+      }
+      if (const auto *Phi = dyn_cast<PHINode>(X)) {
+        for (const Value *In : Phi->incoming_values())
+          W.push_back(In);
+        continue;
+      }
+      if (const auto *Sel = dyn_cast<SelectInst>(X)) {
+        W.push_back(Sel->getTrueValue());
+        W.push_back(Sel->getFalseValue());
+        continue;
+      }
+      Out.insert(nullptr);
+    }
+  };
+  // Whether the callee loaded through Ptr is a field of the entry Arg starts.
+  auto SameEntry = [&](const Value *Ptr, const Value *Arg) {
+    const Value *A = Arg->stripPointerCasts();
+    APInt Off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    const Value *B = Ptr->stripAndAccumulateConstantOffsets(DL, Off, true);
+    const auto It = Cap.find(A);
+    return B == A && It != Cap.end() && It->second && *It->second == 0 &&
+           Off.getSExtValue() >= 0 && Off.getSExtValue() < int64_t(S);
+  };
+  SmallVector<std::pair<const Argument *, const Value *>, 32> Direct;
+  SmallVector<std::tuple<const Argument *, const Value *, bool>, 16> ViaField;
+  for (const auto &KV : Cap)
+    if (const auto *A = dyn_cast<Argument>(KV.first))
+      for (const Use &U : A->getParent()->uses())
+        if (const auto *Call = dyn_cast<CallBase>(U.getUser());
+            Call && Call->isCallee(&U) && A->getArgNo() < Call->arg_size())
+          Direct.push_back({A, Call->getArgOperand(A->getArgNo())});
+  for (const auto &[CB, No] : Indirect) {
+    const auto *L = cast<LoadInst>(CB->getCalledOperand()->stripPointerCasts());
+    SmallPtrSet<const Function *, 8> Targets;
+    if (FieldTargets(Mod(*Cap.lookup(L->getPointerOperand())), Targets))
+      return Fail(CB, "an entry's interface field may hold something other "
+                      "than a function");
+    const Value *Arg = CB->getArgOperand(No);
+    const bool Self = SameEntry(L->getPointerOperand(), Arg);
+    for (const Function *F : Targets)
+      if (F->getFunctionType() == CB->getFunctionType() && No < F->arg_size())
+        ViaField.push_back({F->getArg(No), Arg, Self});
+  }
+  for (bool Grew = true; Grew;) {
+    Grew = false;
+    auto Add = [&](const Argument *A, const Sources &From) {
+      for (const Value *X : From)
+        Grew |= Src[A].insert(X).second;
+    };
+    for (const auto &[A, Arg] : Direct) {
+      Sources From;
+      SourcesOf(Arg, From);
+      Add(A, From);
+    }
+    for (const auto &[A, Arg, Self] : ViaField) {
+      Sources From;
+      if (Self)
+        From.insert(A->getParent());
+      else
+        SourcesOf(Arg, From);
+      Add(A, From);
+    }
+  }
+  // The functions a constant holds at pointer-aligned offsets.
+  auto FnsIn = [&](const Value *Val, SmallPtrSetImpl<const Function *> &Out) {
+    auto *CV = dyn_cast<Constant>(const_cast<Value *>(Val));
+    if (!CV)
+      return;
+    for (uint64_t O = 0; O + PS <= DL.getTypeStoreSize(Val->getType()); O += PS)
+      if (Constant *C = ConstantFoldLoadFromConst(CV, FnPtrTy, APInt(64, O), DL))
+        if (const auto *Fn = dyn_cast<Function>(C->stripPointerCasts()))
+          Out.insert(Fn);
+  };
+  // A test of an entry's tag (Redis's switch on config->type): a switch, or a
+  // branch on an equality, of an integer load from the entry a later load
+  // reads through, whose edge into that load's block fixes the tag's value
+  // there. A tag written only where entries are made (the table's initializer
+  // aside) is the value an entry made in place was given; a load so guarded
+  // cannot see an entry made with another value there.
+  struct Guard {
+    int64_t Off;
+    uint64_t Size;
+    APInt Val;
+  };
+  // The entry Ptr points into, at an entry's start, and Ptr's offset in it.
+  auto EntryBase = [&](const Value *Ptr, int64_t &Off) -> const Value * {
+    APInt O(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    const Value *B = Ptr->stripAndAccumulateConstantOffsets(DL, O, true);
+    const auto It = Cap.find(B);
+    if (It == Cap.end() || !It->second || *It->second != 0 || O.isNegative() ||
+        O.getSExtValue() >= int64_t(S))
+      return nullptr;
+    Off = O.getSExtValue();
+    return B;
+  };
+  DenseMap<const Function *, std::unique_ptr<DominatorTree>> DTs;
+  auto GuardsOf = [&](const LoadInst *L) {
+    SmallVector<Guard, 2> Gs;
+    int64_t LOff;
+    const Value *Base = EntryBase(L->getPointerOperand(), LOff);
+    if (!Base)
+      return Gs;
+    std::unique_ptr<DominatorTree> &DT = DTs[L->getFunction()];
+    if (!DT)
+      DT = std::make_unique<DominatorTree>(const_cast<Function &>(*L->getFunction()));
+    const BasicBlock *BB = L->getParent();
+    auto Fact = [&](const Value *Tested, const ConstantInt *K, const BasicBlock *From,
+                    const BasicBlock *To) {
+      const auto *TL = dyn_cast<LoadInst>(Tested);
+      int64_t TOff;
+      if (TL && TL->getType()->isIntegerTy() &&
+          EntryBase(TL->getPointerOperand(), TOff) == Base &&
+          DT->dominates(BasicBlockEdge(From, To), BB))
+        Gs.push_back({TOff, DL.getTypeStoreSize(TL->getType()), K->getValue()});
+    };
+    for (const DomTreeNode *N = DT->getNode(BB); N; N = N->getIDom()) {
+      const BasicBlock *D = N->getBlock();
+      if (const auto *SW = dyn_cast<SwitchInst>(D->getTerminator())) {
+        for (const auto &Case : SW->cases())
+          Fact(SW->getCondition(), Case.getCaseValue(), D, Case.getCaseSuccessor());
+      } else if (const auto *BI = dyn_cast<BranchInst>(D->getTerminator());
+                 BI && BI->isConditional()) {
+        const auto *C = dyn_cast<ICmpInst>(BI->getCondition());
+        const auto *K = C ? dyn_cast<ConstantInt>(C->getOperand(1)) : nullptr;
+        if (K && C->getPredicate() == ICmpInst::ICMP_EQ)
+          Fact(C->getOperand(0), K, D, BI->getSuccessor(0));
+        if (K && C->getPredicate() == ICmpInst::ICMP_NE)
+          Fact(C->getOperand(0), K, D, BI->getSuccessor(1));
+      }
+    }
+    return Gs;
+  };
+  // Every write where an entry is made, and whether a field is written nowhere
+  // else.
+  SmallPtrSet<const Instruction *, 32> MadeWrites;
+  for (const auto &KV : Cap)
+    if (OwnMemory(KV.first))
+      for (const Instruction *St : StartsOf(cast<Instruction>(KV.first))) {
+        const Prefix P = ScanPrefix(KV.first, St);
+        MadeWrites.insert(P.Writes.begin(), P.Writes.end());
+      }
+  auto TagStable = [&](int64_t Off, uint64_t Size) {
+    return none_of(CapStores, [&](const Instruction *W) {
+      if (MadeWrites.contains(W))
+        return false;
+      const Value *Ptr = isa<StoreInst>(W) ? cast<StoreInst>(W)->getPointerOperand()
+                                           : cast<MemSetInst>(W)->getDest();
+      const std::optional<int64_t> WO = Cap.lookup(Ptr);
+      const auto *Len = isa<MemSetInst>(W)
+                            ? dyn_cast<ConstantInt>(cast<MemSetInst>(W)->getLength())
+                            : nullptr;
+      const uint64_t WS =
+          isa<StoreInst>(W)
+              ? uint64_t(DL.getTypeStoreSize(cast<StoreInst>(W)->getValueOperand()->getType()))
+              : (Len ? Len->getZExtValue() : S);
+      return !WO || (Mod(*WO) < Off + int64_t(Size) && Off < Mod(*WO) + int64_t(WS));
+    });
+  };
+  for (const auto &KV : Cap) {
+    const Value *V = KV.first;
+    if (!OwnMemory(V))
+      continue;
+    // One entry, at the memory's start (A57c N1a), unless zeroed.
+    bool Zeroed;
+    const std::optional<uint64_t> Size = AllocSize(cast<Instruction>(V), Zeroed);
+    if (!Zeroed && (!KV.second || *KV.second != 0 || !Size || *Size != S))
+      return FailAt(V, "an entry is made in memory the unit allocates that is "
+                       "not one entry from its start");
+    if (WrittenWhole(V, S))
+      continue;
+    // The functions it may hold: every one stored through a pointer that may
+    // be it.
+    SmallPtrSet<const Function *, 8> Fns;
+    for (const auto &[Addr, Val] : Stores) {
+      Sources At;
+      SourcesOf(Addr, At);
+      if (any_of(At, [&](const Value *X) { return !X || X == V || isa<Function>(X); }))
+        FnsIn(Val, Fns);
+    }
+    auto MaySee = [&](const Value *Ptr) {
+      Sources From;
+      SourcesOf(Ptr, From);
+      return any_of(From, [&](const Value *X) {
+        if (const auto *Fn = dyn_cast_or_null<Function>(X))
+          return Fns.contains(Fn);
+        return !X || X == V;
+      });
+    };
+    for (const auto &[LI, Off] : CapLoads) {
+      if (!MaySee(LI->getPointerOperand()))
+        continue;
+      const int64_t Hi = Off + int64_t(DL.getTypeStoreSize(LI->getType()));
+      const SmallVector<Guard, 2> Gs = GuardsOf(LI);
+      for (const Instruction *St : StartsOf(cast<Instruction>(V))) {
+        const Prefix P = ScanPrefix(V, St);
+        if (any_of(Gs, [&](const Guard &Gd) {
+              const auto It = P.Consts.find(Gd.Off);
+              return It != P.Consts.end() && It->second.first == Gd.Size &&
+                     !APInt::isSameValue(It->second.second, Gd.Val) &&
+                     TagStable(Gd.Off, Gd.Size);
+            }))
+          continue; // guarded by a tag this entry was not given
+        if (!P.covers(Off, Hi))
+          return FailAt(V, "an entry may be read from memory the unit "
+                           "allocates before anything writes it (bytes " +
+                               Twine(Off) + ".." + Twine(Hi) + ", read in " +
+                               LI->getFunction()->getName() + ")");
+      }
+    }
+    for (const MemTransferInst *MT : CopySrcs)
+      if (MaySee(MT->getSource()))
+        return Fail(MT, "an entry written only in part may be copied");
+  }
+  return true;
+}
+
 PreservedAnalyses PhaseSummaryPass::run(Module &M, ModuleAnalysisManager &) {
   // On the linked program (-tsan-whole-program): the extern globals whose
   // every use, in every unit, phaseAdmissible accepts. A static one is decided
   // by its own unit (its name may have been renamed by the link).
   if (!TsanWholeProgram)
     return PreservedAnalyses::all();
+  if (ClPhasePrintProgramDigest) {
+    outs() << phaseProgramSum(M) << "\n";
+    return PreservedAnalyses::all();
+  }
   std::vector<std::string> Lines;
   for (const GlobalVariable &G : M.globals())
     if (!G.isDeclaration() && !G.hasLocalLinkage() && !G.isConstant() &&
         !isNamedOutsideProgram(G))
       if (std::optional<unsigned> K = phaseAdmissible(G))
         Lines.push_back((G.getName() + " " + Twine(*K)).str());
+  // CFG-TABLE, checked (phaseProveConfigTable): a line per config table the
+  // check proves. One it cannot prove is reported and left out, and its module
+  // rests on the premise, or refuses under -tsan-phase-config-table-proof.
+  if (const PhaseSpec *Spec = phaseSpec(); Spec && Spec->Error.empty())
+    for (const auto &T : Spec->ConfigTables) {
+      GlobalVariable *G = M.getGlobalVariable(T.getKey(), true);
+      const auto F = phaseConfigField(M, *Spec, T.getKey());
+      std::string Why;
+      if (G && F && phaseProveConfigTable(M, *G, F->first, F->second, Why))
+        Lines.push_back(phaseConfigProofLine(
+            T.getKey(), T.getValue(), F->first, F->second,
+            phaseUnitSum(phaseUnitOf(*G)), phaseProgramSum(M)));
+      else
+        errs() << "warning: tsan phase guard: config-table " << T.getKey()
+               << " is not proved over the whole program: "
+               << (Why.empty() ? "the table or its field is not found here" : Why)
+               << "\n";
+    }
   llvm::sort(Lines);
   sys::fs::create_directories(tsanSummaryDir());
   std::ofstream Out(tsanSummaryDir() + "/" + PhaseSummaryFileName);
@@ -7845,6 +10751,7 @@ bool ThreadSanitizer::sanitizeFunction(
   SmallVector<Instruction*, 8> AtomicAccesses;
   SmallVector<Instruction*, 8> MemIntrinCalls;
   SmallVector<CallInst*, 8> InterceptedCalls;
+  SmallVector<CallInst*, 8> EvConfInterceptCalls;
 
   bool Res = false;
   bool HasCalls = false;
@@ -7917,6 +10824,14 @@ bool ThreadSanitizer::sanitizeFunction(
               InterceptedCalls.push_back(CI);
               IsInterc = true;
             }
+            // -tsan-evconf-intercept's candidates; IsInterc is left as it
+            // was, so that the flag changes nothing else in the function.
+            if (ClEvConfIntercept && !ClEvConfSpec.empty() &&
+                (Callee->getName() == "memchr" ||
+                 Callee->getName() == "strlen" ||
+                 Callee->getName() == "bcmp" ||
+                 Callee->getName() == "memcmp"))
+              EvConfInterceptCalls.push_back(CI);
           }
         }
 
@@ -8016,14 +10931,10 @@ bool ThreadSanitizer::sanitizeFunction(
   if (ClBatchChecks && ClInstrumentMemoryAccesses && SanitizeFunction)
     planBatches(F, AllLoadsAndStores, DL);
 
-  if (ClInstrumentMemIntrinsics && SanitizeFunction)
-    for (auto *Inst : MemIntrinCalls) {
-      Res |= instrumentMemIntrinsic(Inst, TLI, EAIGlobal);
-    }
-
   // Only in a function TSan instruments: one that is not may run before its
   // thread's state is set up (placeholder->current still null), and it is
   // not checked anyway.
+  EAToggledCalls.clear();
   if (SanitizeFunction)
     for (CallInst *CI : InterceptedCalls)
       Res |= instrumentInterceptedCalls(CI, TLI, EAIGlobal);
@@ -8085,17 +10996,33 @@ bool ThreadSanitizer::sanitizeFunction(
       if (New)
         for (const BasicBlock *BB : L->blocks())
           for (const Instruction &I : *BB)
-            // A latch store inlined into the loop (from a lend function's
-            // body, A35b) sets the latch inside it, as a lend call would.
-            if (isEvConfLatchStore(I))
+            if (evconfMayLend(I))
               It->second = false;
-            else if (const auto *CB = dyn_cast<CallBase>(&I))
-              if (!isa<IntrinsicInst>(CB) ||
-                  (CB->mayHaveSideEffects() && !isa<DbgInfoIntrinsic>(CB) &&
-                   !CB->isLifetimeStartOrEnd()))
-                It->second = false;
       return It->second;
     };
+    // EVCONF-FIELDS in this function: a function that holds a member's code
+    // guards no owner-read (A58 M2).
+    const bool FieldsHere = evconfFieldsOn() && MI.ForeignKnown &&
+                            !evconfHoldsForeign(F, MI.Foreign);
+    // EVCONF-ARGS: a covered-arg clone that may set the latch nowhere reads
+    // its guard once, ahead of its entry block's first instruction that
+    // touches no memory and is neither a call nor a terminator: one that no
+    // later step replaces, and that dominates every access after it. An access
+    // ahead of it reads its own guard. The point is never an access, whose own
+    // guard may be read under another guard's branch.
+    Instruction *EntryPoint = nullptr;
+    if (evconfCloneArg(F) &&
+        (ClEvConfArgsUnsoundEntry ||
+         none_of(instructions(F),
+                 [](const Instruction &I) { return evconfMayLend(I); })))
+      for (Instruction &I : make_range(
+               F.getEntryBlock().getFirstNonPHIOrDbgOrAlloca(),
+               F.getEntryBlock().end()))
+        if (!I.mayReadOrWriteMemory() && !isa<CallBase>(I) &&
+            !I.isTerminator()) {
+          EntryPoint = &I;
+          break;
+        }
     for (const InstructionInfo &II : AllLoadsAndStores) {
       if (II.MergedSize || BatchOf.count(II.Inst) || isVtableAccess(II.Inst))
         continue;
@@ -8111,11 +11038,23 @@ bool ThreadSanitizer::sanitizeFunction(
         Ptr = SI->getPointerOperand();
       }
       SmallPtrSet<const Value *, 16> Visited;
-      if (!evconfCovered(Ptr, S, MI.Args, Visited))
+      // EVCONF-FIELDS: a read of an owner-reads field outside the foreign set
+      // takes the same guard as a covered access; a write, or a read
+      // compounded into one, does not.
+      const bool OwnerRead =
+          FieldsHere && isa<LoadInst>(II.Inst) && !II.isWriteOperation() &&
+          evconfOwnerRead(*cast<LoadInst>(II.Inst), S, MI.Foreign);
+      if (!OwnerRead && !evconfCovered(Ptr, S, MI.Args, Visited))
         continue;
-      Instruction *Point = II.Inst;
-      for (const Loop *L = Loops->getLoopFor(II.Inst->getParent()); L;
-             L = L->getParentLoop()) {
+      if (OwnerRead)
+        NumEvConfOwnerReads++;
+      const bool AtEntry =
+          EntryPoint && !(II.Inst->getParent() == EntryPoint->getParent() &&
+                          II.Inst->comesBefore(EntryPoint));
+      Instruction *Point = AtEntry ? EntryPoint : II.Inst;
+      for (const Loop *L =
+               AtEntry ? nullptr : Loops->getLoopFor(II.Inst->getParent());
+           L; L = L->getParentLoop()) {
           BasicBlock *Pre = L->getLoopPreheader();
           if (!Pre || !callFree(L))
             break;
@@ -8126,6 +11065,26 @@ bool ThreadSanitizer::sanitizeFunction(
       EvConfPoint[II.Inst] = Point;
     }
   }
+
+  // After EVCONF's planning, which reads the loops of the original CFG:
+  // -tsan-evconf-ranges splits a covered intrinsic's block (A46 M1), and the
+  // intrinsic itself, a call that may write, keeps a loop that holds it from
+  // counting as call-free.
+  if (ClInstrumentMemIntrinsics && SanitizeFunction) {
+    MemIntrinToggle.clear();
+    for (Instruction *Inst : MemIntrinCalls)
+      MemIntrinToggle[Inst] = memIntrinsicToggleOK(Inst, TLI, EAIGlobal);
+    for (auto *Inst : MemIntrinCalls) {
+      Res |= instrumentMemIntrinsic(Inst, TLI, EAIGlobal);
+    }
+    MemIntrinToggle.clear();
+  }
+  // -tsan-evconf-intercept, also after EVCONF's planning (the guard splits the
+  // call's block), on the calls EA's toggle did not take.
+  if (ClEvConfIntercept && !ClEvConfSpec.empty() && SanitizeFunction)
+    for (CallInst *CI : EvConfInterceptCalls)
+      if (!EAToggledCalls.contains(CI))
+        Res |= evconfGuardCall(CI, TLI);
 
   // Every planning step above ran on the original CFG; the tests split it.
   emitLoObjGuards(F, AllLoadsAndStores);
@@ -11125,13 +14084,29 @@ void ThreadSanitizer::emitBatch(const Batch &B, const DataLayout &DL) {
 /// -tsan-lo-obj-version: the metadata that marks the plain copy's accesses.
 static constexpr StringLiteral kLoObjPlainMD = "tsan.lo.plain";
 
+/// One of the runtime's thread-locals, by its exported name (tsan_rtl.cpp).
+/// Code for an executable (a module with a PIE level) names the hidden
+/// definition instead: it is dso_local, so the access is local-exec, a fixed
+/// offset from the thread pointer. The exported name is a symbol of the
+/// dynamic list in every executable, and an access through it loads the offset
+/// from the GOT. Code that may go into a shared library keeps the exported
+/// name, which is all it can reach.
+static GlobalVariable *runtimeTLS(Module &M, StringRef Name, Type *Ty) {
+  bool Hidden = ClTlsHidden && M.getPIELevel() != PIELevel::Default;
+  std::string N = Hidden ? (Name + "_local").str() : Name.str();
+  return cast<GlobalVariable>(M.getOrInsertGlobal(N, Ty, [&] {
+    auto *GV = new GlobalVariable(M, Ty, /*isConstant=*/false,
+                                  GlobalValue::ExternalLinkage, nullptr, N,
+                                  nullptr, GlobalValue::InitialExecTLSModel);
+    if (Hidden)
+      GV->setVisibility(GlobalValue::HiddenVisibility);
+    return GV;
+  }));
+}
+
 /// One of the runtime's thread-locals for the tests (tsan_rtl.cpp).
 static GlobalVariable *loObjTLS(Module &M, StringRef Name, Type *Ty) {
-  return cast<GlobalVariable>(M.getOrInsertGlobal(Name, Ty, [&] {
-    return new GlobalVariable(M, Ty, /*isConstant=*/false,
-                              GlobalValue::ExternalLinkage, nullptr, Name,
-                              nullptr, GlobalValue::InitialExecTLSModel);
-  }));
+  return runtimeTLS(M, Name, Ty);
 }
 
 /// -tsan-lo-obj-spec. Which checked accesses the spec's lock guards, and the
@@ -12112,13 +15087,8 @@ bool ThreadSanitizer::programLeavesLibcall(const Module &M, StringRef Name) {
 GlobalVariable *ThreadSanitizer::threadPlaceholder(Module &M) {
   if (!TsanThreadPlaceholder) {
     Type *PlaceholderTy = ArrayType::get(Type::getInt8Ty(M.getContext()), 0);
-    TsanThreadPlaceholder = cast<GlobalVariable>(
-        M.getOrInsertGlobal("__tsan_thread_placeholder", PlaceholderTy, [&] {
-          return new GlobalVariable(M, PlaceholderTy, /*isConstant=*/false,
-                                    GlobalValue::ExternalLinkage, nullptr,
-                                    "__tsan_thread_placeholder", nullptr,
-                                    GlobalValue::InitialExecTLSModel);
-        }));
+    TsanThreadPlaceholder =
+        runtimeTLS(M, "__tsan_thread_placeholder", PlaceholderTy);
   }
   return TsanThreadPlaceholder;
 }
@@ -12264,6 +15234,7 @@ bool ThreadSanitizer::instrumentInterceptedCalls(
     LLVM_DEBUG(dbgs() << "Call does not escape any pointers\n");
     InstrumentationIRBuilder IRB(CI);
     disableInterceptorForInstr(CI, IRB);
+    EAToggledCalls.insert(CI);
     NumMemIntrinsicsInterceptorSkipped++;
     return true;
   }
@@ -12285,10 +15256,236 @@ static bool definesLibcall(const Module &M, StringRef Name) {
   return F && !F->isDeclaration();
 }
 
+/// -tsan-evconf-ranges: whether the \p Len bytes at \p P, \p Off bytes into
+/// the object found, stay inside one object of the type a GEP names. Ranges
+/// add no bounds premise beyond the one EVCONF's plain accesses already rest
+/// on: every access through a pointer derived from a covered field, an
+/// intrinsic's whole range included, stays inside the allocation that field
+/// points to (audits A46 M2, A46b, A46c L4).
+/// The walk goes back through constant non-negative offsets, and through phis
+/// and selects whose every incoming value qualifies at the same offset, to a
+/// GEP whose result element type holds the offset plus \p Len; that is the
+/// object a plain access through the same pointer is taken to touch. Anything
+/// else, and a walk deeper than 16 steps, fails closed.
+static bool evconfRangeInType(const Value *P, uint64_t Off, uint64_t Len,
+                              const DataLayout &DL,
+                              SmallPtrSetImpl<const Value *> &Merges,
+                              unsigned Depth = 0) {
+  if (Depth > 16)
+    return false;
+  if (const auto *GEP = dyn_cast<GEPOperator>(P)) {
+    Type *T = GEP->getResultElementType();
+    if (T->isSized()) {
+      const TypeSize Size = DL.getTypeAllocSize(T);
+      if (!Size.isScalable() && Len <= Size.getFixedValue() &&
+          Off <= Size.getFixedValue() - Len)
+        return true;
+    }
+    APInt C(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+    if (!GEP->accumulateConstantOffset(DL, C) || C.isNegative() ||
+        C.getActiveBits() > 32)
+      return false;
+    return evconfRangeInType(GEP->getPointerOperand(), Off + C.getZExtValue(),
+                             Len, DL, Merges, Depth + 1);
+  }
+  if (const auto *Phi = dyn_cast<PHINode>(P))
+    return Merges.insert(P).second &&
+           llvm::all_of(Phi->incoming_values(), [&](const Value *V) {
+             return evconfRangeInType(V, Off, Len, DL, Merges, Depth + 1);
+           });
+  if (const auto *Sel = dyn_cast<SelectInst>(P))
+    return Merges.insert(P).second &&
+           evconfRangeInType(Sel->getTrueValue(), Off, Len, DL, Merges,
+                             Depth + 1) &&
+           evconfRangeInType(Sel->getFalseValue(), Off, Len, DL, Merges,
+                             Depth + 1);
+  return false;
+}
+
+bool ThreadSanitizer::evconfGuardRange(Instruction *I, Value *Dst, Value *Src,
+                                       InstrumentationIRBuilder &IRB) {
+  if (!ClEvConfRanges || ClEvConfSpec.empty() || !ClInstrumentMemoryAccesses ||
+      !InterceptorToggleTarget || cast<MemIntrinsic>(I)->isVolatile())
+    return false;
+  Module &Mod = *I->getModule();
+  // The skipped form calls the libc function with the interceptors toggled
+  // off, so the program must leave that function to libc (as for EA's
+  // toggle): a definition of its own would run instrumented regardless.
+  const StringRef Name = isa<MemSetInst>(I)    ? "memset"
+                         : isa<MemMoveInst>(I) ? "memmove"
+                                               : "memcpy";
+  if (definesLibcall(Mod, Name) || !programLeavesLibcall(Mod, Name))
+    return false;
+  // Constant lengths only, inside the destination's typed object (A46 M2); a
+  // source half is skipped on the same terms and otherwise keeps its read
+  // range. Under -tsan-evconf-ranges-in-bounds any length: IN-BOUNDS keeps a
+  // range through a covered pointer inside the allocation the covered field
+  // points into, which the claim covers whole, as it keeps a plain access
+  // through that pointer.
+  const bool InBounds = ClEvConfRangesInBounds;
+  const auto *LenC = dyn_cast<ConstantInt>(I->getOperand(2));
+  if (!InBounds && (!LenC || LenC->getValue().getActiveBits() > 32))
+    return false;
+  const uint64_t Len = InBounds ? 0 : LenC->getZExtValue();
+  const DataLayout &DL = Mod.getDataLayout();
+  const EvConfSpec &S = evconfSpec();
+  const EvConfModuleInfo &MI = evconfModuleInfo(Mod, S);
+  SmallPtrSet<const Value *, 16> DstVisited, DstMerges;
+  if (!evconfCovered(Dst, S, MI.Args, DstVisited) ||
+      (!InBounds && !evconfRangeInType(Dst, 0, Len, DL, DstMerges)))
+    return false;
+  bool SrcCovered = false;
+  if (Src) {
+    SmallPtrSet<const Value *, 16> SrcVisited, SrcMerges;
+    SrcCovered = evconfCovered(Src, S, MI.Args, SrcVisited) &&
+                 (InBounds || evconfRangeInType(Src, 0, Len, DL, SrcMerges));
+  }
+  // The guard is read at the call (no hoisting for ranges): while it says a
+  // hand-off path may be active, the intrinsic is checked as today.
+  Value *CheckNow = evconfCheckNow(IRB, Mod);
+  Instruction *ThenTerm = nullptr;
+  Instruction *ElseTerm = nullptr;
+  SplitBlockAndInsertIfThenElse(
+      CheckNow, I, &ThenTerm, &ElseTerm,
+      MDBuilder(I->getContext()).createUnlikelyBranchWeights());
+  Value *LenV = I->getOperand(2);
+  {
+    InstrumentationIRBuilder TB(ThenTerm);
+    Value *L = TB.CreateIntCast(LenV, IntptrTy, false);
+    if (Src)
+      TB.CreateCall(isa<MemCpyInst>(I) ? MemcpyFn : MemmoveFn, {Dst, Src, L});
+    else
+      TB.CreateCall(MemsetFn, {Dst,
+                               TB.CreateIntCast(I->getOperand(1),
+                                                TB.getInt32Ty(), false),
+                               L});
+  }
+  // Otherwise the intrinsic itself, under EA's interceptor toggle, so that
+  // the libc call it lowers to checks nothing either; a source the spec does
+  // not cover is read-checked first, as the interceptor would.
+  Instruction *Copy = I->clone();
+  Copy->insertBefore(ElseTerm);
+  InstrumentationIRBuilder EB(Copy);
+  if (Src && !SrcCovered)
+    EB.CreateCall(TsanReadRange,
+                  {Src, EB.CreateIntCast(LenV, IntptrTy, false)});
+  disableInterceptorForInstr(Copy, EB);
+  // Named so that tests and the census can find the guarded intrinsics.
+  Copy->setMetadata("tsan.evconf", MDNode::get(I->getContext(), {}));
+  I->eraseFromParent();
+  NumEvConfRanges++;
+  return true;
+}
+
+bool ThreadSanitizer::evconfGuardCall(CallInst *CI,
+                                      const TargetLibraryInfo &TLI) {
+  if (!ClInstrumentMemoryAccesses || !InterceptorToggleTarget)
+    return false;
+  // As for EA's toggle (instrumentInterceptedCalls): a call that cannot
+  // unwind, which would leave the count raised, to the C library's function,
+  // which the program leaves to libc (A4, A12).
+  const auto *Callee =
+      dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+  LibFunc LF;
+  if (!Callee || CI->getFunctionType() != Callee->getFunctionType() ||
+      !CI->doesNotThrow() || !Callee->isDeclaration() ||
+      !TLI.getLibFunc(*Callee, LF) || !TLI.has(LF) ||
+      !programLeavesLibcall(*CI->getModule(), Callee->getName()))
+    return false;
+  Module &Mod = *CI->getModule();
+  const EvConfSpec &S = evconfSpec();
+  const EvConfModuleInfo &MI = evconfModuleInfo(Mod, S);
+  auto covered = [&](const Value *V) {
+    SmallPtrSet<const Value *, 16> Visited;
+    return evconfCovered(V, S, MI.Args, Visited);
+  };
+  // memchr reads at most n bytes from its covered pointer, strlen up to its
+  // NUL: under IN-BOUNDS inside the allocation the covered field points into.
+  // bcmp and memcmp read n bytes on each side (strict_memcmp); an uncovered
+  // side is checked explicitly, as the interceptor would.
+  const StringRef Name = Callee->getName();
+  Value *Keep = nullptr;
+  if (Name == "memchr" || Name == "strlen") {
+    if (CI->arg_size() != (Name == "memchr" ? 3u : 1u) ||
+        !covered(CI->getArgOperand(0)))
+      return false;
+  } else if (Name == "bcmp" || Name == "memcmp") {
+    if (CI->arg_size() != 3)
+      return false;
+    const bool C0 = covered(CI->getArgOperand(0));
+    const bool C1 = covered(CI->getArgOperand(1));
+    if (!C0 && !C1)
+      return false;
+    if (!C0)
+      Keep = CI->getArgOperand(0);
+    else if (!C1)
+      Keep = CI->getArgOperand(1);
+  } else {
+    return false;
+  }
+  // The guard is read at the call, as for the ranges: while it says a
+  // hand-off path may be active, the call runs as before and its interceptor
+  // checks it.
+  InstrumentationIRBuilder IRB(CI);
+  Value *CheckNow = evconfCheckNow(IRB, Mod);
+  Instruction *ThenTerm = nullptr;
+  Instruction *ElseTerm = nullptr;
+  SplitBlockAndInsertIfThenElse(
+      CheckNow, CI, &ThenTerm, &ElseTerm,
+      MDBuilder(CI->getContext()).createUnlikelyBranchWeights());
+  auto *Checked = cast<CallInst>(CI->clone());
+  Checked->insertBefore(ThenTerm);
+  auto *Skipped = cast<CallInst>(CI->clone());
+  Skipped->insertBefore(ElseTerm);
+  InstrumentationIRBuilder EB(Skipped);
+  if (Keep)
+    EB.CreateCall(TsanReadRange,
+                  {Keep, EB.CreateIntCast(CI->getArgOperand(2), IntptrTy,
+                                          false)});
+  disableInterceptorForInstr(Skipped, EB);
+  // Named so that tests and the census can find the guarded calls.
+  Skipped->setMetadata("tsan.evconf", MDNode::get(CI->getContext(), {}));
+  if (!CI->getType()->isVoidTy()) {
+    PHINode *Phi = PHINode::Create(CI->getType(), 2);
+    Phi->insertBefore(CI);
+    Phi->addIncoming(Checked, Checked->getParent());
+    Phi->addIncoming(Skipped, Skipped->getParent());
+    Phi->takeName(CI);
+    CI->replaceAllUsesWith(Phi);
+  }
+  CI->eraseFromParent();
+  NumEvConfIntercepted++;
+  return true;
+}
+
+bool ThreadSanitizer::memIntrinsicToggleOK(Instruction *I,
+                                           const TargetLibraryInfo &TLI,
+                                           EscapeAnalysisGlobalInfo *EAIGlobal) {
+  if (!InterceptorToggleTarget)
+    return false;
+  const Module &Mod = *I->getModule();
+  if (auto *M = dyn_cast<MemSetInst>(I))
+    return !definesLibcall(Mod, "memset") &&
+           programLeavesLibcall(Mod, "memset") &&
+           !isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI);
+  if (auto *M = dyn_cast<MemTransferInst>(I)) {
+    const StringRef Name = isa<MemMoveInst>(M) ? "memmove" : "memcpy";
+    return !definesLibcall(Mod, Name) && programLeavesLibcall(Mod, Name) &&
+           !isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI) &&
+           !isPointerEscaped(M->getArgOperand(1), I, TLI, EAIGlobal, CurLOI);
+  }
+  return false;
+}
+
 bool ThreadSanitizer::instrumentMemIntrinsic(
     Instruction *I, const TargetLibraryInfo &TLI,
     EscapeAnalysisGlobalInfo *EAIGlobal) {
   InstrumentationIRBuilder IRB(I);
+  // EA's verdict, taken before any intrinsic of the function was instrumented.
+  // An intrinsic without one keeps its interceptor: asking EA now could name
+  // a block a range split made, which EA has no state for (audit A46c L3).
+  const auto Pre = MemIntrinToggle.find(I);
+  const bool ToggleOK = Pre != MemIntrinToggle.end() && Pre->second;
   LLVM_DEBUG(dbgs() << "Instrumenting MemIntrinsic: " << *I << "\n");
 
   if (MemSetInst *M = dyn_cast<MemSetInst>(I)) {
@@ -12297,10 +15494,7 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
     Value *Cast2 = IRB.CreateIntCast(M->getArgOperand(2), IntptrTy, false);
 
     // Check if pointer is not escape
-    if (InterceptorToggleTarget &&
-        !definesLibcall(*I->getModule(), "memset") &&
-        programLeavesLibcall(*I->getModule(), "memset") &&
-        !isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI)) {
+    if (ToggleOK) {
       LLVM_DEBUG(dbgs() << "MemIntrinsic does not escape any pointers\n");
       disableInterceptorForInstr(I, IRB);
       NumMemIntrinsicsInterceptorSkipped++;
@@ -12309,6 +15503,8 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
     }
     LLVM_DEBUG(dbgs() << "MemIntrinsic escapes pointers\n");
 
+    if (evconfGuardRange(I, M->getArgOperand(0), nullptr, IRB))
+      return true;
     IRB.CreateCall(
         MemsetFn,
         {M->getArgOperand(0),
@@ -12324,18 +15520,15 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
   } else if (MemTransferInst *M = dyn_cast<MemTransferInst>(I)) {
  
     // Check if pointers are not escape
-    if (InterceptorToggleTarget &&
-        !definesLibcall(*I->getModule(),
-                        isa<MemMoveInst>(M) ? "memmove" : "memcpy") &&
-        programLeavesLibcall(*I->getModule(),
-                             isa<MemMoveInst>(M) ? "memmove" : "memcpy") &&
-        !isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI) &&
-        !isPointerEscaped(M->getArgOperand(1), I, TLI, EAIGlobal, CurLOI)) {
+    if (ToggleOK) {
       disableInterceptorForInstr(I, IRB);
       NumMemIntrinsicsInterceptorSkipped++;
       // The toggle is IR the pass added; report it as such.
       return true;
     }
+
+    if (evconfGuardRange(I, M->getArgOperand(0), M->getArgOperand(1), IRB))
+      return true;
 
     // One side only: the source can race with nothing, so only the
     // destination is checked. The _nosrc entries are __tsan_memcpy and

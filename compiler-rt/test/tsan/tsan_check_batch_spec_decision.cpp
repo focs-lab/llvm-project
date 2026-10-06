@@ -24,7 +24,7 @@ using namespace __tsan;
 
 extern "C" {
 __attribute__((tls_model("initial-exec"), aligned(64))) __thread char
-    __tsan_thread_placeholder[128];
+    __tsan_thread_placeholder_local[128];
 }
 namespace __tsan {
 void build_consistency_debug() {}
@@ -296,7 +296,7 @@ int main(int argc, char **argv) {
     perror("mmap shadow");
     return 1;
   }
-  char *const thr = __tsan_thread_placeholder;
+  char *const thr = __tsan_thread_placeholder_local;
   memcpy(thr + 40, &thr, sizeof(thr));
   // Static, so that no zeroing memset is emitted: the runtime's headers route
   // compiler-emitted memsets to its internal one, which this program lacks.

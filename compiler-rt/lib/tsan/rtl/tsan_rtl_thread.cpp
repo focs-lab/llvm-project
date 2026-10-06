@@ -441,11 +441,11 @@ void FiberSwitchImpl(ThreadState *from, ThreadState *to) {
 #  if !SANITIZER_APPLE
   // -tsan-lo-obj-spec's fast path lives in the OS thread's TLS: it follows the
   // fiber now running, and no earlier "held" answer carries over.
-  __tsan_lo_obj_cached_owner = 0;
-  __tsan_lo_obj_cached_private = 0;
+  __tsan_lo_obj_cached_owner_local = 0;
+  __tsan_lo_obj_cached_private_local = 0;
   for (int i = 0; i < 2 * kLoObjPrivateRoots; i++)
-    __tsan_lo_obj_cached_proots[i] = 0;
-  __tsan_lo_obj_any_held = to->mset.Size();
+    __tsan_lo_obj_cached_proots_local[i] = 0;
+  __tsan_lo_obj_any_held_local = to->mset.Size();
 #  endif
 }
 

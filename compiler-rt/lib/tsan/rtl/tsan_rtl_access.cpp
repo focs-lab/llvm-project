@@ -651,7 +651,7 @@ void CheckInlineHitTestAbi(ThreadState* thr) {
            12);
   CHECK_EQ(sizeof(thr->dynstc_single), 4);
   CHECK_EQ(reinterpret_cast<uptr>(thr),
-           reinterpret_cast<uptr>(__tsan_thread_placeholder));
+           reinterpret_cast<uptr>(__tsan_thread_placeholder_local));
   CHECK_EQ(static_cast<u32>(Shadow::kRodata), 0x40000000u);
   // Access word: the first u32 of the thread (as compiled code loads it) |
   // byte mask | read bit.
@@ -705,7 +705,7 @@ void CheckInlineFuncEntryExitAbi(ThreadState* thr) {
   CHECK_EQ(off(&thr->shadow_stack_pos), 16);
   CHECK_EQ(off(&thr->trace_pos), 24);
   CHECK_EQ(reinterpret_cast<uptr>(thr),
-           reinterpret_cast<uptr>(__tsan_thread_placeholder));
+           reinterpret_cast<uptr>(__tsan_thread_placeholder_local));
   CHECK_EQ(TracePart::kAlignment, 0xff0);
   CHECK_EQ(sizeof(Event), 8);
   CHECK(kCollectHistory);
@@ -1126,7 +1126,7 @@ void CheckBatchEntryAbi(ThreadState* thr) {
   CHECK_EQ(reinterpret_cast<uptr>(&thr->current) - reinterpret_cast<uptr>(thr),
            40);
   CHECK_EQ(reinterpret_cast<uptr>(thr),
-           reinterpret_cast<uptr>(__tsan_thread_placeholder));
+           reinterpret_cast<uptr>(__tsan_thread_placeholder_local));
   CHECK_EQ(static_cast<u32>(Shadow::kRodata), 0x40000000u);
   // Access word: the first u32 of the thread | byte mask | read bit, the mask
   // from the table for every size and offset.

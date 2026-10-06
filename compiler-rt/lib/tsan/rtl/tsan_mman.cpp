@@ -273,13 +273,13 @@ static void ForgetFreedLoObjOwner(uptr p, uptr sz) {
   if (!LoObjEnabled())
     return;  // no LO-OBJ-G module: no cache and no private record (private
              // mode sets the flag too)
-  if (__tsan_lo_obj_cached_owner - p < sz)
-    __tsan_lo_obj_cached_owner = 0;
-  if (__tsan_lo_obj_cached_private - p < sz)
-    __tsan_lo_obj_cached_private = 0;
+  if (__tsan_lo_obj_cached_owner_local - p < sz)
+    __tsan_lo_obj_cached_owner_local = 0;
+  if (__tsan_lo_obj_cached_private_local - p < sz)
+    __tsan_lo_obj_cached_private_local = 0;
   for (int i = 0; i < 2 * kLoObjPrivateRoots; i += 2)
-    if (__tsan_lo_obj_cached_proots[i] - p < sz)
-      __tsan_lo_obj_cached_proots[i] = __tsan_lo_obj_cached_proots[i + 1] = 0;
+    if (__tsan_lo_obj_cached_proots_local[i] - p < sz)
+      __tsan_lo_obj_cached_proots_local[i] = __tsan_lo_obj_cached_proots_local[i + 1] = 0;
   LoObjPrivateOnFree(p, sz);
 #endif
 }

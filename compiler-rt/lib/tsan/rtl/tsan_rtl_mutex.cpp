@@ -68,8 +68,8 @@ static void ReportMutexMisuse(ThreadState *thr, uptr pc, ReportType typ,
   OutputReport(thr, rep);
 }
 
-// -tsan-lo-obj-spec's fast path (see __tsan_lo_obj_any_held and
-// __tsan_lo_obj_cached_owner in tsan_rtl.cpp). Only the thread that runs
+// -tsan-lo-obj-spec's fast path (see __tsan_lo_obj_any_held_local and
+// __tsan_lo_obj_cached_owner_local in tsan_rtl.cpp). Only the thread that runs
 // changes its own set. \p released: a mutex left the set (or its count went
 // down), so no earlier "held" answer may be reused.
 static void NoteMutexSetSize(ThreadState *thr, bool released) {
@@ -77,9 +77,9 @@ static void NoteMutexSetSize(ThreadState *thr, bool released) {
   if (!LoObjEnabled())
     return;  // no LO-OBJ-G module: no cache was ever filled
   if (released)
-    __tsan_lo_obj_cached_owner = 0;
+    __tsan_lo_obj_cached_owner_local = 0;
   if (thr == cur_thread())
-    __tsan_lo_obj_any_held = thr->mset.Size();
+    __tsan_lo_obj_any_held_local = thr->mset.Size();
 #endif
 }
 

@@ -367,8 +367,11 @@ void LatchOffHere(LatchCause cause) {
 bool Acknowledged(ThreadState *m, const PhaseThread &t) {
   if (mutant == kMutantNoAck)
     return true;
-  if (t.attested_start && !t.ever_unquiet)
-    return true;  // the compiler checked the thread's start-up
+  // The compiler checked the thread's start-up, which covers its first quiet
+  // period only: a period restarted after a wake (PhaseRelease's restart keeps
+  // the wake) follows code run since the wake, and needs M's acknowledgment.
+  if (t.attested_start && !t.ever_unquiet && t.wake == kWakeNone)
+    return true;
   // The epoch first, then resetting (DoResetImpl sets resetting before it
   // moves the epoch): a new epoch with resetting clear means the wipe is done
   // (A47a L2).
