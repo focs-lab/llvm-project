@@ -21,8 +21,9 @@
 ;   M8   an interface function of another unit
 ;   M9   a dict type with a valDup
 ;   M10  the dict passed to a dict.c function without a role (dictScan, which
-;        hands entries to a callback parameter); dictGetRandomKey, which returns
-;        an entry of the dict, has the role of dictFind and is accepted (M60)
+;        hands entries to a callback parameter)
+;   M60  the dict passed to dictGetRandomKey, which has the role of dictFind but
+;        is not on dict.c's list (P-DICT covers the list only; audit A63)
 ;   M11  a member pointer passed to another unit
 ;   M12  an entry built in config.c with an interface function of another unit (addModule*Config's shape)
 ;   M13  the same, copied into the dict by a helper (registerConfigValue's shape)
@@ -72,8 +73,10 @@
 ;   M56  dictAdd hands the entry to a function of another unit (C3)
 ;   M57  dictAdd hands the dict to a callback that is not the type's (C3)
 ;   M58  dictExpand rewrites the dict's type (C4)
-;   M59  dictFetchValue returns an entry: its kind no longer fits the role the
-;        proof uses it in (C5)
+;   M59  dictFetchValue returns an entry: its kind no longer fits the role its
+;        name has (C5)
+; The container check runs beside P-DICT (A63 found routes it accepts): a dict
+; function counts only if it is on the list and has its name's role.
 ; The record's line names the table's source by its checksum and the program
 ; by a digest of its sources. The table's own module then reports the proof
 ; when its source's checksum matches, or rests on the premise, or refuses
@@ -199,8 +202,7 @@
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s57 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m57.ll 2>&1 | FileCheck %s --check-prefix=M57
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s58 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m58.ll 2>&1 | FileCheck %s --check-prefix=M58
 ; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s59 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m59.ll 2>&1 | FileCheck %s --check-prefix=M59
-; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s60 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m60.ll 2>&1 | FileCheck %s --check-prefix=M60 --allow-empty
-; RUN: FileCheck %s --check-prefix=OK < %t/s60/phase_summary.txt
+; RUN: opt -disable-output -passes=tsan-phase-summary -tsan-whole-program -tsan-external-symbols=%t/ext.txt -tsan-summary-dir=%t/s60 -tsan-summary-id=t1 -tsan-phase-guard-spec=%t/cfg.spec %t/m60.ll 2>&1 | FileCheck %s --check-prefix=M60
 ; RUN: cat %t/s1/phase_summary.txt %t/s2/phase_summary.txt %t/s3/phase_summary.txt %t/s4/phase_summary.txt %t/s5/phase_summary.txt %t/s6/phase_summary.txt %t/s7/phase_summary.txt %t/s8/phase_summary.txt %t/s9/phase_summary.txt %t/s10/phase_summary.txt %t/s11/phase_summary.txt %t/s12/phase_summary.txt %t/s13/phase_summary.txt %t/s14/phase_summary.txt %t/s15/phase_summary.txt %t/s16/phase_summary.txt %t/s17/phase_summary.txt %t/s18/phase_summary.txt %t/s19/phase_summary.txt %t/s20/phase_summary.txt %t/s21/phase_summary.txt %t/s22/phase_summary.txt %t/s23/phase_summary.txt %t/s24/phase_summary.txt %t/s25/phase_summary.txt %t/s26/phase_summary.txt %t/s27/phase_summary.txt %t/s28/phase_summary.txt %t/s29/phase_summary.txt %t/s30/phase_summary.txt %t/s31/phase_summary.txt %t/s32/phase_summary.txt %t/s33/phase_summary.txt %t/s34/phase_summary.txt %t/s35/phase_summary.txt %t/s36/phase_summary.txt %t/s37/phase_summary.txt %t/s38/phase_summary.txt %t/s39/phase_summary.txt %t/s40/phase_summary.txt %t/s41/phase_summary.txt %t/s49/phase_summary.txt %t/s51/phase_summary.txt %t/s52/phase_summary.txt %t/s53/phase_summary.txt | FileCheck %s --check-prefix=NONE
 ; RUN: cat %t/s42/phase_summary.txt %t/s43/phase_summary.txt %t/s44/phase_summary.txt %t/s45/phase_summary.txt %t/s46/phase_summary.txt %t/s47/phase_summary.txt %t/s48/phase_summary.txt | FileCheck %s --check-prefix=NONEV
 ; The table's module, per unit: with the proof, without it, and required; and
@@ -236,7 +238,7 @@
 ; M8: warning: tsan phase guard: config-table T is not proved over the whole program: an entry is passed to serverInit through its interface in {{[a-zA-Z]+}} (config.c)
 ; M9: warning: tsan phase guard: config-table T is not proved over the whole program: configs gets something other than a dict created with a type that never reads values in initConfigValues (config.c)
 ; M10: warning: tsan phase guard: config-table T is not proved over the whole program: dict.c, dictScan: an entry is given to a callback parameter (C3)
-; M60-NOT: not proved
+; M60: warning: tsan phase guard: config-table T is not proved over the whole program: a config dict, iterator or entry is passed to a function outside dict.c's list in lookupData (config.c)
 ; M11: warning: tsan phase guard: config-table T is not proved over the whole program: a member pointer is passed to serverUseMember in lookupData (config.c)
 ; M12: warning: tsan phase guard: config-table T is not proved over the whole program: an entry is passed to serverInit through its interface in {{[a-zA-Z]+}} (config.c)
 ; M13: warning: tsan phase guard: config-table T is not proved over the whole program: an entry is passed to serverInit through its interface in {{[a-zA-Z]+}} (config.c)

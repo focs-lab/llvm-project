@@ -114,6 +114,23 @@ TSAN_FLAG(bool, phase_guard_ranges, false,
           "kinds 1-4, or kind 5 for a write. Honoured only if every module "
           "was built with -tsan-phase-register-excluded and none was "
           "initialized after a thread was created, outside dlopen.")
+TSAN_FLAG(int, phase_guard_selfoff_ms, 1000,
+          "With phase_guard: if the main thread has begun no skip interval "
+          "this many milliseconds after the first thread creation, the mode "
+          "turns itself off (a latch, cause self-off) and its hooks return "
+          "at once. 0: never. Independently of this flag, the hooks also go "
+          "off after a latch of any other cause (except no-quiet-words) if "
+          "the main thread has begun no skip interval since the first "
+          "thread creation. The window of the cost test "
+          "(phase_guard_selfoff_cost_ns).")
+TSAN_FLAG(int, phase_guard_selfoff_cost_ns, 300,
+          "With phase_guard and phase_guard_selfoff_ms: over each window of "
+          "that length, the main thread's CPU time while it may skip, divided "
+          "by the quiet periods the other threads began; two consecutive "
+          "windows with at least 1000 periods per second below this many "
+          "nanoseconds turn the mode off (a latch, cause self-off-cost), once the main "
+          "thread's bit is clear; its hooks stay on, taking their latched exits. "
+          "0: never.")
 TSAN_FLAG(bool, phase_guard_stats, false,
           "With phase_guard: print one line at exit (skip intervals, quiet "
           "periods begun and ended, global resets and the first one's time, "
@@ -121,4 +138,7 @@ TSAN_FLAG(bool, phase_guard_stats, false,
 TSAN_FLAG(const char *, phase_guard_test_mutant, "",
           "Tests only, UNSOUND: with phase_guard, no-ack sets the main "
           "thread's bit without the acknowledgement; no-unpark-check drops "
-          "the quiet-end check and its report.")
+          "the quiet-end check and its report; refuse-move-epoch refuses "
+          "every epoch move; "
+          "no-end-waiver refuses them and keeps the start-up waiver where "
+          "__tsan_phase_startup_end arms nothing.")

@@ -359,13 +359,19 @@ void ScopedInterceptor::DisableIgnoresImpl() {
     READ_STRING_OF_LEN((thr), (pc), (s), internal_strlen(s), (n))
 
 #define BLOCK_REAL(name) (BlockingCall(thr), REAL(name))
+// An untimed lock: it returns only through an acquire of its object, whose
+// releases wake the thread, so its blocking part is no blocking-call wake.
+#define BLOCK_REAL_COVERED(name) (BlockingCall(thr, true), REAL(name))
 
 struct BlockingCall {
-  explicit BlockingCall(ThreadState *thr)
+  explicit BlockingCall(ThreadState *thr, bool covered = false)
       : thr(thr) {
     // A quiet thread in a call that can return without acquiring is woken
-    // (quiet mode); a cond wait's object covers its own blocking part.
-    if (UNLIKELY(phase_on))
+    // (quiet mode); an untimed lock's or a cond wait's object covers its own
+    // blocking part (covered, a constant at each site). A timed cond wait can
+    // return on its timeout without a release on the cond: the thread's next
+    // recorded access then ends its quiet period, with the check (A62 L5).
+    if (UNLIKELY(phase_on) && !covered)
       PhaseBlocking(thr);
     EnterBlockingFunc(thr);
     // When we are in a "blocking call", we process signals asynchronously
@@ -1233,10 +1239,10 @@ int cond_wait(ThreadState *thr, uptr pc, ScopedInterceptor *si, const Fn &fn,
   int res = 0;
   // This ensures that we handle mutex lock even in case of pthread_cancel.
   // See test/tsan/cond_cancel.cpp.
-  thr->phase_wait_covered++;
   {
-    // Enable signal delivery while the thread is blocked.
-    BlockingCall bc(thr);
+    // Enable signal delivery while the thread is blocked; the cond covers the
+    // blocking part (its signals wake the thread).
+    BlockingCall bc(thr, true);
     CondMutexUnlockCtx<Fn> arg = {si, thr, pc, m, c, fn};
     res = call_pthread_cancel_with_cleanup(
         [](void *arg) -> int {
@@ -1245,7 +1251,6 @@ int cond_wait(ThreadState *thr, uptr pc, ScopedInterceptor *si, const Fn &fn,
         [](void *arg) { ((const CondMutexUnlockCtx<Fn> *)arg)->Unlock(); },
         &arg);
   }
-  thr->phase_wait_covered--;
   if (res == errno_EOWNERDEAD) MutexRepair(thr, pc, (uptr)m);
   MutexPostLock(thr, pc, (uptr)m, MutexFlagDoPreLockOnPostLock);
   return res;
@@ -1357,9 +1362,7 @@ TSAN_INTERCEPTOR(int, pthread_mutex_destroy, void *m) {
 TSAN_INTERCEPTOR(int, pthread_mutex_lock, void *m) {
   SCOPED_TSAN_INTERCEPTOR(pthread_mutex_lock, m);
   MutexPreLock(thr, pc, (uptr)m);
-  thr->phase_wait_covered++;  // an untimed lock: no blocking-call wake
-  int res = BLOCK_REAL(pthread_mutex_lock)(m);
-  thr->phase_wait_covered--;
+  int res = BLOCK_REAL_COVERED(pthread_mutex_lock)(m);
   if (res == errno_EOWNERDEAD)
     MutexRepair(thr, pc, (uptr)m);
   if (res == 0 || res == errno_EOWNERDEAD)
@@ -1422,9 +1425,7 @@ TSAN_INTERCEPTOR(int, pthread_mutex_clocklock, void *m,
 TSAN_INTERCEPTOR(int, __pthread_mutex_lock, void *m) {
   SCOPED_TSAN_INTERCEPTOR(__pthread_mutex_lock, m);
   MutexPreLock(thr, pc, (uptr)m);
-  thr->phase_wait_covered++;  // an untimed lock: no blocking-call wake
-  int res = BLOCK_REAL(__pthread_mutex_lock)(m);
-  thr->phase_wait_covered--;
+  int res = BLOCK_REAL_COVERED(__pthread_mutex_lock)(m);
   if (res == errno_EOWNERDEAD)
     MutexRepair(thr, pc, (uptr)m);
   if (res == 0 || res == errno_EOWNERDEAD)
@@ -1467,9 +1468,7 @@ TSAN_INTERCEPTOR(int, pthread_spin_destroy, void *m) {
 TSAN_INTERCEPTOR(int, pthread_spin_lock, void *m) {
   SCOPED_TSAN_INTERCEPTOR(pthread_spin_lock, m);
   MutexPreLock(thr, pc, (uptr)m);
-  thr->phase_wait_covered++;  // an untimed lock: no blocking-call wake
-  int res = BLOCK_REAL(pthread_spin_lock)(m);
-  thr->phase_wait_covered--;
+  int res = BLOCK_REAL_COVERED(pthread_spin_lock)(m);
   if (res == 0) {
     MutexPostLock(thr, pc, (uptr)m);
   }
@@ -1544,9 +1543,7 @@ TSAN_INTERCEPTOR(int, pthread_rwlock_timedrdlock, void *m, void *abstime) {
 TSAN_INTERCEPTOR(int, pthread_rwlock_wrlock, void *m) {
   SCOPED_TSAN_INTERCEPTOR(pthread_rwlock_wrlock, m);
   MutexPreLock(thr, pc, (uptr)m);
-  thr->phase_wait_covered++;  // an untimed lock: no blocking-call wake
-  int res = BLOCK_REAL(pthread_rwlock_wrlock)(m);
-  thr->phase_wait_covered--;
+  int res = BLOCK_REAL_COVERED(pthread_rwlock_wrlock)(m);
   if (res == 0) {
     MutexPostLock(thr, pc, (uptr)m);
   }
@@ -1705,6 +1702,127 @@ TSAN_INTERCEPTOR(int, open64, const char *name, int oflag, ...) {
 #define TSAN_MAYBE_INTERCEPT_OPEN64
 #endif
 
+// The *at and fortified forms, memfd_create, and fcntl's descriptor-duplicating
+// commands return new numbers too (the descriptor-reuse edge, tsan_fd.cpp).
+// Stock does not intercept them, so they do the model's part only
+// (FdNumberCreated), and only where the model is on: every other program sees
+// stock's descriptor model.
+#if SANITIZER_LINUX
+TSAN_INTERCEPTOR(int, openat, int dirfd, const char *name, int oflag, ...) {
+  va_list ap;
+  va_start(ap, oflag);
+  mode_t mode = va_arg(ap, int);
+  va_end(ap);
+  SCOPED_TSAN_INTERCEPTOR(openat, dirfd, name, oflag, mode);
+  READ_STRING(thr, pc, name, 0);
+  int fd = REAL(openat)(dirfd, name, oflag, mode);
+  if (fd >= 0)
+    FdNumberCreated(thr, pc, fd);
+  return fd;
+}
+
+TSAN_INTERCEPTOR(int, openat64, int dirfd, const char *name, int oflag, ...) {
+  va_list ap;
+  va_start(ap, oflag);
+  mode_t mode = va_arg(ap, int);
+  va_end(ap);
+  SCOPED_TSAN_INTERCEPTOR(openat64, dirfd, name, oflag, mode);
+  READ_STRING(thr, pc, name, 0);
+  int fd = REAL(openat64)(dirfd, name, oflag, mode);
+  if (fd >= 0)
+    FdNumberCreated(thr, pc, fd);
+  return fd;
+}
+
+TSAN_INTERCEPTOR(int, __open_2, const char *name, int oflag) {
+  SCOPED_TSAN_INTERCEPTOR(__open_2, name, oflag);
+  READ_STRING(thr, pc, name, 0);
+  int fd = REAL(__open_2)(name, oflag);
+  if (fd >= 0)
+    FdNumberCreated(thr, pc, fd);
+  return fd;
+}
+
+TSAN_INTERCEPTOR(int, __open64_2, const char *name, int oflag) {
+  SCOPED_TSAN_INTERCEPTOR(__open64_2, name, oflag);
+  READ_STRING(thr, pc, name, 0);
+  int fd = REAL(__open64_2)(name, oflag);
+  if (fd >= 0)
+    FdNumberCreated(thr, pc, fd);
+  return fd;
+}
+
+TSAN_INTERCEPTOR(int, __openat_2, int dirfd, const char *name, int oflag) {
+  SCOPED_TSAN_INTERCEPTOR(__openat_2, dirfd, name, oflag);
+  READ_STRING(thr, pc, name, 0);
+  int fd = REAL(__openat_2)(dirfd, name, oflag);
+  if (fd >= 0)
+    FdNumberCreated(thr, pc, fd);
+  return fd;
+}
+
+TSAN_INTERCEPTOR(int, __openat64_2, int dirfd, const char *name, int oflag) {
+  SCOPED_TSAN_INTERCEPTOR(__openat64_2, dirfd, name, oflag);
+  READ_STRING(thr, pc, name, 0);
+  int fd = REAL(__openat64_2)(dirfd, name, oflag);
+  if (fd >= 0)
+    FdNumberCreated(thr, pc, fd);
+  return fd;
+}
+
+TSAN_INTERCEPTOR(int, memfd_create, const char *name, unsigned flags) {
+  SCOPED_TSAN_INTERCEPTOR(memfd_create, name, flags);
+  READ_STRING(thr, pc, name, 0);
+  int fd = REAL(memfd_create)(name, flags);
+  if (fd >= 0)
+    FdNumberCreated(thr, pc, fd);
+  return fd;
+}
+
+TSAN_INTERCEPTOR(int, timerfd_create, int clockid, int flags) {
+  SCOPED_TSAN_INTERCEPTOR(timerfd_create, clockid, flags);
+  int fd = REAL(timerfd_create)(clockid, flags);
+  if (fd >= 0)
+    FdNumberCreated(thr, pc, fd);
+  return fd;
+}
+
+// Only the duplicating commands are looked at; every other command goes to the
+// real call as it is (F_SETLKW and F_OFD_SETLKW block, and the rest need
+// nothing from the runtime). The argument is read as the libc wrapper reads it.
+static const int kFcntlDupfd = 0, kFcntlDupfdCloexec = 1030;  // Linux values
+#  define TSAN_FCNTL_INTERCEPTOR(func)                                   \
+    TSAN_INTERCEPTOR(int, func, int fd, int cmd, ...) {                  \
+      va_list ap;                                                        \
+      va_start(ap, cmd);                                                 \
+      uptr arg = va_arg(ap, uptr);                                       \
+      va_end(ap);                                                        \
+      if ((cmd != kFcntlDupfd && cmd != kFcntlDupfdCloexec) ||            \
+          !FdReuseModel())                                               \
+        return REAL(func)(fd, cmd, arg);                                 \
+      SCOPED_TSAN_INTERCEPTOR(func, fd, cmd, arg);                       \
+      int res = REAL(func)(fd, cmd, arg);                                \
+      if (fd >= 0 && res >= 0)                                           \
+        FdNumberCreated(thr, pc, res);                                   \
+      return res;                                                        \
+    }
+TSAN_FCNTL_INTERCEPTOR(fcntl)
+TSAN_FCNTL_INTERCEPTOR(fcntl64)
+#  define TSAN_MAYBE_INTERCEPT_OPENAT \
+    TSAN_INTERCEPT(openat);           \
+    TSAN_INTERCEPT(openat64);         \
+    TSAN_INTERCEPT(__open_2);         \
+    TSAN_INTERCEPT(__open64_2);       \
+    TSAN_INTERCEPT(__openat_2);       \
+    TSAN_INTERCEPT(__openat64_2);     \
+    TSAN_INTERCEPT(memfd_create);     \
+    TSAN_INTERCEPT(timerfd_create);   \
+    TSAN_INTERCEPT(fcntl);            \
+    TSAN_INTERCEPT(fcntl64)
+#else
+#  define TSAN_MAYBE_INTERCEPT_OPENAT
+#endif
+
 TSAN_INTERCEPTOR(int, creat, const char *name, int mode) {
   SCOPED_TSAN_INTERCEPTOR(creat, name, mode);
   READ_STRING(thr, pc, name, 0);
@@ -1770,10 +1888,13 @@ TSAN_INTERCEPTOR(int, eventfd, unsigned initval, int flags) {
 #if SANITIZER_LINUX
 TSAN_INTERCEPTOR(int, signalfd, int fd, void *mask, int flags) {
   SCOPED_INTERCEPTOR_RAW(signalfd, fd, mask, flags);
-  FdClose(thr, pc, fd);
+  // On an existing descriptor signalfd modifies it: no free for the reuse
+  // model, and the re-init is not a new number (A64b M2, L2).
+  const bool existing = fd != -1;
+  FdClose(thr, pc, fd, true, /*model=*/false);
   fd = REAL(signalfd)(fd, mask, flags);
   if (!MustIgnoreInterceptor(thr))
-    FdSignalCreate(thr, pc, fd);
+    FdSignalCreate(thr, pc, fd, /*fresh=*/!existing);
   return fd;
 }
 #define TSAN_MAYBE_INTERCEPT_SIGNALFD TSAN_INTERCEPT(signalfd)
@@ -1864,6 +1985,45 @@ TSAN_INTERCEPTOR(int, __close, int fd) {
 #define TSAN_MAYBE_INTERCEPT___CLOSE TSAN_INTERCEPT(__close)
 #else
 #define TSAN_MAYBE_INTERCEPT___CLOSE
+#endif
+
+// close_range and closefrom free numbers as close does (the descriptor-reuse
+// edge, tsan_fd.cpp). Only close_range with no flags is modelled:
+// CLOSE_RANGE_CLOEXEC (4) only marks the numbers close-on-exec;
+// CLOSE_RANGE_UNSHARE (2) frees them in a private copy of the caller's table,
+// outside the model's one table per process (A64 M3); any other flag makes the
+// call fail before it closes anything (A64 L3). CLOSE_RANGE_UNSHARE gives the
+// caller a table of its own, which turns the model off (FdTablesSplit).
+#if SANITIZER_GLIBC
+TSAN_INTERCEPTOR(int, close_range, unsigned first, unsigned last, int flags) {
+  SCOPED_INTERCEPTOR_RAW(close_range, first, last, flags);
+  if (!in_symbolizer() && flags == 0)
+    FdCloseRange(thr, pc, first, last);
+  int res = REAL(close_range)(first, last, flags);
+  if (res == 0 && (flags & 2))
+    FdTablesSplit(thr, pc, "close_range with CLOSE_RANGE_UNSHARE");
+  return res;
+}
+TSAN_INTERCEPTOR(void, closefrom, int lowfd) {
+  SCOPED_INTERCEPTOR_RAW(closefrom, lowfd);
+  if (!in_symbolizer())  // glibc treats a negative lowfd as 0
+    FdCloseRange(thr, pc, lowfd < 0 ? 0 : lowfd, ~0ull);
+  REAL(closefrom)(lowfd);
+}
+// unshare(CLONE_FILES) gives the caller a table of its own (FdTablesSplit).
+TSAN_INTERCEPTOR(int, unshare, int flags) {
+  SCOPED_INTERCEPTOR_RAW(unshare, flags);
+  int res = REAL(unshare)(flags);
+  if (res == 0 && (flags & 0x400 /* CLONE_FILES */))
+    FdTablesSplit(thr, pc, "unshare(CLONE_FILES)");
+  return res;
+}
+#  define TSAN_MAYBE_INTERCEPT_CLOSE_RANGE \
+    TSAN_INTERCEPT(close_range);           \
+    TSAN_INTERCEPT(closefrom);             \
+    TSAN_INTERCEPT(unshare)
+#else
+#  define TSAN_MAYBE_INTERCEPT_CLOSE_RANGE
 #endif
 
 // glibc guts
@@ -3040,6 +3200,8 @@ void InitializeInterceptors() {
   TSAN_MAYBE_INTERCEPT_EPOLL;
   TSAN_INTERCEPT(close);
   TSAN_MAYBE_INTERCEPT___CLOSE;
+  TSAN_MAYBE_INTERCEPT_CLOSE_RANGE;
+  TSAN_MAYBE_INTERCEPT_OPENAT;
   TSAN_MAYBE_INTERCEPT___RES_ICLOSE;
   TSAN_INTERCEPT(pipe);
   TSAN_INTERCEPT(pipe2);

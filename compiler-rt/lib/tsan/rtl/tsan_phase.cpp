@@ -38,8 +38,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "sanitizer_common/sanitizer_common.h"
+#if SANITIZER_LINUX
+#  include "sanitizer_common/sanitizer_linux.h"
+#endif
 #include "sanitizer_common/sanitizer_placement_new.h"
 #include "sanitizer_common/sanitizer_stacktrace.h"
+#include "tsan_fd.h"
 #include "tsan_interface.h"
 #include "tsan_rtl.h"
 
@@ -162,7 +166,13 @@ void NoteMState(MState s) {
   m_state = s;
   m_state_ns = now;
 }
-enum Mutant { kMutantNone, kMutantNoAck, kMutantNoQuietEndCheck } mutant;
+enum Mutant {
+  kMutantNone,
+  kMutantNoAck,
+  kMutantNoQuietEndCheck,
+  kMutantRefuseMoveEpoch,
+  kMutantNoEndWaiver,
+} mutant;
 
 // Objects registered by __tsan_phase_register (park-atomic, park-mutex and
 // park-cond spec lines): count objects of size bytes, stride apart. Written
@@ -275,6 +285,9 @@ enum LatchCause : u32 {
   kLatchCompiler,
   kLatchViolation,
   kLatchBadRegisterKind,
+  kLatchSelfOff,
+  kLatchSelfOffCost,
+  kLatchFdUnseenFree,
 };
 const char *const kLatchCauseName[] = {
     "none",
@@ -287,6 +300,9 @@ const char *const kLatchCauseName[] = {
     "compiler-latch-off",
     "violation",
     "bad-register-kind",
+    "self-off",
+    "self-off-cost",
+    "fd-unseen-free",
 };
 atomic_uint32_t latch_cause;
 
@@ -387,7 +403,164 @@ bool Acknowledged(ThreadState *m, const PhaseThread &t) {
 
 // M's evaluation at one of its acquires (M only): the unready threads, then
 // the bit.
+// Self-off (flag phase_guard_selfoff_ms): a run in which the main thread has
+// begun no skip interval that long after its first thread creation pays the
+// hooks for nothing, so the mode latches off (cause self-off) and phase_on is
+// cleared, which turns every hook into its not-taken test. Sound as any
+// latch: no interval has begun since the first creation, so M has skipped
+// nothing since; a thread still quiet keeps its trap, which the access paths
+// still take (phase_traps, never cleared) and which ends its period, with the
+// check, at its next recorded access. Caller holds phase_mtx; the clock is
+// read on one call in 256.
+// Only intervals begun after the first thread creation count, and the time
+// runs from it (A62 P1): an acquire by M while it is the only thread begins
+// an interval that ends at M's next release or at the first creation
+// (PhaseThreadCreated clears M's bit); what M skipped in it is ordered before
+// every thread created with an edge, so turning off after it is as sound as
+// before it. A thread created without one (under ignore_sync) is not ordered
+// after it: ThreadCreate checks that creation whenever traps are on, with the
+// hooks off too (PhaseCreateWithoutEdge, A62b M1).
+// The same holds for a latch of any other cause through which M never
+// skipped since the first creation: the hooks go off at the next one that
+// runs. A program whose modules carry no phase guard latches at
+// initialization (plain-init) and would otherwise pay the hooks for its whole
+// run with phase_guard on. Not after a no-quiet-words latch: with the hooks
+// on, a thread's first real release ends its start-up trap and a creation or
+// handler ends its quiet period early; with them off its ignore bit would stay
+// set until its next recorded access, longer for an inline word that keeps
+// bit 31 to meet (the A47a L4 window, A62b L4). That latch comes only from a
+// mixed build.
+// Self-off by cost (flag phase_guard_selfoff_cost_ns): M skips, but what it
+// saves is small against what the other threads pay to enter and leave their
+// quiet periods (a worker pool that blocks at every request: PhaseRelease and
+// the trap that ends the period, on every request). Over windows of
+// phase_guard_selfoff_ms from the first thread creation, the benefit is M's CPU
+// time while it may skip (M's thread CPU clock times the share of the window M
+// spent able to skip, as NoteMState accounts it), the cost the quiet periods
+// begun. kCostWindows consecutive windows, each with at least kCostMinRate
+// periods per second and a benefit per period below the flag, latch off
+// (cause self-off-cost); a window above it starts the count again, so one
+// odd window (M blocked during a warm-up) does not decide the run (A62c L5).
+// A window whose clock read fails gives no verdict (after a fork the child
+// reads a thread that is not there; a seccomp filter may refuse the call).
+// The benefit is a product of window averages, not M's CPU time inside its
+// able-to-skip time: it underestimates where M's CPU falls mostly inside that
+// time (by the share), and overestimates through the share itself, which a
+// release by M does not end; the threshold sits two orders of magnitude below
+// Redis's ratio. The checks M skips are not counted: compiled code obeys M's
+// bit inline and never calls in. The latch is taken only while M's bit is
+// clear (read under phase_mtx, which M's Evaluate needs to set it), so no
+// skipping follows it at all. Without that gate it would still be sound, as
+// every latch on another thread is: the m_bit branch of the quiet-end check
+// covers M's remaining skip (A62c L4). The hooks stay on (M skipped since the
+// first creation), and take their latched exits (hooks_settled).
+u64 selfoff_cost_ns;   // the threshold, ns of M's skipping CPU per period
+u64 cost_ratio_ns = ~0ull;  // the last window's ratio (stats), ~0: none yet
+u32 cost_low;          // consecutive windows below the threshold
+bool cost_due;         // kCostWindows of them, waiting for M's bit
+bool win_ok;           // the window's first clock read succeeded
+u64 win_t0, win_cpu0, win_skip0, win_qs0;
+constexpr u64 kCostMinRate = 1000;  // periods per second below which cost is noise
+constexpr u32 kCostWindows = 2;
+tid_t m_os_tid;
+// M's thread CPU time, false if the clock cannot be read.
+bool MThreadCpuNs(u64 *ns) {
+#if SANITIZER_LINUX
+  // CPUCLOCK_SCHED of a thread: MAKE_THREAD_CPUCLOCK(tid, 2) | CPUCLOCK_PERTHREAD.
+  struct {
+    s64 sec, nsec;
+  } ts = {0, 0};
+  const int clk =
+      static_cast<int>(~static_cast<u32>(m_os_tid) << 3) | 6;
+  if (internal_iserror(internal_clock_gettime(clk, &ts)))
+    return false;
+  *ns = static_cast<u64>(ts.sec) * 1000000000ull + static_cast<u64>(ts.nsec);
+  return true;
+#else
+  return false;
+#endif
+}
+u64 MSkipNs(u64 now) {
+  return m_ns[kMSkip] + (m_state == kMSkip ? now - m_state_ns : 0);
+}
+void CostWindowBegin(u64 now) {
+  win_t0 = now;
+  win_ok = MThreadCpuNs(&win_cpu0);
+  win_skip0 = MSkipNs(now);
+  win_qs0 = atomic_load_relaxed(&stat_quiet_starts);
+}
+
+// Any latch (hooks_settled): set once a latch is known to keep the hooks on,
+// after which a non-main thread's PhaseRelease and PhaseCondSignal return
+// before taking phase_mtx (their remaining work after a latch: waking quiet
+// threads, which only M's evaluations and new periods use, and neither
+// follows a latch). Once settled, wakes go unrecorded, so a violation found
+// after it may name its cause as "no wake" (spurious-or-unseen) where with the
+// hooks on it would read wait-object (A62c L2).
+atomic_uint8_t hooks_settled;
+// Some module was initialized without quiet words (__tsan_phase_init, features
+// bit 0): the hooks must stay on, whatever latched first (A62b L4, A62c L1).
+atomic_uint8_t no_quiet_words_seen;
+
+u64 selfoff_ns, selfoff_t0, selfoff_gen0;
+u32 selfoff_tick;
+void MaybeSelfOff() {
+  if (!atomic_load_relaxed(&latch_ok)) {
+    if ((skip_gen == 0 || (selfoff_t0 && skip_gen == selfoff_gen0)) &&
+        !atomic_load_relaxed(&no_quiet_words_seen))
+      __atomic_store_n(&phase_on, false, __ATOMIC_RELAXED);
+    else
+      atomic_store_relaxed(&hooks_settled, 1);
+    return;
+  }
+  if (!selfoff_ns || !selfoff_t0)
+    return;
+  if (cost_due && !atomic_load_relaxed(&m_bit)) {
+    LatchOff(kLatchSelfOffCost);
+    atomic_store_relaxed(&hooks_settled, 1);
+    return;
+  }
+  if (++selfoff_tick & 255)
+    return;
+  const u64 now = NanoTime();
+  if (skip_gen == selfoff_gen0) {
+    if (now - selfoff_t0 < selfoff_ns)
+      return;
+    LatchOff(kLatchSelfOff);
+    __atomic_store_n(&phase_on, false, __ATOMIC_RELAXED);
+    return;
+  }
+  if (!selfoff_cost_ns || !m_acct)
+    return;
+  if (!win_t0 || win_t0 < selfoff_t0) {
+    CostWindowBegin(now);
+    return;
+  }
+  const u64 wall = now - win_t0;
+  if (wall < selfoff_ns)
+    return;
+  u64 cpu1;
+  const bool ok = win_ok && MThreadCpuNs(&cpu1) && cpu1 >= win_cpu0;
+  const u64 skip = MSkipNs(now) - win_skip0;
+  const u64 qs = atomic_load_relaxed(&stat_quiet_starts) - win_qs0;
+  const u64 cpu = ok ? cpu1 - win_cpu0 : 0;
+  CostWindowBegin(now);
+  if (!ok)
+    return;  // no verdict
+  // cpu * skip / wall without overflow: the share in 1/1024ths.
+  const u64 benefit = cpu / 1024 * (skip * 1024 / wall);
+  cost_ratio_ns = qs ? benefit / qs : ~0ull;
+  if (qs * 1000000000ull / wall >= kCostMinRate &&
+      cost_ratio_ns < selfoff_cost_ns) {
+    if (++cost_low >= kCostWindows)
+      cost_due = true;
+  } else {
+    cost_low = 0;
+  }
+}
+
 void Evaluate(ThreadState *m) {
+  MaybeSelfOff();
   if (!atomic_load_relaxed(&latch_ok)) {
     ClearSkip(m);
     NoteMState(kMOff);
@@ -447,7 +620,7 @@ void Violation(ThreadState *thr, const char *why, int cause, uptr pc, uptr addr,
                uptr size) {
   static const char *const kCause[kWakeCauses] = {
       ("no wake since it went quiet: a spurious wake or one the runtime "
-       "does not see"),
+       "does not see (after a latch, wakes are no longer recorded)"),
       "woken by a release on its wait object or a signal on its cond",
       "woken by a blocking call that can return without acquiring",
       "a synchronous signal handler on the main thread while it skips",
@@ -514,9 +687,14 @@ int EndQuietLocked(ThreadState *thr, PhaseThread &t) {
 }  // namespace
 
 bool phase_on;
+bool phase_traps;
 
 void PhaseInit() {
   phase_on = flags()->phase_guard;
+  phase_traps = phase_on;
+  selfoff_ns = flags()->phase_guard_selfoff_ms > 0
+                   ? static_cast<u64>(flags()->phase_guard_selfoff_ms) * 1000000
+                   : 0;
   const char *m = flags()->phase_guard_test_mutant;
   if (!m || !m[0])
     mutant = kMutantNone;
@@ -524,9 +702,13 @@ void PhaseInit() {
     mutant = kMutantNoAck;
   else if (!internal_strcmp(m, "no-unpark-check"))
     mutant = kMutantNoQuietEndCheck;
+  else if (!internal_strcmp(m, "refuse-move-epoch"))
+    mutant = kMutantRefuseMoveEpoch;
+  else if (!internal_strcmp(m, "no-end-waiver"))
+    mutant = kMutantNoEndWaiver;
   else {
-    Printf("ThreadSanitizer: phase_guard_test_mutant=%s: expected no-ack or "
-           "no-unpark-check\n", m);
+    Printf("ThreadSanitizer: phase_guard_test_mutant=%s: expected no-ack, "
+           "no-unpark-check, refuse-move-epoch or no-end-waiver\n", m);
     Die();
   }
   // A latch recorded before initialization (a registration or attest that
@@ -536,11 +718,21 @@ void PhaseInit() {
   else if (atomic_load_relaxed(&latch_cause) == kLatchNone)
     atomic_store_relaxed(&latch_ok, 1);
   start_ns = NanoTime();
-  m_acct = phase_on && flags()->phase_guard_stats;
+  selfoff_cost_ns = flags()->phase_guard_selfoff_cost_ns > 0
+                        ? static_cast<u64>(flags()->phase_guard_selfoff_cost_ns)
+                        : 0;
+  m_os_tid = GetTid();  // Initialize runs on the main thread
+  // M's eligibility is accounted for the stats line and for the cost test.
+  m_acct = phase_on &&
+           (flags()->phase_guard_stats || (selfoff_ns && selfoff_cost_ns));
 }
 
 void PhaseRelease(ThreadState *thr, uptr addr) {
+  if (atomic_load_relaxed(&hooks_settled) && !IsMain(thr) &&
+      thr->phase_quiet != 2)
+    return;  // latched, the hooks kept on: nothing left to do (hooks_settled)
   Lock l(&phase_mtx);
+  MaybeSelfOff();
   WakeWaiters(addr, thr->tid);
   if (IsMain(thr)) {
     ClearSkip(thr);  // before the release's increment: this epoch is published
@@ -599,6 +791,8 @@ void PhaseWaitOn(ThreadState *thr, uptr addr) {
 void PhaseCondSignal(ThreadState *thr, uptr cond) {
   if (thr->ignore_sync)
     return;  // a signal TSan does not see either: no wake (wakes are precision)
+  if (atomic_load_relaxed(&hooks_settled) && !IsMain(thr))
+    return;  // latched: no evaluation or new period uses a wake (hooks_settled)
   Lock l(&phase_mtx);
   WakeWaiters(cond, thr->tid);
   if (IsMain(thr))
@@ -606,7 +800,7 @@ void PhaseCondSignal(ThreadState *thr, uptr cond) {
 }
 
 void PhaseBlocking(ThreadState *thr) {
-  if (!thr->phase_quiet || thr->phase_wait_covered || IsMain(thr))
+  if (!thr->phase_quiet || IsMain(thr))
     return;
   Lock l(&phase_mtx);
   PhaseThread &t = ThreadOf(thr->tid);
@@ -616,6 +810,38 @@ void PhaseBlocking(ThreadState *thr) {
       t.wake = kWakeBlocking;
     SetUnready(t);
   }
+}
+
+// Moves the calling thread's epoch on, so that a trap armed after it meets no
+// record the thread left at the epoch it arms in: MemoryAccess and compiled
+// code run their hit test ahead of the trap's mask test, and a trapped access
+// equal to such a record would never reach the trap (A47a M1). Defence in
+// depth: the records an armed thread leaves at its epoch are of registered,
+// lock-scoped or (in an attested handler) frozen objects, whose hit loses no
+// check; where that premise fails, the move turns a repeat of the same access
+// into a violation (A62b L2). A release arms
+// with the epoch moving right after PhaseRelease; the arming sites that are no
+// release (__tsan_phase_startup_end, PhaseHandlerExit) call this first, and
+// so does a failed release CAS. False if the epoch cannot move here (the
+// thread's ignore_sync, a blocking call, where the slot may not be locked, or
+// an overflow): the caller then arms nothing and ends the waiver or the quiet
+// period, with its check. (At a handler's exit neither ignore_sync nor
+// in_blocking_func is the interrupted code's: the epoch moves, which is as
+// sound as a sync operation inside the handler.) Mutants, tests only:
+// refuse-move-epoch answers false, and so does no-end-waiver, which also keeps __tsan_phase_startup_end from
+// ending the waiver where it arms nothing (the control for A62 L1).
+bool PhaseMoveEpoch(ThreadState *thr) {
+  if (UNLIKELY(mutant == kMutantRefuseMoveEpoch ||
+               mutant == kMutantNoEndWaiver))
+    return false;
+  if (thr->ignore_sync ||
+      atomic_load(&thr->in_blocking_func, memory_order_relaxed))
+    return false;
+  SlotLocker locker(thr, true);
+  if (EpochOverflow(EpochInc(thr->fast_state.epoch())))
+    return false;
+  IncrementEpoch(thr);
+  return true;
 }
 
 bool PhaseTrap(ThreadState *thr, uptr pc, uptr addr, uptr size, bool may_stay) {
@@ -820,24 +1046,61 @@ void PhaseHandlerEnter(ThreadState *thr, uptr handler, bool sync) {
 void PhaseHandlerExit(ThreadState *thr) {
   if (thr->phase_attested_handler)
     thr->phase_attested_handler--;
-  if (thr->phase_quiet)
-    thr->fast_state.SetIgnoreBit();  // the handler entry cleared it
+  if (!thr->phase_quiet)
+    return;
+  // The handler's accesses were recorded at the thread's current epoch: the
+  // re-armed trap must not meet them (PhaseMoveEpoch). Where the epoch cannot
+  // move, the quiet period ends here instead, with its check.
+  if (!PhaseMoveEpoch(thr)) {
+    PhaseQuietEnd(thr, "an attested handler's exit where the epoch cannot move");
+    return;
+  }
+  thr->fast_state.SetIgnoreBit();  // the handler entry cleared it
 }
 
-void PhaseThreadCreated(ThreadState *thr, Tid tid) {
-  // Under ignore_sync the creation releases nothing (ThreadCreate), so the new
-  // thread is ordered after none of the creator's history: once a skip
-  // interval has begun, nothing orders it after the accesses M skipped, and it
-  // would never meet a check (A45a M1).
-  if (thr && thr->ignore_sync && skip_gen != 0)
+// Under ignore_sync the creation releases nothing (ThreadCreate), so the new
+// thread is ordered after none of the creator's history: once a skip interval
+// has begun, nothing orders it after the accesses M skipped, and it would never
+// meet a check (A45a M1). ThreadCreate calls this whenever traps are on, not
+// only with the hooks: they can go off after M skipped (self-off after an
+// interval begun before the first creation, or any latch with none since), and
+// what M skipped then is still ordered before no thread created without an
+// edge (A62b M1). After a violation latch the run has been reported already.
+void PhaseCreateWithoutEdge(ThreadState *thr) {
+  bool skipped;
+  {
+    Lock l(&phase_mtx);
+    skipped = skip_gen != 0 &&
+              atomic_load_relaxed(&latch_cause) != kLatchViolation;
+  }
+  if (skipped)
     LoudViolation(thr, kViolNoCreationEdge,
                   "creates a thread in an ignore_sync region: the new thread "
                   "has no creation edge to the accesses the main thread "
                   "skipped");
+}
+
+// A descriptor number reused after a free the runtime did not see (tsan_fd.cpp
+// UnseenFree): the reuse edge is missing, so the mode latches off, as at
+// __tsan_phase_latch_off.
+// True if the mode was on.
+bool PhaseLatchOffFdReuse(ThreadState *thr) {
+  if (!phase_on)
+    return false;
+  Lock l(&phase_mtx);
+  LatchOffHere(kLatchFdUnseenFree);
+  return true;
+}
+
+void PhaseThreadCreated(ThreadState *thr, Tid tid) {
   if (thr && !IsMain(thr))
     PhaseQuietEnd(thr);  // creating a thread ends the creator's quiet period
   Lock l(&phase_mtx);
   atomic_store_relaxed(&threads_started, 1);
+  if (!selfoff_t0) {
+    selfoff_t0 = NanoTime();
+    selfoff_gen0 = skip_gen;  // intervals begun before this one do not count
+  }
   PhaseThread &t = ThreadOf(tid);
   internal_memset(&t, 0, sizeof(t));
   t.live = true;
@@ -917,12 +1180,13 @@ static void SinceCreate(char *buf, uptr size, u64 t) {
 }
 
 void PhasePrintStats() {
-  if (!phase_on || !flags()->phase_guard_stats)
+  if (!phase_traps || !flags()->phase_guard_stats)
     return;
   u64 resets = atomic_load_relaxed(&stat_resets);
   // M's eligibility, closed at exit; first-reset and first-skip are measured
   // from the first pthread_create (first-reset-ms from initialization).
-  char reset_ms[24], skip_ms[24], unack[16], able[16], act[16], off[16];
+  char reset_ms[24], skip_ms[24], unack[16], able[16], act[16], off[16],
+      cost[24];
   {
     Lock l(&phase_mtx);
     const u64 t0 = atomic_load_relaxed(&first_create_ns);
@@ -942,6 +1206,11 @@ void PhasePrintStats() {
     Percent(off, sizeof(off), m_ns[kMOff], total);
     if (!t0)
       internal_snprintf(unack, sizeof(unack), "none");
+    // The last cost window's benefit per quiet period begun, or none.
+    if (cost_ratio_ns == ~0ull)
+      internal_snprintf(cost, sizeof(cost), "none");
+    else
+      internal_snprintf(cost, sizeof(cost), "%llu", cost_ratio_ns);
   }
   Printf("ThreadSanitizer: phase guard: skip-intervals=%llu quiet-starts=%llu "
          "quiet-ends=%llu resets=%llu first-reset-ms=%lld latch=%s "
@@ -950,7 +1219,8 @@ void PhasePrintStats() {
          "attests=%zu/%zu main-sync-handler=%llu range-skipped=%llu "
          "no-creation-edge=%llu first-reset=%s unack=%s m-able=%s "
          "m-active=%s m-off=%s first-skip=%s inits-after-thread=%llu "
-         "late-module=%llu\n",
+         "late-module=%llu cost-ns=%s/%llu fd-reuse-model=%s fd-unseen-free=%llu "
+         "hooks=%s\n",
          skip_gen, atomic_load_relaxed(&stat_quiet_starts),
          atomic_load_relaxed(&stat_quiet_ends), resets,
          resets ? (long long)((first_reset_ns - start_ns) / 1000000) : -1ll,
@@ -966,7 +1236,9 @@ void PhasePrintStats() {
          atomic_load_relaxed(&stat_viol_by_cause[kViolNoCreationEdge]),
          reset_ms, unack, able, act, off, skip_ms,
          atomic_load_relaxed(&stat_inits_after_thread),
-         atomic_load_relaxed(&stat_viol_by_cause[kViolLateModule]));
+         atomic_load_relaxed(&stat_viol_by_cause[kViolLateModule]), cost,
+         selfoff_cost_ns, FdReuseModelState(), FdUnseenFrees(),
+         __atomic_load_n(&phase_on, __ATOMIC_RELAXED) ? "on" : "off");
 }
 
 }  // namespace __tsan
@@ -1013,6 +1285,18 @@ void __tsan_note_plain_init() {
 SANITIZER_INTERFACE_ATTRIBUTE
 void __tsan_phase_init(unsigned long hash, unsigned features) {
   Initialize(cur_thread_init());
+  // A module without quiet words needs the hooks whatever latched first (A62c
+  // L1): the flag is sticky, and if the hooks are off already they come back
+  // on, latched, where every hook takes its latched exit (hooks_settled).
+  if (!(features & 1) && phase_traps) {
+    Lock l(&phase_mtx);
+    atomic_store_relaxed(&no_quiet_words_seen, 1);
+    if (!__atomic_load_n(&phase_on, __ATOMIC_RELAXED)) {
+      LatchOff(kLatchNoQuietWords);  // latched already: keeps its first cause
+      atomic_store_relaxed(&hooks_settled, 1);
+      __atomic_store_n(&phase_on, true, __ATOMIC_RELAXED);
+    }
+  }
   if (!phase_on)
     return;
   bool loud = false;
@@ -1079,18 +1363,55 @@ SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_startup_end(void) {
   if (!phase_on)
     return;
   ThreadState *thr = cur_thread();
-  if (IsMain(thr) || thr->phase_quiet || thr->ignore_reads_and_writes)
+  if (IsMain(thr) || thr->phase_quiet)
     return;
+  // The waiver is granted by Acknowledged (attested_start && !ever_unquiet),
+  // and the start-up trap is what ends it at the first recorded access past
+  // the region. Wherever this call arms no trap for a thread whose waiver
+  // stands, it ends the waiver instead (A62 L1): otherwise code the start-up
+  // check never saw would run under it.
+  auto end_waiver = [thr] {
+    if (UNLIKELY(mutant == kMutantNoEndWaiver))
+      return;  // tests only: the refused move without A62 L1's fix
+    Lock l(&phase_mtx);
+    PhaseThread &t = ThreadOf(thr->tid);
+    if (t.attested_start)
+      t.ever_unquiet = true;
+  };
+  if (thr->ignore_reads_and_writes) {
+    end_waiver();
+    return;
+  }
+  {
+    Lock l(&phase_mtx);
+    PhaseThread &t = ThreadOf(thr->tid);
+    if (!t.attested_start || t.ever_unquiet)
+      return;  // no waiver: nothing to arm, and no epoch to move (A62 L4)
+    // No new trap while latched off, as in PhaseRelease (A45a R5): after a
+    // no-quiet-words latch the ignore bit would meet inline words that keep
+    // bit 31, and a plain access could hit the thread's own atomic record of
+    // the same epoch and bypass the runtime (A47b).
+    if (!atomic_load_relaxed(&latch_ok)) {
+      t.ever_unquiet = true;
+      return;
+    }
+  }
+  // The trap below must not meet a record the thread left at this epoch
+  // (PhaseMoveEpoch); moved outside phase_mtx, which nests inside the slot
+  // lock.
+  if (!PhaseMoveEpoch(thr)) {
+    end_waiver();
+    return;
+  }
   Lock l(&phase_mtx);
-  // No new trap while latched off, as in PhaseRelease (A45a R5): after a
-  // no-quiet-words latch the ignore bit would meet inline words that keep
-  // bit 31, and a plain access could hit the thread's own atomic record of
-  // the same epoch and bypass the runtime (A47b).
-  if (!atomic_load_relaxed(&latch_ok))
-    return;
+  // Both conditions only ever turn false, so a re-check suffices.
   PhaseThread &t = ThreadOf(thr->tid);
   if (!t.attested_start || t.ever_unquiet)
     return;
+  if (!atomic_load_relaxed(&latch_ok)) {
+    t.ever_unquiet = true;
+    return;
+  }
   thr->phase_quiet = 2;
   thr->fast_state.SetIgnoreBit();
 }
@@ -1200,6 +1521,11 @@ void __tsan_phase_ls_read(void *addr, unsigned long size) {
 SANITIZER_INTERFACE_ATTRIBUTE
 void __tsan_phase_ls_write(void *addr, unsigned long size) {
   PhaseLockScoped(GET_CALLER_PC(), (uptr)addr, size, true);
+}
+
+// Tests only: whether the mode's hooks are on now.
+SANITIZER_INTERFACE_ATTRIBUTE int __tsan_phase_hooks_on(void) {
+  return __atomic_load_n(&phase_on, __ATOMIC_RELAXED);
 }
 
 // Tests only: whether the calling thread skips its plain checks now.

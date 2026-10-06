@@ -3275,8 +3275,8 @@ static std::string phaseProgramSum(const Module &M) {
 /// The proof's version, in the digest: raised with every change to what
 /// phaseProveConfigTable checks, so a record from older code proves nothing
 /// (A57b L3). The code before it: 1 1ecdb893a521, 2 77c73e9c8698, 3
-/// 35e636e6b1d3, 4 f26257f8b4b6.
-static constexpr unsigned PhaseConfigProofVersion = 5;
+/// 35e636e6b1d3, 4 f26257f8b4b6, 5 8a0dcef4839b (roles alone, unsound: A63).
+static constexpr unsigned PhaseConfigProofVersion = 6;
 static std::string phaseConfigProofLine(StringRef Table, StringRef Field,
                                         uint64_t D, uint64_t S,
                                         StringRef UnitSum, StringRef ProgSum) {
@@ -9769,9 +9769,12 @@ static bool phaseCheckContainer(Module &M, const DebugInfoFinder &DIF,
 /// stores it) or a local, and passed only to the dict functions that store,
 /// find, iterate, delete and free; no other dict has its type, and the unit
 /// reads only its integer counters. A value read back from it (an entry's
-/// value slot, dictFetchValue) is a capability again. What dict.c does with
-/// them is checked on its IR (phaseCheckContainer: P-DICT as a check), and the
-/// dict functions' roles come from that check, not from their names.
+/// value slot, dictFetchValue) is a capability again. dict.c itself is trusted
+/// not to dereference a value or keep the dict, its entries or values but in
+/// its own tables: the premise P-DICT. The container check
+/// (phaseCheckContainer) runs as well, and a dict function counts only if its
+/// name is on the list below and the check gives it that name's role; the
+/// check alone does not discharge P-DICT (audit A63: six routes it accepts).
 static bool phaseProveConfigTable(Module &M, GlobalVariable &G, uint64_t D,
                                   uint64_t S, std::string &Why) {
   const DataLayout &DL = M.getDataLayout();
@@ -9984,18 +9987,26 @@ static bool phaseProveConfigTable(Module &M, GlobalVariable &G, uint64_t D,
       return false;
     }
   }
+  // Interim (A63): a function of dict.c's list, under P-DICT, whose role by
+  // the container check is the one its name has.
   auto DictCallee = [&](const CallBase *CB) -> StringRef {
     const Function *F = CB->getCalledFunction();
     auto It = F ? Container.Roles.find(F) : Container.Roles.end();
     if (It == Container.Roles.end())
       return StringRef();
-    static const StringMap<StringRef> Names = {
-        {"create", "dictCreate"},   {"find", "dictFind"},
-        {"next", "dictNext"},       {"fetch", "dictFetchValue"},
-        {"iter", "dictGetIterator"}, {"add", "dictAdd"},
-        {"empty", "dictEmpty"},     {"inert", "dictDelete"},
-        {"release-iterator", "dictReleaseIterator"}};
-    return Names.lookup(It->second);
+    static const StringMap<StringRef> RoleOf = {
+        {"dictCreate", "create"},       {"dictAdd", "add"},
+        {"dictReplace", "add"},         {"dictFind", "find"},
+        {"dictFetchValue", "fetch"},    {"dictGetIterator", "iter"},
+        {"dictGetSafeIterator", "iter"}, {"dictNext", "next"},
+        {"dictReleaseIterator", "release-iterator"},
+        {"dictDelete", "inert"},        {"dictRelease", "inert"},
+        {"dictExpand", "inert"},        {"dictTryExpand", "inert"},
+        {"dictResize", "inert"},        {"dictEmpty", "empty"}};
+    auto R = RoleOf.find(F->getName());
+    if (R == RoleOf.end() || R->second != It->second)
+      return StringRef();
+    return F->getName();
   };
   // The dict type T a capability dict is created with: no valDup, a
   // valDestructor that only frees, and no callback that uses the dict it is

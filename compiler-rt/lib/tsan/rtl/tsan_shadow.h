@@ -56,6 +56,9 @@ class FastState {
   static constexpr u32 kIgnoreBit = 1u << 0;
 #endif
   bool SkipsAccesses() const { return raw_ & (kSingleBit | kIgnoreBit); }
+  // Both bits cleared in one operation: the word MemoryAccess builds its
+  // access word from (its hit test then compares exact words).
+  void ClearSkipBits() { raw_ &= ~(kSingleBit | kIgnoreBit); }
   static bool SkipBitsAsLaidOut() {
     FastState s;
     s.part_.single_ = 1;

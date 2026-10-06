@@ -148,6 +148,10 @@ Tid ThreadCreate(ThreadState *thr, uptr pc, uptr uid, bool detached) {
   Tid tid = ctx->thread_registry.CreateThread(uid, detached, parent, &arg);
   DPrintf("#%d: ThreadCreate tid=%d uid=%zu\n", parent, tid, uid);
 #if !SANITIZER_GO
+  // The creation-edge check runs as long as traps do, with the hooks off too
+  // (A62b M1); only a creation under ignore_sync reaches it.
+  if (UNLIKELY(phase_traps) && thr && thr->ignore_sync)
+    PhaseCreateWithoutEdge(thr);
   if (UNLIKELY(phase_on) && tid != kMainTid)
     PhaseThreadCreated(thr, tid);
 #endif

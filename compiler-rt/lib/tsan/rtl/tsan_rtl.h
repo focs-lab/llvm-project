@@ -314,12 +314,10 @@ struct ThreadState {
   // fast state's ignore bit traps (2: the start-up trap from
   // __tsan_phase_startup_end to the thread's first release); phase_wait_addr is the object the thread
   // last waited on (an acquire load's address, a mutex it locks, a cond it
-  // waits on); phase_wait_covered marks the blocking part of a cond wait or
-  // an untimed lock, which returns only through an acquire of that object
-  // (its releases wake the thread), so it is no blocking-call wake;
-  // phase_attested_handler counts attested signal handlers running on it.
+  // waits on); phase_attested_handler counts attested signal handlers
+  // running on it. (An untimed lock's or a cond wait's blocking part is no
+  // blocking-call wake: BlockingCall's covered argument.)
   u8 phase_quiet;
-  u8 phase_wait_covered;
   u8 phase_attested_handler;
   atomic_uintptr_t phase_wait_addr;
 #endif
@@ -365,7 +363,13 @@ ALWAYS_INLINE void SetPhaseSkip(ThreadState *thr, bool skip) {
 
 // Quiet mode (tsan_phase.cpp). Call sites test phase_on first, so with the
 // flag off the cost is that test (and nothing on the hit path).
-extern bool phase_on;
+// Hidden: the runtime's own tests of it are then one compare against a
+// pc-relative address, not a load of its address and a compare (the guard's
+// cost on a program that does not use it).
+extern bool phase_on __attribute__((visibility("hidden")));
+// phase_on as it was at start-up, never cleared: the access paths' slow side
+// still reaches a quiet thread's trap after the mode turned itself off.
+extern bool phase_traps __attribute__((visibility("hidden")));
 void PhaseInit();
 void PhaseRelease(ThreadState *thr, uptr addr);
 void PhaseAcquire(ThreadState *thr, uptr addr, bool learn_wait);
@@ -383,6 +387,9 @@ void PhaseLongJmp(ThreadState *thr);
 void PhaseHandlerEnter(ThreadState *thr, uptr handler, bool sync);
 bool PhaseRangeSkips(ThreadState *thr, uptr addr, uptr size, bool write);
 void PhaseHandlerExit(ThreadState *thr);
+bool PhaseMoveEpoch(ThreadState *thr);
+void PhaseCreateWithoutEdge(ThreadState *thr);
+bool PhaseLatchOffFdReuse(ThreadState *thr);
 void PhaseThreadCreated(ThreadState *thr, Tid tid);
 void PhaseThreadStartFn(Tid tid, uptr fn);
 void PhaseThreadStarted(ThreadState *thr);

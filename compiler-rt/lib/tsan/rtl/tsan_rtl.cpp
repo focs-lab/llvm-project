@@ -22,6 +22,7 @@
 #include "sanitizer_common/sanitizer_stackdepot.h"
 #include "sanitizer_common/sanitizer_symbolizer.h"
 #include "tsan_defs.h"
+#include "tsan_fd.h"
 #if TSAN_REX_FILTER
 #include "tsan_filter.h"
 #endif
@@ -943,6 +944,7 @@ int Finalize(ThreadState *thr) {
   ThreadFinalize(thr);
 #if !SANITIZER_GO
   PhasePrintStats();
+  FdPrintStats();
 #endif
 
   if (ctx->nreported) {

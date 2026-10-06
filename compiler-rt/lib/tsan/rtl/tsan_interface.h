@@ -142,6 +142,7 @@ void __tsan_phase_attest(unsigned kind, void *fn, unsigned long spec_hash);
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_ls_read(void *addr, unsigned long size);
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_ls_write(void *addr, unsigned long size);
 // Tests only: whether the calling (main) thread skips its plain checks now.
+SANITIZER_INTERFACE_ATTRIBUTE int __tsan_phase_hooks_on(void);
 SANITIZER_INTERFACE_ATTRIBUTE int __tsan_phase_skipping(void);
 
 // The check of a write that covers deleted checks (removal-mode dominance):

@@ -471,6 +471,14 @@ static bool AtomicCAS(ThreadState *thr, uptr pc, volatile T *a, T *c, T v,
 #endif
   if (success && release)
     IncrementEpoch(thr);
+#if !SANITIZER_GO
+  // A failed release ran PhaseRelease, which may have armed the thread's trap,
+  // but keeps the epoch: move it, so the trap meets no record the thread left
+  // at this epoch (MemoryAccess's hit test runs ahead of the trap's test).
+  else if (UNLIKELY(phase_on) && release && thr->phase_quiet == 1 &&
+           !PhaseMoveEpoch(thr))
+    PhaseQuietEnd(thr, "a failed release CAS where the epoch cannot move");
+#endif
   return success;
 }
 
