@@ -30,7 +30,7 @@ define internal void @wrapper_func() nounwind {
 define void @predom_with_clean_call() nounwind uwtable sanitize_thread {
 entry:
   ; CHECK-LABEL: @predom_with_clean_call
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 1, ptr @GV1, align 4
   store i32 1, ptr @GV1, align 4
 
@@ -104,7 +104,7 @@ exit:
 define void @predom_with_clean_scc() nounwind uwtable sanitize_thread {
 entry:
   ; CHECK-LABEL: @predom_with_clean_scc
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 1, ptr @GV1, align 4
   store i32 1, ptr @GV1, align 4
 

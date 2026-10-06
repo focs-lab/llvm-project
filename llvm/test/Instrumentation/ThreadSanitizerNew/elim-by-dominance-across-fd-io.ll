@@ -39,8 +39,8 @@ define void @across_read(ptr %buf) sanitize_thread {
 
 ; Control: strlen is sync-free, so the second (dominated) store is elided.
 ; CHECK-LABEL: @across_strlen
-; CHECK: call void @__tsan_write4(ptr @x)
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write4_keep(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void
 define void @across_strlen(ptr %buf) sanitize_thread {
   store i32 1, ptr @x, align 4

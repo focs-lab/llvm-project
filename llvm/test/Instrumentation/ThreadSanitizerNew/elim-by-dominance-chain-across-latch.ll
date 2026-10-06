@@ -20,8 +20,8 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 declare i32 @pthread_mutex_unlock(ptr)
 
 ; CHECK-LABEL: @chain
-; CHECK: call void @__tsan_write4(ptr @x)
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write4_keep(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void
 define void @chain(i32 %n) sanitize_thread {
 entry:
@@ -40,7 +40,7 @@ exit:
 
 ; CHECK-LABEL: @latch_unlock
 ; CHECK-COUNT-3: call void @__tsan_write4(ptr @x)
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void
 define void @latch_unlock(i32 %n) sanitize_thread {
 entry:

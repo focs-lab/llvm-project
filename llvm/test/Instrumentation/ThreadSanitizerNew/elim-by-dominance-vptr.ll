@@ -36,7 +36,7 @@ define ptr @vptr_store_then_load(ptr %this) sanitize_thread {
 ; and the first covers the second.
 define void @plain_store_chain(ptr %this) sanitize_thread {
 ; CHECK-LABEL: @plain_store_chain
-; CHECK:         call void @__tsan_write8(ptr %this)
+; CHECK:         call void @__tsan_write8_keep(ptr %this)
 ; CHECK-NEXT:    store ptr @vtD, ptr %this
 ; CHECK-NOT:     call void @__tsan_write8
 ; CHECK:         ret void
@@ -49,7 +49,7 @@ define void @plain_store_chain(ptr %this) sanitize_thread {
 ; vtable-pointer store.
 define void @plain_store_covers_vptr_store(ptr %this) sanitize_thread {
 ; CHECK-LABEL: @plain_store_covers_vptr_store
-; CHECK:         call void @__tsan_write8(ptr %this)
+; CHECK:         call void @__tsan_write8_keep(ptr %this)
 ; CHECK-NOT:     call void @__tsan_vptr_update
 ; CHECK:         ret void
   store ptr @vtD, ptr %this, align 8

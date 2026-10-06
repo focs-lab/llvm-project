@@ -33,8 +33,8 @@ declare i32 @pthread_mutex_lock(ptr)
 
 ; CHECK-LABEL: @across_relaxed_load(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_relaxed_load() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -45,8 +45,8 @@ define void @across_relaxed_load() sanitize_thread {
 
 ; CHECK-LABEL: @across_unordered_load(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_unordered_load() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -57,8 +57,8 @@ define void @across_unordered_load() sanitize_thread {
 
 ; CHECK-LABEL: @across_volatile_relaxed_load(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_volatile_relaxed_load() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -69,8 +69,8 @@ define void @across_volatile_relaxed_load() sanitize_thread {
 
 ; CHECK-LABEL: @across_relaxed_store(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_relaxed_store() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -81,8 +81,8 @@ define void @across_relaxed_store() sanitize_thread {
 
 ; CHECK-LABEL: @across_relaxed_rmw(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_relaxed_rmw() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -93,8 +93,8 @@ define void @across_relaxed_rmw() sanitize_thread {
 
 ; CHECK-LABEL: @across_relaxed_cas(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_relaxed_cas() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -107,8 +107,8 @@ define void @across_relaxed_cas() sanitize_thread {
 ; other (at worst it evicts the cover's record, the eviction caveat).
 ; CHECK-LABEL: @across_relaxed_same_address(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_relaxed_same_address() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -120,8 +120,8 @@ define void @across_relaxed_same_address() sanitize_thread {
 ; Across blocks.
 ; CHECK-LABEL: @across_relaxed_blocks(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_relaxed_blocks(i1 %c) sanitize_thread {
 entry:
@@ -138,8 +138,8 @@ join:
 ; A single-thread-scope read-modify-write is lowered like any other.
 ; CHECK-LABEL: @across_singlethread_rmw(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_singlethread_rmw() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -229,8 +229,8 @@ define void @across_oversized_load() sanitize_thread {
 
 ; CHECK-LABEL: @across_relaxed_spin(
 ; DOMOFF-COUNT-2: call void @__tsan_write4(ptr @x)
-; DOMON:          call void @__tsan_write4(ptr @x)
-; DOMON-NOT:      call void @__tsan_write4(ptr @x)
+; DOMON:          call void @__tsan_write4_keep(ptr @x)
+; DOMON-NOT:      call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; PDOFF-COUNT-2:  call void @__tsan_write4(ptr @x)
 ; PDON-COUNT-2:   call void @__tsan_write4(ptr @x)
 ; CHECK:          ret void
@@ -279,8 +279,8 @@ define void @relaxed_lock_callee() nounwind {
 ; A callee whose only atomic is relaxed is sync-free with the flag.
 ; CHECK-LABEL: @across_relaxed_call(
 ; P2-COUNT-2:    call void @__tsan_write4(ptr @x)
-; P1:            call void @__tsan_write4(ptr @x)
-; P1-NOT:        call void @__tsan_write4(ptr @x)
+; P1:            call void @__tsan_write4_keep(ptr @x)
+; P1-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         ret void
 define void @across_relaxed_call() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -302,8 +302,8 @@ define void @across_acquire_call() sanitize_thread {
 ; Sync-free, but it may not return: dominance crosses it, post-dominance not.
 ; CHECK-LABEL: @across_relaxed_spin_call(
 ; DOMOFF-COUNT-2: call void @__tsan_write4(ptr @x)
-; DOMON:          call void @__tsan_write4(ptr @x)
-; DOMON-NOT:      call void @__tsan_write4(ptr @x)
+; DOMON:          call void @__tsan_write4_keep(ptr @x)
+; DOMON-NOT:      call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; PDOFF-COUNT-2:  call void @__tsan_write4(ptr @x)
 ; PDON-COUNT-2:   call void @__tsan_write4(ptr @x)
 ; CHECK:          ret void
@@ -317,8 +317,8 @@ define void @across_relaxed_spin_call() sanitize_thread {
 ; Directional summaries: a relaxed atomic and a lock acquire summarise as an
 ; acquire, which dominance crosses and post-dominance does not.
 ; DIRDOM-LABEL: @across_relaxed_lock_call(
-; DIRDOM:        call void @__tsan_write4(ptr @x)
-; DIRDOM-NOT:    call void @__tsan_write4(ptr @x)
+; DIRDOM:        call void @__tsan_write4_keep(ptr @x)
+; DIRDOM-NOT:    call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; DIRDOM:        ret void
 ; DIRPD-LABEL:  @across_relaxed_lock_call(
 ; DIRPD-COUNT-2: call void @__tsan_write4(ptr @x)

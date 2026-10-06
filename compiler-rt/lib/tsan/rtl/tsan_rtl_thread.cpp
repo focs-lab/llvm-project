@@ -129,7 +129,7 @@ Tid ThreadCreate(ThreadState *thr, uptr pc, uptr uid, bool detached) {
 #if !SANITIZER_GO
   // The child is not running yet: the creator stops skipping before it can.
   if (thr)
-    thr->dynstc_single = 0;
+    SetDynstcSingle(thr, false);
 #endif
 
   // The main thread and GCD workers don't have a parent thread.
@@ -174,9 +174,10 @@ void ThreadStart(ThreadState *thr, Tid tid, tid_t os_id,
   ctx->thread_registry.StartThread(tid, os_id, thread_type, thr);
 #if !SANITIZER_GO
   // Main starts as the only thread (ThreadCreate has counted just it).
-  thr->dynstc_single =
-      tid == kMainTid && flags()->dynstc_rt &&
-      atomic_load(&__tsan_active_thread_count, memory_order_seq_cst) == 1;
+  SetDynstcSingle(
+      thr, tid == kMainTid && flags()->dynstc_rt &&
+               atomic_load(&__tsan_active_thread_count,
+                           memory_order_seq_cst) == 1);
 #endif
   if (!thr->ignore_sync) {
     SlotAttachAndLock(thr);
@@ -388,7 +389,7 @@ void ThreadJoin(ThreadState *thr, uptr pc, Tid tid) {
   // the count.
   if (before == 2 && flags()->dynstc_rt &&
       !atomic_load(&dynstc_chain_broken, memory_order_relaxed))
-    thr->dynstc_single = 1;
+    SetDynstcSingle(thr, true);
 #endif
 }
 
@@ -424,6 +425,15 @@ void FiberSwitchImpl(ThreadState *from, ThreadState *to) {
   ProcUnwire(proc, from);
   ProcWire(proc, to);
   set_cur_thread(to);
+#  if !SANITIZER_APPLE
+  // -tsan-lo-obj-spec's fast path lives in the OS thread's TLS: it follows the
+  // fiber now running, and no earlier "held" answer carries over.
+  __tsan_lo_obj_cached_owner = 0;
+  __tsan_lo_obj_cached_private = 0;
+  for (int i = 0; i < 2 * kLoObjPrivateRoots; i++)
+    __tsan_lo_obj_cached_proots[i] = 0;
+  __tsan_lo_obj_any_held = to->mset.Size();
+#  endif
 }
 
 ThreadState *FiberCreate(ThreadState *thr, uptr pc, unsigned flags) {

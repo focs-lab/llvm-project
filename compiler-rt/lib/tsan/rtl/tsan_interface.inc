@@ -249,6 +249,99 @@ void __tsan_write_range_all(void *addr, uptr size) {
   MemoryAccessRangeAllT<false>(cur_thread(), CALLERPC, (uptr)addr, size);
 }
 
+// The checks of a write that dominance-based elimination, in removal mode, made
+// the cover of other accesses and deleted their checks (audit A38, F1). Like
+// __tsan_writeN, but the record is stored even when the check reports a race:
+// the deleted checks, run after it, would have stored theirs.
+void __tsan_write1_keep(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 1,
+               kAccessWrite | kAccessKeepOnRace);
+}
+
+void __tsan_write2_keep(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 2,
+               kAccessWrite | kAccessKeepOnRace);
+}
+
+void __tsan_write4_keep(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 4,
+               kAccessWrite | kAccessKeepOnRace);
+}
+
+void __tsan_write8_keep(void *addr) {
+  MemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 8,
+               kAccessWrite | kAccessKeepOnRace);
+}
+
+void __tsan_write16_keep(void *addr) {
+  MemoryAccess16(cur_thread(), CALLERPC, (uptr)addr,
+                 kAccessWrite | kAccessKeepOnRace);
+}
+
+void __tsan_unaligned_write2_keep(void *addr) {
+  UnalignedMemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 2,
+                        kAccessWrite | kAccessKeepOnRace);
+}
+
+void __tsan_unaligned_write4_keep(void *addr) {
+  UnalignedMemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 4,
+                        kAccessWrite | kAccessKeepOnRace);
+}
+
+void __tsan_unaligned_write8_keep(void *addr) {
+  UnalignedMemoryAccess(cur_thread(), CALLERPC, (uptr)addr, 8,
+                        kAccessWrite | kAccessKeepOnRace);
+}
+
+void __tsan_unaligned_write16_keep(void *addr) {
+  uptr pc = CALLERPC;
+  ThreadState *thr = cur_thread();
+  UnalignedMemoryAccess(thr, pc, (uptr)addr, 8,
+                        kAccessWrite | kAccessKeepOnRace);
+  UnalignedMemoryAccess(thr, pc, (uptr)addr + 8, 8,
+                        kAccessWrite | kAccessKeepOnRace);
+}
+
+// The merged checks (-tsan-de-merge): one aligned check for the run of a
+// group of adjacent accesses. Unlike __tsan_readN/__tsan_writeN they keep
+// their record when they report a race, as the separate checks they replace
+// keep theirs after the one that raced (audit A26, H2). The run is aligned as
+// the IR says; a pointer that is in fact misaligned (a struct pointer cast
+// from a byte buffer) puts it across two granules, where MemoryAccess would
+// check the first only and the separate checks covered both (audit A38, F7).
+static ALWAYS_INLINE void MergedAccess(uptr pc, uptr addr, uptr size,
+                                       AccessType typ) {
+  ThreadState *thr = cur_thread();
+  if (UNLIKELY((addr & (kShadowCell - 1)) + size > kShadowCell))
+    UnalignedMemoryAccess(thr, pc, addr, size, typ | kAccessKeepOnRace);
+  else
+    MemoryAccess(thr, pc, addr, size, typ | kAccessKeepOnRace);
+}
+
+void __tsan_read2_merged(void *addr) {
+  MergedAccess(CALLERPC, (uptr)addr, 2, kAccessRead);
+}
+
+void __tsan_read4_merged(void *addr) {
+  MergedAccess(CALLERPC, (uptr)addr, 4, kAccessRead);
+}
+
+void __tsan_read8_merged(void *addr) {
+  MergedAccess(CALLERPC, (uptr)addr, 8, kAccessRead);
+}
+
+void __tsan_write2_merged(void *addr) {
+  MergedAccess(CALLERPC, (uptr)addr, 2, kAccessWrite);
+}
+
+void __tsan_write4_merged(void *addr) {
+  MergedAccess(CALLERPC, (uptr)addr, 4, kAccessWrite);
+}
+
+void __tsan_write8_merged(void *addr) {
+  MergedAccess(CALLERPC, (uptr)addr, 8, kAccessWrite);
+}
+
 void __tsan_read_range_pc(void *addr, uptr size, void *pc) {
   MemoryAccessRange(cur_thread(), STRIP_PAC_PC(pc), (uptr)addr, size, false);
 }

@@ -68,6 +68,19 @@ static void ReportMutexMisuse(ThreadState *thr, uptr pc, ReportType typ,
   OutputReport(thr, rep);
 }
 
+// -tsan-lo-obj-spec's fast path (see __tsan_lo_obj_any_held and
+// __tsan_lo_obj_cached_owner in tsan_rtl.cpp). Only the thread that runs
+// changes its own set. \p released: a mutex left the set (or its count went
+// down), so no earlier "held" answer may be reused.
+static void NoteMutexSetSize(ThreadState *thr, bool released) {
+#if !SANITIZER_GO && !SANITIZER_APPLE
+  if (released)
+    __tsan_lo_obj_cached_owner = 0;
+  if (thr == cur_thread())
+    __tsan_lo_obj_any_held = thr->mset.Size();
+#endif
+}
+
 static void RecordMutexLock(ThreadState *thr, uptr pc, uptr addr,
                             StackID stack_id, bool write) {
   auto typ = write ? EventType::kLock : EventType::kRLock;
@@ -77,13 +90,15 @@ static void RecordMutexLock(ThreadState *thr, uptr pc, uptr addr,
   // If we do it in the opposite order, we will write already reduced
   // mutex set in the beginning of the part and then trace unlock again.
   TraceMutexLock(thr, typ, pc, addr, stack_id);
-  thr->mset.AddAddr(addr, stack_id, write);
+  thr->mset.AddAddr(addr, stack_id, write, thr->ignore_sync);
+  NoteMutexSetSize(thr, false);
 }
 
 static void RecordMutexUnlock(ThreadState *thr, uptr addr) {
   // See the comment in RecordMutexLock re order of operations.
   TraceMutexUnlock(thr, addr);
   thr->mset.DelAddr(addr);
+  NoteMutexSetSize(thr, true);
 }
 
 void MutexCreate(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
@@ -137,6 +152,7 @@ void MutexDestroy(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
   if (unlock_locked && ShouldReport(thr, ReportTypeMutexDestroyLocked))
     ReportDestroyLocked(thr, pc, addr, last_lock, creation_stack_id);
   thr->mset.DelAddr(addr, true);
+  NoteMutexSetSize(thr, true);
   // s will be destroyed and freed in MetaMap::FreeBlock.
 }
 

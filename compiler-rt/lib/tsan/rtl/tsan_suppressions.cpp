@@ -72,6 +72,7 @@ static const char *conv(ReportType typ) {
     case ReportTypeUseAfterFree:
     case ReportTypeVptrUseAfterFree:
     case ReportTypeExternalRace:
+    case ReportTypeLoObjPrivate:
       return kSuppressionRace;
     case ReportTypeThreadLeak:
       return kSuppressionThread;

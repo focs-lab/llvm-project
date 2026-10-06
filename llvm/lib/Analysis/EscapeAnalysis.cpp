@@ -3581,8 +3581,15 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
       // writes it first, left the object local in make, whose write was
       // elided (EA-P1, shape 48's lesson on the top-down side). The caller's
       // own escape analysis, below, escapes such a slot.
+      // A function that ThreadSanitizer's LO-OBJ-G gave a plain copy has each
+      // alloca's uses once per copy, and the use limit scales with them.
       if (const auto *AI = dyn_cast<AllocaInst>(getUnderlyingObject(Arg)))
-        if (CB->onlyReadsMemory(ArgIdx) && !PointerMayBeCaptured(AI, true, true)) {
+        if (CB->onlyReadsMemory(ArgIdx) &&
+            !PointerMayBeCaptured(
+                AI, true, true,
+                AI->getFunction()->getFnAttributeAsParsedInteger(
+                    "tsan-lo-obj-copies", 1) *
+                    getDefaultMaxUsesToExploreForCaptureTracking())) {
           LLVM_DEBUG(dbgs() << "\t\tArg " << ArgIdx << " is NOT captured\n");
           continue;
         }

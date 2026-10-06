@@ -95,6 +95,8 @@ static const char *ReportTypeString(ReportType typ, uptr tag) {
       return "lock-order-inversion (potential deadlock)";
     case ReportTypeMutexHeldWrongContext:
       return "mutex held in the wrong context";
+    case ReportTypeLoObjPrivate:
+      return "private object reached by a second thread (G-EA)";
       // No default case so compiler warns us if we miss one
   }
   UNREACHABLE("missing case");

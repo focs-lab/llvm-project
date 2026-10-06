@@ -59,9 +59,9 @@ __attribute__((weak, noinline)) void h(int n) {
 __attribute__((noinline)) void g(int n) { h(n); }
 
 // ELIDED-LABEL: define {{.*}}@body(
-// ELIDED:         call void @__tsan_write8(ptr @x)
+// ELIDED:         call void @__tsan_write8_keep(ptr @x)
 // ELIDED-NEXT:    store volatile i64 1, ptr @x
-// ELIDED-NOT:     call void @__tsan_write8(ptr @x)
+// ELIDED-NOT:     call void @__tsan_write8{{(_keep)?}}(ptr @x)
 // ELIDED:         store volatile i64 2, ptr @x
 // KEPT-LABEL:   define {{.*}}@body(
 // KEPT:           call void @__tsan_write8(ptr @x)

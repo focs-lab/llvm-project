@@ -13,7 +13,7 @@ define void @predom_write_reads_load() nounwind uwtable sanitize_thread {
 entry:
   ; CHECK-LABEL: @predom_write_reads_load
   ; The store to the global variable must be instrumented.
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 1, ptr @GV1, align 4
   store i32 1, ptr @GV1, align 4
 

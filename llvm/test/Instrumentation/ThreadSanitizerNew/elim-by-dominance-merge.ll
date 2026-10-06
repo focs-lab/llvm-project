@@ -20,7 +20,7 @@ declare void @nosync_returns() nosync nounwind willreturn memory(none)
 ; Two adjacent i32 stores, the first 8-aligned: one __tsan_write8.
 define void @merge_two_stores(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @merge_two_stores
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_merged(ptr %p)
 ; CHECK-NEXT:    store i32 1, ptr %p
 ; CHECK-NOT:     call void @__tsan_write
 ; CHECK:         ret void
@@ -38,7 +38,7 @@ define void @merge_two_stores(ptr %p) sanitize_thread {
 define i32 @merge_two_loads_upper_first(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @merge_two_loads_upper_first
 ; CHECK:         [[LO:%.*]] = getelementptr i8, ptr %p, i64 8
-; CHECK-NEXT:    call void @__tsan_read8(ptr [[LO]])
+; CHECK-NEXT:    call void @__tsan_read8_merged(ptr [[LO]])
 ; CHECK-NEXT:    %x = load i32, ptr %b
 ; CHECK-NOT:     call void @__tsan_read
 ; CHECK:         ret i32
@@ -53,7 +53,7 @@ define i32 @merge_two_loads_upper_first(ptr %p) sanitize_thread {
 ; Four i16 stores become one __tsan_write8.
 define void @merge_four(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @merge_four
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_merged(ptr %p)
 ; CHECK-NOT:     call void @__tsan_write
 ; CHECK:         ret void
   %b = getelementptr inbounds i8, ptr %p, i64 2
@@ -81,7 +81,7 @@ define void @gap(ptr %p) sanitize_thread {
 ; Positive: an instruction that is not an access between them changes nothing.
 define void @arith_between(ptr %p, i32 %x) sanitize_thread {
 ; CHECK-LABEL: @arith_between
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_merged(ptr %p)
 ; CHECK-NOT:     call void @__tsan_write
 ; CHECK:         ret void
   %b = getelementptr inbounds i8, ptr %p, i64 4
@@ -95,7 +95,7 @@ define void @arith_between(ptr %p, i32 %x) sanitize_thread {
 ; which dominance removes; widening the leader in place keeps that cover.
 define void @leader_is_a_cover(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @leader_is_a_cover
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_merged(ptr %p)
 ; CHECK-NOT:     call void @__tsan_write
 ; CHECK:         ret void
   %b = getelementptr inbounds i8, ptr %p, i64 4
@@ -109,7 +109,7 @@ define void @leader_is_a_cover(ptr %p) sanitize_thread {
 ; group keeps the first two (an aligned 4-byte run) and the third stays.
 define void @trimmed(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @trimmed
-; CHECK:         call void @__tsan_write4(ptr %p)
+; CHECK:         call void @__tsan_write4_merged(ptr %p)
 ; CHECK:         call void @__tsan_write2(ptr %c)
 ; CHECK-NOT:     call void @__tsan_write
 ; CHECK:         ret void
@@ -200,7 +200,7 @@ define void @nosync_call_may_not_return(ptr %p) sanitize_thread {
 ; Positive twin: the same call, known to return.
 define void @nosync_call_returns(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @nosync_call_returns
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_merged(ptr %p)
 ; CHECK:         call void @nosync_returns()
 ; CHECK-NOT:     call void @__tsan_write
 ; CHECK:         ret void
@@ -258,7 +258,7 @@ define void @second_is_a_cover(ptr %p, ptr %m) sanitize_thread {
 ; CHECK-LABEL: @second_is_a_cover
 ; CHECK:         @pthread_mutex_unlock
 ; CHECK:         call void @__tsan_write4(ptr %p)
-; CHECK:         call void @__tsan_write4(ptr %b)
+; CHECK:         call void @__tsan_write4_keep(ptr %b)
 ; CHECK:         ret void
   %b = getelementptr inbounds i8, ptr %p, i64 4
   store i32 0, ptr %b, align 4
@@ -267,3 +267,6 @@ define void @second_is_a_cover(ptr %p, ptr %m) sanitize_thread {
   store i32 2, ptr %b, align 4
   ret void
 }
+
+; Without merging, nothing calls or declares the merged entries.
+; OFF-NOT: _merged

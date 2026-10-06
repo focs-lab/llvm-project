@@ -61,6 +61,38 @@ __attribute__((tls_model("initial-exec")))
 SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL char
     __tsan_thread_placeholder[sizeof(ThreadState)] ALIGNED(
         SANITIZER_CACHE_LINE_SIZE);
+// -tsan-lo-obj-spec's fast path: the size of the running thread's mutex set,
+// kept by RecordMutexLock/Unlock and MutexDestroy. The instrumentation calls
+// __tsan_lo_obj_held only when it is not zero. A stale value is safe either
+// way: zero skips the test, and the checks run; non-zero only costs the call.
+__attribute__((tls_model("initial-exec")))
+SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL u32 __tsan_lo_obj_any_held;
+// The last owner __tsan_lo_obj_held found held, 0 for none. Cleared on every
+// unlock, at the start of an ignore-sync region and at a fiber switch, so
+// while it is set the thread has released nothing since that answer: the
+// instrumentation skips the call when the owner equals it.
+__attribute__((tls_model("initial-exec")))
+SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL uptr __tsan_lo_obj_cached_owner;
+// G-EA (a private directive): the last owner __tsan_lo_obj_held_or_private
+// found private (its lock pointer null). Privacy does not depend on what the
+// thread holds, so unlocks leave it; a free of the owner and a fiber switch
+// clear it, and the instrumentation reads the owner's lock pointer again
+// before it trusts a match.
+__attribute__((tls_model("initial-exec")))
+SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL uptr __tsan_lo_obj_cached_private;
+// With it: up to kLoObjPrivateRoots root blocks, as {beg, end} pairs, that
+// answers for this owner were given for (a root that is the owner itself needs
+// none; an empty pair is {0, 0}), and the global epoch at the time. One cache
+// line, which the fast path compares whole.
+__attribute__((tls_model("initial-exec"), aligned(64)))
+SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL uptr
+    __tsan_lo_obj_cached_proots[2 * kLoObjPrivateRoots];
+__attribute__((tls_model("initial-exec")))
+SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL u64 __tsan_lo_obj_cached_pepoch;
+// G-EA: bumped whenever any thread frees a block of a size that some private
+// answer was given for (an owner's or a root's), so that no thread's cached
+// private answer outlives the block it was given for.
+SANITIZER_INTERFACE_ATTRIBUTE u64 __tsan_lo_obj_private_epoch;
 }
 #endif
 static char ctx_placeholder[sizeof(Context)] ALIGNED(SANITIZER_CACHE_LINE_SIZE);
@@ -988,7 +1020,7 @@ void ForkChildAfter(ThreadState* thr, uptr pc, bool start_thread) {
     // let the single-thread fast paths (the DynSTC guard reads the count)
     // skip the calls whose checks would be ignored anyway.
     atomic_store(&__tsan_active_thread_count, 1, memory_order_seq_cst);
-    thr->dynstc_single = flags()->dynstc_rt;
+    SetDynstcSingle(thr, flags()->dynstc_rt);
   }
 }
 #endif
@@ -1187,6 +1219,9 @@ uptr __tsan_testonly_shadow_stack_current_size() {
 void ThreadIgnoreSyncBegin(ThreadState *thr, uptr pc) {
   DPrintf("#%d: ThreadIgnoreSyncBegin\n", thr->tid);
   thr->ignore_sync++;
+#if !SANITIZER_GO && !SANITIZER_APPLE
+  __tsan_lo_obj_cached_owner = 0;
+#endif
   CHECK_GT(thr->ignore_sync, 0);
 #if !SANITIZER_GO
   if (pc && !ctx->after_multithreaded_fork)

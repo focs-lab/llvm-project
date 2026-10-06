@@ -21,7 +21,7 @@ class FastState {
     part_.unused0_ = 0;
     part_.sid_ = static_cast<u8>(kFreeSid);
     part_.epoch_ = static_cast<u16>(kEpochLast);
-    part_.unused1_ = 0;
+    part_.single_ = 0;
     part_.ignore_accesses_ = false;
   }
 
@@ -37,13 +37,19 @@ class FastState {
   void ClearIgnoreBit() { part_.ignore_accesses_ = 0; }
   bool GetIgnoreBit() const { return part_.ignore_accesses_; }
 
+  // ThreadState::dynstc_single, mirrored where the inline hit test
+  // (-tsan-inline-hit-test-skip-single=fs) finds it in the word it loads
+  // anyway. It lies where Shadow keeps its read bit, so Shadow drops it.
+  void SetSingleBit(bool single) { part_.single_ = single; }
+  bool GetSingleBit() const { return part_.single_; }
+
  private:
   friend class Shadow;
   struct Parts {
     u32 unused0_ : 8;
     u32 sid_ : 8;
     u32 epoch_ : kEpochBits;
-    u32 unused1_ : 1;
+    u32 single_ : 1;
     u32 ignore_accesses_ : 1;
   };
   union {
@@ -59,6 +65,7 @@ class Shadow {
   static constexpr RawShadow kEmpty = static_cast<RawShadow>(0);
 
   Shadow(FastState state, u32 addr, u32 size, AccessType typ) {
+    state.part_.single_ = 0;
     raw_ = state.raw_;
     DCHECK_GT(size, 0);
     DCHECK_LE(size, 8);

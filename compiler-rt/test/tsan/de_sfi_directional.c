@@ -40,14 +40,14 @@ __attribute__((noinline)) void unlock_it(pthread_mutex_t *p) {
 }
 
 // DOM-TWIN-LABEL: define {{.*}}@body(
-// DOM-TWIN:         call void @__tsan_write8(ptr @x)
+// DOM-TWIN:         call void @__tsan_write8_keep(ptr @x)
 // DOM-TWIN-NEXT:    store volatile i64 1, ptr @x
-// DOM-TWIN-NOT:     call void @__tsan_write8(ptr @x)
+// DOM-TWIN-NOT:     call void @__tsan_write8{{(_keep)?}}(ptr @x)
 // DOM-TWIN:         store volatile i64 2, ptr @x
 // PD-TWIN-LABEL:  define {{.*}}@body(
-// PD-TWIN-NOT:      call void @__tsan_write8(ptr @x)
+// PD-TWIN-NOT:      call void @__tsan_write8{{(_keep)?}}(ptr @x)
 // PD-TWIN:          store volatile i64 1, ptr @x
-// PD-TWIN:          call void @__tsan_write8(ptr @x)
+// PD-TWIN:          call void @__tsan_write8_keep(ptr @x)
 // PD-TWIN-NEXT:     store volatile i64 2, ptr @x
 // KEPT-LABEL:     define {{.*}}@body(
 // KEPT:             call void @__tsan_write8(ptr @x)

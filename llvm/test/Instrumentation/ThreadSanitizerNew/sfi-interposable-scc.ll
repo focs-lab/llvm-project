@@ -65,9 +65,9 @@ define void @across_weak_member() sanitize_thread {
 
 ; Positive twin: every member of the cycle is what runs.
 ; CHECK-LABEL: @across_strong_members(
-; CHECK:         call void @__tsan_write4(ptr @x)
+; CHECK:         call void @__tsan_write4_keep(ptr @x)
 ; CHECK-NEXT:    store i32 1, ptr @x
-; CHECK-NOT:     call void @__tsan_write4(ptr @x)
+; CHECK-NOT:     call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         store i32 2, ptr @x
 ; CHECK:         ret void
 define void @across_strong_members() sanitize_thread {
@@ -137,9 +137,9 @@ define void @across_attributed_weak_callee() sanitize_thread {
 
 ; Positive twin: the attributed chain with a strong callee.
 ; CHECK-LABEL: @across_attributed_strong_callee(
-; CHECK:         call void @__tsan_write4(ptr @x)
+; CHECK:         call void @__tsan_write4_keep(ptr @x)
 ; CHECK-NEXT:    store i32 1, ptr @x
-; CHECK-NOT:     call void @__tsan_write4(ptr @x)
+; CHECK-NOT:     call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         store i32 2, ptr @x
 ; CHECK:         ret void
 define void @across_attributed_strong_callee() sanitize_thread {

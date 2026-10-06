@@ -54,6 +54,28 @@
 #include "sanitizer_common/sanitizer_dense_map.h"
 #endif
 
+// G-EA: how many root blocks a thread caches with its private answer.
+constexpr int kLoObjPrivateRoots = 4;
+
+#if !SANITIZER_GO && !SANITIZER_APPLE
+// -tsan-lo-obj-spec's fast path, defined in tsan_rtl.cpp.
+extern "C" {
+extern THREADLOCAL __sanitizer::u32 __tsan_lo_obj_any_held
+    __attribute__((tls_model("initial-exec")));
+extern THREADLOCAL __sanitizer::uptr __tsan_lo_obj_cached_owner
+    __attribute__((tls_model("initial-exec")));
+extern THREADLOCAL __sanitizer::uptr __tsan_lo_obj_cached_private
+    __attribute__((tls_model("initial-exec")));
+// G-EA: the root blocks cached with a private answer ({beg, end} pairs).
+extern THREADLOCAL __sanitizer::uptr
+    __tsan_lo_obj_cached_proots[2 * kLoObjPrivateRoots]
+    __attribute__((tls_model("initial-exec")));
+extern THREADLOCAL __sanitizer::u64 __tsan_lo_obj_cached_pepoch
+    __attribute__((tls_model("initial-exec")));
+extern __sanitizer::u64 __tsan_lo_obj_private_epoch;
+}
+#endif
+
 // Variable to track ST/MT context in runtime
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE volatile __sanitizer::atomic_uint32_t
     __tsan_active_thread_count;
@@ -218,7 +240,8 @@ struct ThreadState {
   // in MemoryAccess after the fast-path test, so a hit costs what it did, and
   // likewise in MemoryAccessGivenTest, where the miss paths of the inline hit
   // test and of the preserve_most entries continue; at the start of the
-  // 16-byte, unaligned and range paths, as the bit is.
+  // 16-byte, unaligned and range paths, as the bit is. Written only through
+  // SetDynstcSingle, which keeps fast_state's single bit equal to it.
   u32 dynstc_single;
 #endif
   uptr *shadow_stack_pos;
@@ -305,6 +328,16 @@ struct ThreadState {
   LocksetContext filter_ctx;
 #endif
 } ALIGNED(SANITIZER_CACHE_LINE_SIZE);
+
+#if !SANITIZER_GO
+// The flag and its copy in the fast state change together, in the thread's
+// own runtime calls: the inline hit test reads either one
+// (-tsan-inline-hit-test-skip-single, =fs the copy) and relies on both.
+ALWAYS_INLINE void SetDynstcSingle(ThreadState *thr, bool single) {
+  thr->dynstc_single = single;
+  thr->fast_state.SetSingleBit(single);
+}
+#endif
 
 #if !SANITIZER_GO
 #if SANITIZER_APPLE || SANITIZER_ANDROID

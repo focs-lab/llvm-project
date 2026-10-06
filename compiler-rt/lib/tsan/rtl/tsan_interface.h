@@ -81,6 +81,11 @@ SANITIZER_INTERFACE_ATTRIBUTE
 void *__tsan_memset(void *dest, int ch, uptr count);
 SANITIZER_INTERFACE_ATTRIBUTE
 void *__tsan_memmove(void *dest, const void *src, uptr count);
+// Without the source's read check (-tsan-memintrin-one-side).
+SANITIZER_INTERFACE_ATTRIBUTE
+void *__tsan_memcpy_nosrc(void *dest, const void *src, uptr count);
+SANITIZER_INTERFACE_ATTRIBUTE
+void *__tsan_memmove_nosrc(void *dest, const void *src, uptr count);
 
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_func_entry(void *call_pc);
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_func_exit();
@@ -112,6 +117,28 @@ SANITIZER_INTERFACE_ATTRIBUTE
 void __tsan_read_range_all(void *addr, unsigned long size);
 SANITIZER_INTERFACE_ATTRIBUTE
 void __tsan_write_range_all(void *addr, unsigned long size);
+
+// The check of a write that covers deleted checks (removal-mode dominance):
+// like __tsan_writeN, but the record is stored even when it reports a race.
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write1_keep(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write2_keep(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write4_keep(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write8_keep(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write16_keep(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_unaligned_write2_keep(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_unaligned_write4_keep(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_unaligned_write8_keep(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_unaligned_write16_keep(void *addr);
+
+// A merged check of an aligned run of adjacent accesses: like
+// __tsan_readN/__tsan_writeN, but the record is stored even when the check
+// reports a race.
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_read2_merged(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_read4_merged(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_read8_merged(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write2_merged(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write4_merged(void *addr);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write8_merged(void *addr);
 
 SANITIZER_INTERFACE_ATTRIBUTE
 void __tsan_read_range_pc(void *addr, unsigned long size, void *pc);

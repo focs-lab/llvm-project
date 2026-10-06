@@ -13,8 +13,8 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 @y = global i32 0, align 4
 
 ; CHECK-LABEL: @counted
-; CHECK: call void @__tsan_write4(ptr @x)
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write4_keep(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void
 define void @counted() sanitize_thread {
 entry:
@@ -35,8 +35,8 @@ exit:
 ; CHECK-COUNT-2: call void @__tsan_write4(ptr @x)
 ; CHECK: ret void
 ; AGGR-LABEL: @unknown
-; AGGR: call void @__tsan_write4(ptr @x)
-; AGGR-NOT: call void @__tsan_write4(ptr @x)
+; AGGR: call void @__tsan_write4_keep(ptr @x)
+; AGGR-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; AGGR: ret void
 define void @unknown(ptr %flag) sanitize_thread {
 entry:

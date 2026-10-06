@@ -24,8 +24,8 @@ define internal i32 @mid(i32 %a) {
 }
 
 ; CHECK-LABEL: @f
-; CHECK: call void @__tsan_write4(ptr @x)
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write4_keep(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void
 ; FUNC-LABEL: @f
 ; FUNC-COUNT-2: call void @__tsan_write4(ptr @x)

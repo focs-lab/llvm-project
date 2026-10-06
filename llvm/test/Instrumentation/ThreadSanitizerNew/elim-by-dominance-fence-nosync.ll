@@ -19,17 +19,19 @@ declare noalias ptr @malloc(i64) willreturn
 declare void @free(ptr) willreturn
 
 ; DOM-LABEL:   @across_fence(
-; DOM:           call void @__tsan_write4(ptr @x)
+; DOM-OFF:           call void @__tsan_write4(ptr @x)
+; DOM-ON:           call void @__tsan_write4_keep(ptr @x)
 ; DOM-NEXT:      store i32 1, ptr @x
 ; DOM-OFF:       call void @__tsan_write4(ptr @x)
-; DOM-ON-NOT:    call void @__tsan_write4(ptr @x)
+; DOM-ON-NOT:    call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; DOM:           store i32 2, ptr @x
 ; PD-LABEL:    @across_fence(
 ; PD-OFF:        call void @__tsan_write4(ptr @x)
 ; PD-OFF-NEXT:   store i32 1, ptr @x
-; PD-ON-NOT:     call void @__tsan_write4(ptr @x)
+; PD-ON-NOT:     call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; PD-ON:         store i32 1, ptr @x
-; PD:            call void @__tsan_write4(ptr @x)
+; PD-OFF:            call void @__tsan_write4(ptr @x)
+; PD-ON:            call void @__tsan_write4_keep(ptr @x)
 ; PD-NEXT:       store i32 2, ptr @x
 define void @across_fence() sanitize_thread {
   store i32 1, ptr @x, align 4
@@ -40,10 +42,11 @@ define void @across_fence() sanitize_thread {
 
 ; PD-LABEL:    @across_signal_fence(
 ; DOM-LABEL:   @across_signal_fence(
-; DOM:           call void @__tsan_write4(ptr @x)
+; DOM-OFF:           call void @__tsan_write4(ptr @x)
+; DOM-ON:           call void @__tsan_write4_keep(ptr @x)
 ; DOM-NEXT:      store i32 1, ptr @x
 ; DOM-OFF:       call void @__tsan_write4(ptr @x)
-; DOM-ON-NOT:    call void @__tsan_write4(ptr @x)
+; DOM-ON-NOT:    call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; DOM:           store i32 2, ptr @x
 define void @across_signal_fence() sanitize_thread {
   store i32 1, ptr @x, align 4

@@ -70,11 +70,11 @@ define void @writer_strong() sanitize_thread {
 ; CHECK: {{call|invoke}} void @helper_weak(
 ; CHECK: call void @__tsan_write4(ptr @x)
 ; CHECK-LABEL: define void @writer_strnlen(
-; CHECK: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write4_keep(ptr @x)
 ; CHECK: {{call|invoke}} i64 @strnlen(
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK-LABEL: define void @writer_strong(
-; CHECK: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write4_keep(ptr @x)
 ; CHECK: {{call|invoke}} void @helper_strong(
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void

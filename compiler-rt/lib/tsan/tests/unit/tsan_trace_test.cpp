@@ -27,6 +27,12 @@
 #  define TRACE_TEST(SUITE, NAME) TEST(SUITE, NAME)
 #endif
 
+// The miss entries of the inline hit test (tsan_rtl_access.cpp).
+extern "C" void __tsan_read4_miss2(void *thr, void *addr, void *shadow,
+                                   __sanitizer::u32 cur);
+extern "C" void __tsan_read4_miss2_fe(void *thr, void *addr, void *shadow,
+                                      __sanitizer::u32 cur, void *entry_pc);
+
 namespace __tsan {
 
 // We need to run all trace tests in a new thread,
@@ -337,5 +343,84 @@ TRACE_TEST(TraceAlloc, FinishedThreadReuse2) {
       CheckTraceState(2 * Min, 2 * Min, Min, 2 * Min);
   }
 }
+
+
+// -tsan-fe-sink: a function entry sunk in front of an inline test's miss call.
+// The test computed its access word before the entry. If the entry's trace
+// event switches trace parts while the thread's slot is preempted, the part
+// switch re-attaches the thread with a new epoch, so the word is stale: the
+// plain miss entry stores a cell with it (the control), *_miss2_fe with the
+// entry pc stores one with the live epoch.
+
+// Fills the thread's current trace part to its end, so that its next event
+// switches parts. TryTraceFunc also fails at gaps inside a part, which
+// FuncEntry's restart fills without switching.
+static void FillTracePart(ThreadState *thr) {
+  for (;;) {
+    Event *pos =
+        reinterpret_cast<Event *>(atomic_load_relaxed(&thr->trace_pos));
+    TracePart *part = thr->tctx->trace.parts.Back();
+    if (pos + 1 >= &part->events[TracePart::kSize])
+      return;
+    if (!TryTraceFunc(thr, 0x1234)) {
+      FuncEntry(thr, 0x1234);
+      FuncExit(thr);
+    }
+  }
+}
+
+// What FindSlotAndLock does to the owner of a slot it takes.
+static void PreemptSlot(ThreadState *thr) {
+  TidSlot *slot = thr->slot;
+  Lock lock(&slot->mtx);
+  slot->SetEpoch(thr->fast_state.epoch());
+  slot->thr = nullptr;
+}
+
+static void MissAfterSunkEntry(bool fe) {
+  ThreadArray<1> thr;
+  static u64 vars[2];
+  const uptr addr = reinterpret_cast<uptr>(&vars[fe ? 1 : 0]);
+  RawShadow *shadow = MemToShadow(addr);
+  for (uptr i = 0; i < kShadowCnt; i++) StoreShadow(&shadow[i], Shadow::kEmpty);
+  // The inline test: the access word from the fast state, then a miss.
+  const Shadow cur(thr->fast_state, static_cast<u32>(addr), 4, kAccessRead);
+  const Sid old_sid = thr->fast_state.sid();
+  const Epoch old_epoch = thr->fast_state.epoch();
+  FillTracePart(thr);
+  PreemptSlot(thr);
+  TracePart *part = thr->tctx->trace.parts.Back();
+  if (fe) {
+    __tsan_read4_miss2_fe(thr, reinterpret_cast<void *>(addr), shadow,
+                          static_cast<u32>(cur.raw()),
+                          reinterpret_cast<void *>(0x1000));
+  } else {
+    FuncEntry(thr, 0x1000);  // v1's sunk entry
+    __tsan_read4_miss2(thr, reinterpret_cast<void *>(addr), shadow,
+                       static_cast<u32>(cur.raw()));
+  }
+  // The entry switched parts and re-attached the thread.
+  CHECK_NE(thr->tctx->trace.parts.Back(), part);
+  CHECK(thr->fast_state.sid() != old_sid ||
+        thr->fast_state.epoch() != old_epoch);
+  Shadow cell;
+  for (uptr i = 0; i < kShadowCnt && cell.raw() == Shadow::kEmpty; i++)
+    cell = Shadow(LoadShadow(&shadow[i]));
+  CHECK_NE(static_cast<u32>(cell.raw()), static_cast<u32>(Shadow::kEmpty));
+  if (fe) {
+    CHECK_EQ(static_cast<u32>(cell.sid()),
+             static_cast<u32>(thr->fast_state.sid()));
+    CHECK_EQ(static_cast<u32>(cell.epoch()),
+             static_cast<u32>(thr->fast_state.epoch()));
+  } else {
+    CHECK_EQ(static_cast<u32>(cell.sid()), static_cast<u32>(old_sid));
+    CHECK_EQ(static_cast<u32>(cell.epoch()), static_cast<u32>(old_epoch));
+  }
+  FuncExit(thr);
+}
+
+TRACE_TEST(Trace, MissAfterSunkEntryIsStale) { MissAfterSunkEntry(false); }
+
+TRACE_TEST(Trace, MissFEAfterSunkEntry) { MissAfterSunkEntry(true); }
 
 }  // namespace __tsan

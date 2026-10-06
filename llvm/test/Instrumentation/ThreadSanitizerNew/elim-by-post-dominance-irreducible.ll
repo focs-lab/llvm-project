@@ -43,7 +43,7 @@ define void @reducible_counted(ptr %p, ptr %m, i64 %n) sanitize_thread {
 ; CHECK-NOT:     call void @__tsan_write4
 ; CHECK:         store i32 1, ptr %p
 ; CHECK:       X:
-; CHECK-NEXT:    call void @__tsan_write8(ptr %p)
+; CHECK-NEXT:    call void @__tsan_write8_keep(ptr %p)
 entry:
   store i32 1, ptr %p, align 8
   %r = call i32 @pthread_mutex_unlock(ptr %m)
@@ -91,7 +91,7 @@ define void @irreducible_elsewhere_counted_loop_between(ptr %p, ptr %m, i1 %c0, 
 ; CHECK-NOT:     call void @__tsan_write4
 ; CHECK:         store i32 1, ptr %p
 ; CHECK:       X:
-; CHECK-NEXT:    call void @__tsan_write8(ptr %p)
+; CHECK-NEXT:    call void @__tsan_write8_keep(ptr %p)
 entry:
   store i32 1, ptr %p, align 8
   %r = call i32 @pthread_mutex_unlock(ptr %m)

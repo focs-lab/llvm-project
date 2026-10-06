@@ -11,8 +11,8 @@ declare void @llvm.assume(i1)
 declare void @llvm.nvvm.barrier0()
 
 ; CHECK-LABEL: @across_assume
-; CHECK: call void @__tsan_write4(ptr @x)
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write4_keep(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void
 define void @across_assume(i1 %c) sanitize_thread {
   store i32 1, ptr @x, align 4

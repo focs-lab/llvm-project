@@ -28,11 +28,11 @@ declare i64 @strlen(ptr)
 ; STOCK: ret void
 ; DOM-LABEL: @f
 ; DOM: call void @__tsan_write4(ptr %l)
-; DOM: call void @__tsan_write4(ptr @g)
-; DOM-NOT: call void @__tsan_write4(ptr @g)
+; DOM: call void @__tsan_write4_keep(ptr @g)
+; DOM-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @g)
 ; DOM: ret void
 ; LOCAL-LABEL: @f
-; LOCAL-NOT: call void @__tsan_write4(ptr %l)
+; LOCAL-NOT: call void @__tsan_write4{{(_keep)?}}(ptr %l)
 ; LOCAL: call void @__tsan_write4(ptr @g)
 ; LOCAL: call void @__tsan_write4(ptr @g)
 ; LOCAL: ret void

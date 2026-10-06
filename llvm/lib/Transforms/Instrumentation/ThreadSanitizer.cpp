@@ -38,7 +38,14 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TsanLibFacts.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DebugInfo.h"
+#include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/DebugProgramInstruction.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -59,6 +66,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Instrumentation.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Utils/EscapeEnumerator.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -108,6 +116,12 @@ static cl::opt<bool> ClInstrumentAtomics("tsan-instrument-atomics", cl::init(tru
 static cl::opt<bool> ClInstrumentMemIntrinsics(
     "tsan-instrument-memintrinsics", cl::init(true),
     cl::desc("Instrument memintrinsics (memset/memcpy/memmove)"), cl::Hidden);
+static cl::opt<bool> ClMemIntrinOneSide(
+    "tsan-memintrin-one-side", cl::init(false),
+    cl::desc("Check only the destination of a memcpy/memmove whose source is "
+             "a constant global defined here or a local whose address is "
+             "never captured (__tsan_memcpy_nosrc/__tsan_memmove_nosrc)"),
+    cl::Hidden);
 static cl::opt<bool> ClDistinguishVolatile(
     "tsan-distinguish-volatile", cl::init(false),
     cl::desc("Emit special instrumentation for accesses to volatiles"),
@@ -394,6 +408,13 @@ static cl::opt<bool> ClDELoopRanges(
              "sync-free counted innermost loop that sweep one contiguous "
              "extent with one range call per exit edge"),
     cl::Hidden);
+static cl::opt<bool> ClDENoAssumedFinite(
+    "tsan-de-no-assumed-finite", cl::init(false), cl::Hidden,
+    cl::desc("Loop ranges and post-dominance take a loop to end only if scalar "
+             "evolution computes its count without assuming it finite "
+             "(mustprogress): a count derived from the language's forward-"
+             "progress rule does not prove the exit is reached (audit A38, F2)"));
+
 static cl::opt<bool> ClDELoopRangesRequireNuw(
     "tsan-de-loop-ranges-require-nuw", cl::init(false),
     cl::desc("With -tsan-de-loop-ranges: only address recurrences scalar "
@@ -447,6 +468,49 @@ static cl::opt<unsigned> ClInlineHitTestMaxLoop(
              "(inner loops included), and keep the call elsewhere; 0 inlines "
              "it everywhere"),
     cl::Hidden);
+enum class SkipSingle { Off, Front, Miss, Fs };
+static cl::opt<SkipSingle> ClInlineHitTestSkipSingle(
+    "tsan-inline-hit-test-skip-single", cl::init(SkipSingle::Off),
+    cl::desc("Where the inline hit test is emitted (-tsan-inline-hit-test, "
+             "-tsan-de-verified): while the runtime keeps the thread in "
+             "DynSTC-RT's single mode (dynstc_rt=1), where it does nothing for "
+             "an access, skip the test and its miss call (front, the default "
+             "value, or fs), or only the miss call (miss)"),
+    cl::values(clEnumValN(SkipSingle::Front, "front",
+                          "test the flag before the hit test"),
+               clEnumValN(SkipSingle::Miss, "miss",
+                          "test the flag on a miss, before the call"),
+               clEnumValN(SkipSingle::Fs, "fs",
+                          "test the flag's copy in the fast state, which the "
+                          "hit test loads anyway, before the hit test"),
+               // The flag given without a value.
+               clEnumValN(SkipSingle::Front, "", "")),
+    cl::ValueOptional, cl::Hidden);
+static cl::opt<bool> ClInlineHitTestSkipSingleUnsoundControl(
+    "tsan-inline-hit-test-skip-single-unsound-control", cl::init(false),
+    cl::desc("Negative-test control only, UNSOUND: read the single-mode flag "
+             "(or, with =fs, the fast state) once, at the function's entry, so "
+             "that a thread the function creates leaves it stale"),
+    cl::Hidden);
+static cl::opt<std::string> ClInlineHotList(
+    "tsan-inline-hot-list", cl::init(""),
+    cl::desc("Profile-guided placement: with -tsan-inline-hit-test, emit the "
+             "inline hit test only for accesses at the source locations this "
+             "file lists (one <path>:<line>:<column> per line, the path "
+             "matched as a suffix at a '/'), and with "
+             "-tsan-inline-func-entry-exit inline the entry and exit only of "
+             "functions holding a listed location; the call elsewhere"),
+    cl::Hidden);
+enum class HotListScope { All, HitTest };
+static cl::opt<HotListScope> ClInlineHotListScope(
+    "tsan-inline-hot-list-scope", cl::init(HotListScope::All),
+    cl::desc("What -tsan-inline-hot-list places: the inline hit test and the "
+             "inline entry and exit (all, the default), or the hit test alone "
+             "(hit-test), leaving -tsan-inline-func-entry-exit everywhere"),
+    cl::values(clEnumValN(HotListScope::All, "all", "both"),
+               clEnumValN(HotListScope::HitTest, "hit-test",
+                          "the inline hit test only")),
+    cl::Hidden);
 static cl::opt<bool> ClTsanUseActiveThreadCountFastPath(
     "tsan-use-active-thread-count", cl::init(false),
     cl::desc("TSan: guard load/store instrumentation with a runtime check of "
@@ -476,6 +540,38 @@ static cl::opt<BatchControl> ClBatchChecksUnsoundControl(
                clEnumValN(BatchControl::SpanCalls, "span-calls",
                           "let a run span calls")),
     cl::Hidden);
+static cl::opt<std::string> ClLoObjSpec(
+    "tsan-lo-obj-spec", cl::init(""),
+    cl::desc("LO-OBJ-G: a lock-annotation spec. An access to an object the "
+             "spec says a lock guards skips its check while the calling "
+             "thread holds that object's own lock (tested at run time). "
+             "Premises R3 (every conflicting access to an annotated object "
+             "holds the annotated lock or happens before the object's "
+             "publication by a release) and P-OWN (the owner field is set "
+             "before publication and fixed until free; the owner's lock "
+             "field is set before the owner is published and fixed until it "
+             "is freed; a bytes or param pointer's target has its root's "
+             "owner while the pointer is used, or a param pointer's target "
+             "is private to the calling thread)"),
+    cl::Hidden);
+static cl::opt<std::string> ClLoObjReport(
+    "tsan-lo-obj-report", cl::init(""),
+    cl::desc("LO-OBJ-G, measurement: append one line per guarded access "
+             "(location, function, read|write, root type, planned test; a "
+             "test whose accesses end up checked another way is not emitted)"),
+    cl::Hidden);
+static cl::opt<bool> ClLoObjVersion(
+    "tsan-lo-obj-version", cl::init(true),
+    cl::desc("LO-OBJ-G: give a function with guarded accesses a plain copy "
+             "that runs when the thread holds no mutex on entry; one test at "
+             "entry picks the copy, so code that runs without locks pays for "
+             "no test"),
+    cl::Hidden);
+static cl::opt<unsigned> ClLoObjVersionMaxInsts(
+    "tsan-lo-obj-version-max-insts", cl::init(40000),
+    cl::desc("LO-OBJ-G: largest function (in instructions) given a plain "
+             "copy"),
+    cl::Hidden);
 
 STATISTIC(NumInlineFuncEntryExit, "Function entries and exits emitted inline");
 static cl::opt<bool> ClInlineFuncExitUnified(
@@ -489,6 +585,39 @@ static cl::opt<unsigned> ClInlineFuncEntryExitMaxInsts(
     cl::desc("With -tsan-inline-func-entry-exit, a function of more than "
              "this many IR instructions before instrumentation keeps the "
              "entry and exit calls (0: no limit)"),
+    cl::Hidden);
+static cl::opt<bool> ClInlineThrCSE(
+    "tsan-inline-thr-cse", cl::init(false),
+    cl::desc("One load of the thread's ThreadState for the inline entry, the "
+             "inline exits and the inline hit tests of a function, reloaded "
+             "after every call that is not one of the instrumentation's own "
+             "entries (a fiber switch changes it); exact"),
+    cl::Hidden);
+static cl::opt<bool> ClFESink(
+    "tsan-fe-sink", cl::init(false),
+    cl::desc("Place __tsan_func_entry before the first event point on each "
+             "path (a call that may record a trace event, report or read the "
+             "shadow stack, or an inline test's miss call) and each "
+             "__tsan_func_exit only where the entry happened; a call that "
+             "reaches no event point pushes no frame. Pays with "
+             "-tsan-inline-hit-test everywhere; exact under P-EV"),
+    cl::Hidden);
+STATISTIC(NumFESinkFunctions, "Functions whose entry and exits were sunk");
+STATISTIC(NumFESinkEntries, "Conditional entries placed by -tsan-fe-sink");
+STATISTIC(NumFESinkMissEntries,
+          "Of those, entries made by the miss call itself (*_miss2_fe)");
+STATISTIC(NumFESinkNoFrame,
+          "Functions with no event point, left without entry and exit");
+STATISTIC(NumFESinkKeptTop,
+          "Functions that keep the entry at the top: an event point in the "
+          "entry block");
+static cl::opt<bool> ClFESinkCensus(
+    "tsan-fe-sink-census", cl::init(false),
+    cl::desc("Measurement only: print, for each instrumented function, whether "
+             "it has a reporting point other than an inline test's miss call "
+             "(FESINK lines on stderr), and for each instrumented access "
+             "whether a path from the entry reaches it without passing one "
+             "(FESINKACC lines). Changes nothing"),
     cl::Hidden);
 static cl::opt<bool> ClInlineFuncExitColdUnwind(
     "tsan-inline-func-exit-cold-unwind", cl::init(false),
@@ -578,8 +707,16 @@ STATISTIC(NumDEVerifiedHoisted,
           "front of their loop");
 STATISTIC(NumLoopGuarded,
           "Number of accesses checked only until checked in their loop");
+STATISTIC(NumHotListCold,
+          "Accesses that keep the call because -tsan-inline-hot-list omits "
+          "them");
+STATISTIC(NumHotListColdFunctions,
+          "Functions whose entry and exit keep the call because "
+          "-tsan-inline-hot-list lists none of their locations");
 STATISTIC(NumInlineHitTests,
           "Number of accesses whose hit test is emitted inline");
+STATISTIC(NumSkipSingleTests,
+          "Inline hit tests that skip themselves in DynSTC-RT's single mode");
 STATISTIC(NumMergedNotInlined,
           "Number of merged 1-8 byte checks at sites the inline hit test "
           "would take, kept as calls");
@@ -601,6 +738,9 @@ STATISTIC(NumBatchExcludedInlineHitTest,
 STATISTIC(NumMemIntrinsicsInterceptorSkipped,
           "Number of memory intrinsics / string calls whose interceptor is "
           "disabled because their operands are local");
+STATISTIC(NumMemTransferSrcUnchecked,
+          "Number of memcpy/memmove whose source read check is dropped "
+          "(-tsan-memintrin-one-side)");
 STATISTIC(NumOmittedByDominance, "Number of accesses ignored due to dominance");
 STATISTIC(NumDELoopRangeSites,
           "Accesses checked by a range call on their loop's exit edges");
@@ -609,9 +749,1034 @@ STATISTIC(NumDEMergedAway, "Accesses checked by a neighbour's wider call");
 STATISTIC(NumDEWidened, "Accesses whose call was widened to cover neighbours");
 STATISTIC(NumOmittedByPostDominance,
           "Number of accesses ignored due to post-dominance");
+STATISTIC(NumLoObjWrapped,
+          "LO-OBJ-G: checks skipped while the owner's lock is held");
+STATISTIC(NumLoObjGuards, "LO-OBJ-G: run-time lock tests emitted");
+STATISTIC(NumLoObjCacheClears,
+          "LO-OBJ-G: cached-owner clears after lock-field writes");
+STATISTIC(NumLoObjSpecUnresolved,
+          "LO-OBJ-G: functions whose unit's debug info does not resolve the "
+          "spec");
+STATISTIC(NumLoObjVersioned,
+          "LO-OBJ-G: functions given a plain copy for lock-free runs");
 
 const char kTsanModuleCtorName[] = "tsan.module_ctor";
 const char kTsanInitName[] = "__tsan_init";
+const char kTsanLoObjPrivateCtorName[] = "tsan.loobj.private_ctor";
+const char kTsanLoObjPrivateEnableName[] = "__tsan_lo_obj_private_enable";
+
+//===----------------------------------------------------------------------===//
+// LO-OBJ-G: lock ownership relative to an object, with a run-time lock test
+//===----------------------------------------------------------------------===//
+//
+// A spec file (-tsan-lo-obj-spec) names the objects a lock guards, the way the
+// program's own assertions state it (SQLite: sqlite3_mutex_held(
+// pPage->pBt->mutex) and about 85 more in btree.c). An access to such an
+// object skips its check while the calling thread holds that object's own
+// lock, which a test at run time establishes (__tsan_holds_mutex over TSan's
+// per-thread mutex set). Grammar, one directive per line, '#' comments:
+//
+//   lock    <Type> <field>             the lock: <field> of an object of <Type>
+//                                      (a pointer to the mutex, or the mutex)
+//   root    <Type> owner self          objects of <Type> are guarded by their
+//                                      own lock (<Type> is the lock's type)
+//   root    <Type> owner <field>       ... by the lock of the object <field>
+//                                      points to
+//   bytes   <Type> <field[.field]>     the bytes this pointer field points to
+//                                      are guarded as the object itself is
+//   exclude <Type> <field[.field]>     accesses to this member are not guarded
+//                                      by the lock (keep their checks)
+//   param   <Function> <p> owner <r>   during a call of <Function>, the bytes
+//                                      its pointer parameter <p> points to are
+//                                      guarded as the object its parameter <r>
+//                                      (of a root type) is
+//
+// Types, fields and parameters are resolved through the unit's debug info
+// (types by name, at file scope, one layout per name); a unit whose debug
+// info does not resolve every directive elides nothing. A param directive
+// whose function the unit does not define is not this unit's.
+//
+// Premises, stated as the results must label them (audit A24):
+//   R3    every access to an annotated object that conflicts with another
+//         thread's access holds the annotated lock, or happens before the
+//         object's publication by a release. An elided access leaves no
+//         shadow record, so a race with an access that breaks the discipline
+//         is lost whichever runs first.
+//   P-OWN the annotation names the lock that guards the object; an object's
+//         owner field is set before the object is published and names its
+//         guarding lock until the object is freed; a bytes pointer's target is
+//         owned by the same owner for as long as the pointer is used, and a
+//         param directive's pointer's target by its root parameter's owner
+//         for the duration of the call, or else private to the calling thread
+//         (no other thread's access conflicts with it: SQLite's balance
+//         scratch buffers, audit A25).
+//   (P-OWN, lock field) the owner's lock field is set before the owner is
+//         published and stays fixed until the owner is freed.
+// Conditions, labelled with them (audits A24, A24b): DE's path-scan model
+// (sync-free summaries, nosync attributes, signal handlers that do not
+// synchronize, shape 41); no ignore-sync region touches an annotated lock,
+// neither the acquire nor another thread's release; the debug-typing premise
+// (one definition per root type name, member and array accesses in bounds and
+// well typed, and a value a record or a member types as a root points to an
+// object of that root wherever it is dereferenced: a record that binds it to
+// another struct or a union vetoes the typing, a view as void * or as a
+// pointer to scalars does not); no mutex bug leaves a stale "held" entry (destroy or free
+// while held, unlock by a non-owner, a recursive unlock too many); no owner is
+// freed while any thread holds its lock; one spec per process.
+// What the run-time test checks: that this thread holds the lock reached from
+// the object's current owner field (so "the lock held is this object's own
+// owner's" is checked once the owner field is set; before that the premises
+// carry it), and the locking mode (a NULL lock answers "not held"). A write of
+// the owner field or of the lock field keeps its check and ends the reuse of
+// earlier answers.
+
+namespace {
+
+/// One parsed directive of the spec file.
+struct LoObjDirective {
+  enum Kind { Lock, Root, Bytes, Exclude, Param, Private, NoCopy, Latch } K;
+  std::string Type; // the function, for a param directive; the global, for a
+                    // private directive
+  std::string Path; // the field (path); "self" for a root owning itself; the
+                    // pointer parameter, for a param directive
+  std::string Owner; // a param directive's root parameter
+  unsigned Line;
+};
+
+/// The spec file, parsed once per process. A malformed file is a user error
+/// and stops the compilation.
+static const std::vector<LoObjDirective> &loObjDirectives() {
+  static const std::vector<LoObjDirective> Directives = [] {
+    std::vector<LoObjDirective> Out;
+    auto Fail = [](unsigned Line, const Twine &Msg) {
+      report_fatal_error("-tsan-lo-obj-spec=" + Twine(ClLoObjSpec.getValue()) + ":" +
+                             Twine(Line) + ": " + Msg,
+                         /*gen_crash_diag=*/false);
+    };
+    auto Buf = MemoryBuffer::getFile(ClLoObjSpec.getValue());
+    if (!Buf)
+      Fail(0, Buf.getError().message());
+    SmallVector<StringRef, 0> Lines;
+    (*Buf)->getBuffer().split(Lines, '\n');
+    unsigned NumLocks = 0;
+    for (unsigned I = 0; I < Lines.size(); ++I) {
+      StringRef L = Lines[I].split('#').first.trim();
+      if (L.empty())
+        continue;
+      SmallVector<StringRef, 4> W;
+      L.split(W, ' ', -1, /*KeepEmpty=*/false);
+      for (StringRef &S : W)
+        S = S.trim("\t");
+      LoObjDirective D;
+      D.Line = I + 1;
+      if (W[0] == "lock" && W.size() == 3) {
+        D.K = LoObjDirective::Lock;
+        ++NumLocks;
+      } else if (W[0] == "root" && W.size() == 4 && W[2] == "owner") {
+        D.K = LoObjDirective::Root;
+        W.erase(W.begin() + 2);
+      } else if (W[0] == "bytes" && W.size() == 3) {
+        D.K = LoObjDirective::Bytes;
+      } else if (W[0] == "exclude" && W.size() == 3) {
+        D.K = LoObjDirective::Exclude;
+      } else if (W[0] == "param" && W.size() == 5 && W[3] == "owner" &&
+                 W[2] != W[4]) {
+        D.K = LoObjDirective::Param;
+        D.Owner = W[4].str();
+      } else if (W[0] == "nocopy" && W.size() == 2) {
+        // nocopy <function>: it takes the lock itself after entry, so the
+        // plain copy (chosen when no mutex is held on entry) would check the
+        // accesses it makes under that lock; it keeps the guarded one only.
+        D.K = LoObjDirective::NoCopy;
+        W.push_back("");
+      } else if (W[0] == "latch" && W.size() == 2) {
+        // latch <function>: it reads guarded objects without their lock
+        // (SQLite's sqlite3_serialize copies page images), so from its first
+        // call on no test may answer "held" (__tsan_lo_obj_latch).
+        D.K = LoObjDirective::Latch;
+        W.push_back("");
+      } else if (W[0] == "private" &&
+                 ((W.size() == 4 && W[1] == "nonzero") ||
+                  (W.size() == 3 && W[1] == "null"))) {
+        // private nonzero <global> <field>: a write-once condition;
+        // private null <global>: one that may change, tested at every test.
+        D.K = LoObjDirective::Private;
+        D.Owner = W[1].str();
+        W.erase(W.begin() + 1);
+        if (W.size() == 2)
+          W.push_back("");
+      } else {
+        Fail(D.Line, "cannot read '" + L + "'");
+      }
+      D.Type = W[1].str();
+      D.Path = W[2].str();
+      Out.push_back(D);
+    }
+    if (NumLocks != 1)
+      Fail(0, "exactly one 'lock' directive is required");
+    if (llvm::count_if(Out, [](const LoObjDirective &D) {
+          return D.K == LoObjDirective::Private;
+        }) > 4)
+      Fail(0, "at most four 'private' directives");
+    const std::string LockType =
+        llvm::find_if(Out, [](const LoObjDirective &D) {
+          return D.K == LoObjDirective::Lock;
+        })->Type;
+    for (const LoObjDirective &D : Out) {
+      if (D.K == LoObjDirective::Root && D.Path == "self" &&
+          D.Type != LockType)
+        Fail(D.Line, "only the lock's own type can own itself");
+      if ((D.K == LoObjDirective::Bytes || D.K == LoObjDirective::Exclude) &&
+          llvm::none_of(Out, [&D](const LoObjDirective &R) {
+            return R.K == LoObjDirective::Root && R.Type == D.Type;
+          }))
+        Fail(D.Line, "'" + D.Type + "' is not a root type");
+    }
+    return Out;
+  }();
+  return Directives;
+}
+
+/// G-EA: the spec has private directives. A BtShared-like owner whose lock
+/// pointer is null was never published (the spec's argument, lo-obj-g-design
+/// section 7), so, while the directives' conditions hold, its objects are
+/// private to the thread that reaches them and their accesses go unchecked;
+/// the runtime also requires the owner and the root to come from the calling
+/// thread, and reports another thread that touches the owner's objects.
+/// Premises A12 (closed world) and no use-after-free for these owners; the
+/// held test for owners with a lock stays, with LO-OBJ-G's premises (R3,
+/// P-OWN). In this mode the plain copies are not made: a thread that holds no
+/// mutex is exactly the thread whose owners are private.
+static bool loObjPrivateMode() {
+  return !ClLoObjSpec.empty() &&
+         llvm::any_of(loObjDirectives(), [](const LoObjDirective &D) {
+           return D.K == LoObjDirective::Private;
+         });
+}
+
+/// typedef, const, volatile, restrict and _Atomic stripped; \p Named gets the
+/// last typedef's name on the way (the name of an anonymous struct).
+static const DIType *stripDIQualifiers(const DIType *T,
+                                       StringRef *Named = nullptr) {
+  while (const auto *D = dyn_cast_or_null<DIDerivedType>(T)) {
+    const unsigned Tag = D->getTag();
+    if (Tag == dwarf::DW_TAG_typedef) {
+      if (Named)
+        *Named = D->getName();
+    } else if (Tag != dwarf::DW_TAG_const_type &&
+               Tag != dwarf::DW_TAG_volatile_type &&
+               Tag != dwarf::DW_TAG_restrict_type &&
+               Tag != dwarf::DW_TAG_atomic_type) {
+      break;
+    }
+    T = D->getBaseType();
+  }
+  return T;
+}
+
+static bool isDIStruct(const DIType *T) {
+  const auto *C = dyn_cast_or_null<DICompositeType>(T);
+  return C && (C->getTag() == dwarf::DW_TAG_structure_type ||
+               C->getTag() == dwarf::DW_TAG_class_type) &&
+         !C->isForwardDecl();
+}
+
+static bool isDIPointer(const DIType *T) {
+  const auto *D = dyn_cast_or_null<DIDerivedType>(T);
+  return D && D->getTag() == dwarf::DW_TAG_pointer_type;
+}
+
+/// A pointer to a struct, class or union, declared or defined: a record of
+/// such a type says what the value points to (audit A39: sqlite3VdbeExec
+/// binds one load of the union VdbeCursor.uc to both `BtCursor *pCrsr` and
+/// `VdbeSorter *pSorter`).
+static bool isDIPointerToAggregate(const DIType *T) {
+  T = stripDIQualifiers(T);
+  if (!isDIPointer(T))
+    return false;
+  const auto *C = dyn_cast_or_null<DICompositeType>(
+      stripDIQualifiers(cast<DIDerivedType>(T)->getBaseType()));
+  return C && (C->getTag() == dwarf::DW_TAG_structure_type ||
+               C->getTag() == dwarf::DW_TAG_class_type ||
+               C->getTag() == dwarf::DW_TAG_union_type);
+}
+
+/// A type declared at file scope: not in a function, a block, a namespace or
+/// a class, where another type of the same name may live (audit A24,
+/// finding 7).
+static bool isFileScopeDI(const DIScope *S) {
+  return !S || isa<DIFile>(S) || isa<DICompileUnit>(S);
+}
+
+/// Two members' types, compared by what they are rather than by identity (two
+/// units of a merged module have their own nodes): through qualifiers,
+/// typedefs, pointers and arrays, the same tags, names and sizes (audit A25,
+/// finding 6).
+static bool sameDIMemberType(const DIType *A, const DIType *B) {
+  for (unsigned Depth = 0; Depth < 8; ++Depth) {
+    A = stripDIQualifiers(A);
+    B = stripDIQualifiers(B);
+    if (!A || !B)
+      return A == B;
+    if (A == B)
+      return true;
+    if (A->getTag() != B->getTag() || A->getName() != B->getName() ||
+        A->getSizeInBits() != B->getSizeInBits())
+      return false;
+    if (const auto *DA = dyn_cast<DIDerivedType>(A)) {
+      A = DA->getBaseType();
+      B = cast<DIDerivedType>(B)->getBaseType();
+    } else if (const auto *CA = dyn_cast<DICompositeType>(A);
+               CA && CA->getTag() == dwarf::DW_TAG_array_type) {
+      A = CA->getBaseType();
+      B = cast<DICompositeType>(B)->getBaseType();
+    } else {
+      // A named struct, union or basic type: its name and size decide (a
+      // struct's own members are compared where it is itself a root).
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Two definitions of one struct (the same type seen by two units of a
+/// merged module): the same size and the same members, of the same types,
+/// at the same offsets.
+static bool sameDILayout(const DICompositeType *A, const DICompositeType *B) {
+  if (A == B)
+    return true;
+  if (A->getSizeInBits() != B->getSizeInBits() ||
+      A->getElements().size() != B->getElements().size())
+    return false;
+  for (unsigned I = 0; I < A->getElements().size(); ++I) {
+    const auto *MA = dyn_cast<DIDerivedType>(A->getElements()[I]);
+    const auto *MB = dyn_cast<DIDerivedType>(B->getElements()[I]);
+    if (!MA || !MB || MA->getTag() != MB->getTag() ||
+        MA->getName() != MB->getName() ||
+        MA->getOffsetInBits() != MB->getOffsetInBits() ||
+        MA->getSizeInBits() != MB->getSizeInBits() ||
+        !sameDIMemberType(MA->getBaseType(), MB->getBaseType()))
+      return false;
+  }
+  return true;
+}
+
+/// The data member named \p Name of \p C, or null.
+static const DIDerivedType *findDIMember(const DICompositeType *C,
+                                         StringRef Name) {
+  for (const DINode *N : C->getElements())
+    if (const auto *M = dyn_cast<DIDerivedType>(N))
+      if (M->getTag() == dwarf::DW_TAG_member && !M->isStaticMember() &&
+          M->getName() == Name)
+        return M;
+  return nullptr;
+}
+
+/// The scalar member that starts exactly at byte \p Off of \p C, looking into
+/// nested structs and arrays (\p ViaArray is set when an array was entered:
+/// the element is found by the offset modulo its size, so a variable index is
+/// allowed there). Null if none, or if \p Off falls inside a scalar member.
+static const DIType *diMemberAt(const DICompositeType *C, uint64_t Off,
+                                bool &ViaArray, uint64_t &ElemSize) {
+  for (const DINode *N : C->getElements()) {
+    const auto *M = dyn_cast<DIDerivedType>(N);
+    if (!M || M->getTag() != dwarf::DW_TAG_member || M->isStaticMember() ||
+        M->isBitField())
+      continue;
+    const uint64_t MO = M->getOffsetInBits() / 8;
+    const uint64_t MS = M->getSizeInBits() / 8;
+    if (Off < MO || Off >= MO + MS)
+      continue;
+    const DIType *T = stripDIQualifiers(M->getBaseType());
+    if (isDIStruct(T))
+      return diMemberAt(cast<DICompositeType>(T), Off - MO, ViaArray,
+                        ElemSize);
+    if (const auto *A = dyn_cast_or_null<DICompositeType>(T);
+        A && A->getTag() == dwarf::DW_TAG_array_type) {
+      const DIType *E = stripDIQualifiers(A->getBaseType());
+      const uint64_t ES = E ? E->getSizeInBits() / 8 : 0;
+      if (!ES)
+        return nullptr;
+      ViaArray = true;
+      ElemSize = ES;
+      const uint64_t R = (Off - MO) % ES;
+      if (isDIStruct(E))
+        return diMemberAt(cast<DICompositeType>(E), R, ViaArray, ElemSize);
+      return R == 0 ? E : nullptr;
+    }
+    return Off == MO ? T : nullptr;
+  }
+  return nullptr;
+}
+
+/// The spec resolved against one module's debug info.
+struct LoObjModel {
+  struct RootType {
+    std::string Name;
+    uint64_t Size = 0;
+    const DICompositeType *CT = nullptr;
+    bool OwnerIsSelf = false;
+    uint64_t OwnerOffset = 0;
+    /// [begin, end) byte ranges whose accesses keep their checks.
+    SmallVector<std::pair<uint64_t, uint64_t>, 2> Excluded;
+    /// Offsets of pointer members whose targets the owner's lock guards.
+    SmallDenseSet<uint64_t, 4> BytesFields;
+  };
+  SmallVector<RootType, 4> Roots;
+  /// Param directives: a pointer parameter, and the root parameter (and its
+  /// root type) whose owner guards its target.
+  DenseMap<const Argument *, std::pair<Argument *, unsigned>> ParamBytes;
+  std::string LockTypeName;
+  const DICompositeType *LockCT = nullptr;
+  uint64_t LockTypeSize = 0;
+  uint64_t LockOffset = 0;
+  bool LockIsPointer = false;
+  /// G-EA (private directives): the conditions under which a null lock
+  /// pointer means "private", each a global's field that must be non-zero
+  /// (write-once, tested by the runtime) or a global that must be null
+  /// (tested at every test). PrivateOk is false when this unit cannot name
+  /// one of them: then no owner is private here (fail-closed) and the tests
+  /// are LO-OBJ-G's.
+  struct PrivateCond {
+    GlobalVariable *GV = nullptr;
+    uint64_t Offset = 0, Size = 0;
+    bool WantNull = false;
+  };
+  SmallVector<PrivateCond, 4> PrivateConds;
+  bool PrivateOk = false;
+  bool Valid = false;
+  const Module *For = nullptr;
+  std::string ForId;
+
+  /// The root type whose objects a pointer of debug type \p T points to.
+  std::optional<unsigned> rootOfPointerType(const DIType *T) const {
+    T = stripDIQualifiers(T);
+    if (!isDIPointer(T))
+      return std::nullopt;
+    StringRef Named;
+    const DIType *P =
+        stripDIQualifiers(cast<DIDerivedType>(T)->getBaseType(), &Named);
+    if (!isDIStruct(P) || !isFileScopeDI(P->getScope()))
+      return std::nullopt;
+    const StringRef Name = P->getName().empty() ? Named : P->getName();
+    for (unsigned I = 0; I < Roots.size(); ++I)
+      if (Roots[I].Name == Name &&
+          sameDILayout(cast<DICompositeType>(P), Roots[I].CT))
+        return I;
+    return std::nullopt;
+  }
+
+  void resolve(const Module &M) {
+    For = &M;
+    ForId = M.getModuleIdentifier();
+    Valid = false;
+    Roots.clear();
+    // Structs at file scope by name; an anonymous struct by its typedef's
+    // name. Two definitions of one name with different layouts make the name
+    // unusable; a struct declared in a function, a block, a namespace or a
+    // class is never a root, whatever its name (audit A24, finding 7).
+    StringMap<SmallVector<const DICompositeType *, 1>> ByName;
+    DebugInfoFinder DIF;
+    DIF.processModule(M);
+    for (const DIType *T : DIF.types()) {
+      if (isDIStruct(T) && !T->getName().empty()) {
+        if (isFileScopeDI(T->getScope()))
+          ByName[T->getName()].push_back(cast<DICompositeType>(T));
+      } else if (const auto *D = dyn_cast<DIDerivedType>(T);
+                 D && D->getTag() == dwarf::DW_TAG_typedef) {
+        const DIType *B = stripDIQualifiers(D->getBaseType());
+        if (isDIStruct(B) && B->getName().empty() &&
+            isFileScopeDI(D->getScope()) && isFileScopeDI(B->getScope()))
+          ByName[D->getName()].push_back(cast<DICompositeType>(B));
+      }
+    }
+    auto Find = [&ByName](StringRef N) -> const DICompositeType * {
+      const auto It = ByName.find(N);
+      if (It == ByName.end())
+        return nullptr;
+      const DICompositeType *C = It->second.front();
+      for (const DICompositeType *O : It->second)
+        if (!sameDILayout(O, C))
+          return nullptr;
+      return C;
+    };
+    // A member path's offset, size and type.
+    struct Member {
+      uint64_t Offset = 0, Size = 0;
+      const DIType *Ty = nullptr;
+    };
+    auto Resolve = [](const DICompositeType *C,
+                      StringRef Path) -> std::optional<Member> {
+      Member Out;
+      SmallVector<StringRef, 2> Parts;
+      Path.split(Parts, '.');
+      for (unsigned I = 0; I < Parts.size(); ++I) {
+        if (!C)
+          return std::nullopt;
+        const DIDerivedType *Mem = findDIMember(C, Parts[I]);
+        if (!Mem || Mem->isBitField())
+          return std::nullopt;
+        Out.Offset += Mem->getOffsetInBits() / 8;
+        Out.Size = Mem->getSizeInBits() / 8;
+        Out.Ty = stripDIQualifiers(Mem->getBaseType());
+        C = isDIStruct(Out.Ty) ? cast<DICompositeType>(Out.Ty) : nullptr;
+      }
+      return Out;
+    };
+
+    const auto &Ds = loObjDirectives();
+    for (const LoObjDirective &D : Ds) {
+      if (D.K != LoObjDirective::Lock)
+        continue;
+      const DICompositeType *C = Find(D.Type);
+      if (!C)
+        return;
+      const auto Mem = Resolve(C, D.Path);
+      if (!Mem)
+        return;
+      LockTypeName = D.Type;
+      LockCT = C;
+      LockTypeSize = C->getSizeInBits() / 8;
+      LockOffset = Mem->Offset;
+      LockIsPointer = isDIPointer(Mem->Ty);
+    }
+    // G-EA: the private directives' globals, a nonzero one's field through
+    // the global's own debug type. Only a lock held through a pointer can be
+    // null.
+    PrivateOk = LockIsPointer && loObjPrivateMode();
+    for (const LoObjDirective &D : Ds) {
+      if (D.K != LoObjDirective::Private || !PrivateOk)
+        continue;
+      GlobalVariable *GV =
+          const_cast<GlobalVariable *>(M.getNamedGlobal(D.Type));
+      PrivateCond PC;
+      PC.GV = GV;
+      PC.WantNull = D.Owner == "null";
+      if (!GV) {
+        PrivateOk = false;
+        continue;
+      }
+      if (PC.WantNull) {
+        Type *T = GV->getValueType();
+        if (!T->isPointerTy() && !T->isIntegerTy(64)) {
+          PrivateOk = false;
+          continue;
+        }
+        PC.Size = 8;
+        PrivateConds.push_back(PC);
+        continue;
+      }
+      SmallVector<DIGlobalVariableExpression *, 1> GVEs;
+      GV->getDebugInfo(GVEs);
+      const auto *C =
+          GVEs.size() == 1 ? dyn_cast_or_null<DICompositeType>(stripDIQualifiers(
+                                 GVEs[0]->getVariable()->getType()))
+                           : nullptr;
+      const auto Mem = isDIStruct(C) ? Resolve(C, D.Path) : std::nullopt;
+      if (!Mem || !isa_and_nonnull<DIBasicType>(Mem->Ty) ||
+          (Mem->Size != 1 && Mem->Size != 2 && Mem->Size != 4 &&
+           Mem->Size != 8)) {
+        PrivateOk = false;
+        continue;
+      }
+      PC.Offset = Mem->Offset;
+      PC.Size = Mem->Size;
+      PrivateConds.push_back(PC);
+    }
+    for (const LoObjDirective &D : Ds) {
+      if (D.K != LoObjDirective::Root)
+        continue;
+      const DICompositeType *C = Find(D.Type);
+      if (!C)
+        return;
+      RootType R;
+      R.Name = D.Type;
+      R.Size = C->getSizeInBits() / 8;
+      R.CT = C;
+      if (D.Path == "self") {
+        R.OwnerIsSelf = true;
+      } else {
+        const auto Mem = Resolve(C, D.Path);
+        // The owner field must point to an object of the lock's type.
+        StringRef Named;
+        const DIType *P =
+            Mem && isDIPointer(Mem->Ty)
+                ? stripDIQualifiers(cast<DIDerivedType>(Mem->Ty)->getBaseType(),
+                                    &Named)
+                : nullptr;
+        if (!isDIStruct(P) || !isFileScopeDI(P->getScope()) ||
+            (P->getName().empty() ? Named : P->getName()) != LockTypeName ||
+            !sameDILayout(cast<DICompositeType>(P), LockCT))
+          return;
+        R.OwnerOffset = Mem->Offset;
+      }
+      Roots.push_back(std::move(R));
+    }
+    for (const LoObjDirective &D : Ds) {
+      if (D.K != LoObjDirective::Bytes && D.K != LoObjDirective::Exclude)
+        continue;
+      RootType *R = llvm::find_if(
+          Roots, [&D](const RootType &X) { return X.Name == D.Type; });
+      const auto Mem = Resolve(R->CT, D.Path);
+      if (!Mem)
+        return;
+      if (D.K == LoObjDirective::Bytes) {
+        if (!isDIPointer(Mem->Ty) || Mem->Size != 8)
+          return;
+        R->BytesFields.insert(Mem->Offset);
+      } else {
+        R->Excluded.push_back({Mem->Offset, Mem->Offset + Mem->Size});
+      }
+    }
+    for (const LoObjDirective &D : Ds) {
+      if (D.K != LoObjDirective::Param)
+        continue;
+      Function *PF = M.getFunction(D.Type);
+      if (!PF || PF->isDeclaration())
+        continue; // defined in another unit
+      // A parameter's argument (audits A25, finding 5; A25b, findings 1 and
+      // 3):
+      //  - its first location in the entry block, if that is an argument
+      //    itself, with nothing computed on the way (a dbg.value, dbg.assign or
+      //    dbg.declare record);
+      //  - otherwise its source position, but only for an argument the body
+      //    never uses (dead-argument elimination poisons an unused parameter's
+      //    record: SQLite's btreeParseCellPtrNoPayload and its pPage), and only
+      //    where the signature keeps positions: not variadic, nothing passed
+      //    in memory or returned through, as many arguments as the subprogram
+      //    has parameters, and no parameter passed by value as an aggregate, a
+      //    complex number or anything wider than 8 bytes, which the ABI may
+      //    split or drop. An argument promotion (the loaded value at the
+      //    pointer's position) leaves the argument with uses; an ABI split
+      //    that keeps the count trips the last condition.
+      // Every record that binds the variable to an argument must bind that
+      // one. Anything else leaves the unit unresolved.
+      const DISubprogram *SP = PF->getSubprogram();
+      if (!SP)
+        return;
+      DenseMap<StringRef, const DILocalVariable *> VarOf;
+      DenseMap<StringRef, Argument *> FirstInEntry; // null: not an argument
+      DenseMap<StringRef, SmallPtrSet<Argument *, 2>> BoundTo;
+      for (const DINode *N : SP->getRetainedNodes())
+        if (const auto *V = dyn_cast<DILocalVariable>(N);
+            V && V->isParameter())
+          VarOf.try_emplace(V->getName(), V);
+      auto Note = [&](const DILocalVariable *V, Value *Loc,
+                      const DIExpression *E, bool ArgList, bool InEntry) {
+        if (!V || !V->isParameter() || V->getScope() != SP)
+          return;
+        VarOf.try_emplace(V->getName(), V);
+        Argument *A = !ArgList && E && !E->getNumElements()
+                          ? dyn_cast_or_null<Argument>(Loc)
+                          : nullptr;
+        if (A)
+          BoundTo[V->getName()].insert(A);
+        if (InEntry)
+          FirstInEntry.try_emplace(V->getName(), A);
+      };
+      for (BasicBlock &BB : *PF)
+        for (Instruction &I : BB) {
+          const bool InEntry = &BB == &PF->getEntryBlock();
+          for (DbgVariableRecord &DVR : filterDbgVars(I.getDbgRecordRange()))
+            Note(DVR.getVariable(), DVR.getVariableLocationOp(0),
+                 DVR.getExpression(), DVR.hasArgList(), InEntry);
+          if (auto *DVI = dyn_cast<DbgVariableIntrinsic>(&I))
+            Note(DVI->getVariable(), DVI->getVariableLocationOp(0),
+                 DVI->getExpression(), DVI->hasArgList(), InEntry);
+        }
+      bool PositionsHold = !PF->isVarArg();
+      if (const DISubroutineType *ST = SP->getType()) {
+        const auto Types = ST->getTypeArray();
+        PositionsHold &= Types.size() == PF->arg_size() + 1;
+        for (unsigned I = 1; I < Types.size(); ++I) {
+          const DIType *T = stripDIQualifiers(Types[I]);
+          if (!T)
+            continue;
+          const auto *B = dyn_cast<DIBasicType>(T);
+          if (isa<DICompositeType>(T) || T->getSizeInBits() > 64 ||
+              (B && B->getEncoding() == dwarf::DW_ATE_complex_float))
+            PositionsHold = false;
+        }
+      } else {
+        PositionsHold = false;
+      }
+      for (const Argument &A : PF->args())
+        PositionsHold &= !A.hasStructRetAttr() && !A.hasByValAttr() &&
+                         !A.hasInAllocaAttr() && !A.hasPreallocatedAttr();
+      auto ArgOf = [&](StringRef Name) -> std::pair<Argument *, const DIType *> {
+        const DILocalVariable *Var = VarOf.lookup(Name);
+        if (!Var)
+          return {nullptr, nullptr};
+        Argument *AtPosition =
+            PositionsHold && Var->getArg() <= PF->arg_size()
+                ? PF->getArg(Var->getArg() - 1)
+                : nullptr;
+        Argument *A = FirstInEntry.lookup(Name);
+        if (!A && AtPosition && AtPosition->use_empty())
+          A = AtPosition;
+        if (!A || !A->getType()->isPointerTy() ||
+            (AtPosition && A != AtPosition))
+          return {nullptr, nullptr};
+        if (const auto It = BoundTo.find(Name); It != BoundTo.end())
+          for (Argument *Other : It->second)
+            if (Other != A)
+              return {nullptr, nullptr};
+        return {A, Var->getType()};
+      };
+      const auto [Ptr, PtrTy] = ArgOf(D.Path);
+      const auto [Root, RootTy] = ArgOf(D.Owner);
+      if (!Ptr || !Root)
+        return;
+      const auto K = rootOfPointerType(RootTy);
+      if (!K)
+        return;
+      ParamBytes[Ptr] = {Root, *K};
+    }
+    Valid = true;
+  }
+};
+
+/// The resolved spec of the module being instrumented. The function pass
+/// runs one function at a time, so this is kept per thread (ThinLTO backends
+/// run modules on several threads) and redone when the module changes.
+static const LoObjModel &loObjModel(const Module &M) {
+  static thread_local std::unique_ptr<LoObjModel> Cache;
+  if (!Cache || Cache->For != &M || Cache->ForId != M.getModuleIdentifier()) {
+    Cache = std::make_unique<LoObjModel>();
+    Cache->resolve(M);
+  }
+  return *Cache;
+}
+
+/// An access guarded by a root object's lock: the root and its type.
+struct LoObjRoot {
+  Value *Root;
+  unsigned Type;
+};
+
+/// Which accesses of one function a spec lock guards. Pointer types come
+/// from the debug records of the values (a variable of type MemPage * bound
+/// to a value says the value points to a MemPage) and from loads of pointer
+/// members of objects whose type is known; nothing is guessed.
+class LoObjClassifier {
+  const LoObjModel &Model;
+  const DataLayout &DL;
+  /// Per value: a root type, -1 for none, -2 while being computed (a cycle
+  /// through phis reads as "no information").
+  DenseMap<const Value *, int> Memo;
+  DenseMap<const Value *, int> MemoBase; // typeOfBase's answers for merges
+
+public:
+  /// A pointer as base + constant byte offset + variable indices (their
+  /// strides in bytes).
+  struct Decomposed {
+    Value *Base;
+    int64_t Off = 0;
+    SmallVector<int64_t, 2> Strides;
+    bool var() const { return !Strides.empty(); }
+  };
+  Decomposed decompose(Value *P) const {
+    Decomposed D;
+    while (auto *GEP = dyn_cast<GEPOperator>(P)) {
+      MapVector<Value *, APInt> VarOffs;
+      APInt Const(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+      if (!GEP->collectOffset(DL, Const.getBitWidth(), VarOffs, Const))
+        break;
+      D.Off += Const.getSExtValue();
+      for (const auto &VO : VarOffs)
+        D.Strides.push_back(VO.second.getSExtValue());
+      P = GEP->getPointerOperand();
+    }
+    D.Base = P;
+    return D;
+  }
+
+  /// The member of root type \p K that an access of \p Size bytes at \p D
+  /// touches is within the object: a constant offset inside [0, sizeof), or
+  /// one variable index into an array member whose element size is its
+  /// stride. Returns the byte range the access may touch, or nothing.
+  std::optional<std::pair<uint64_t, uint64_t>>
+  inBounds(unsigned K, const Decomposed &D, uint64_t Size) const {
+    const auto &R = Model.Roots[K];
+    if (D.Off < 0)
+      return std::nullopt;
+    const uint64_t Off = D.Off;
+    if (!D.var())
+      return Off + Size <= R.Size ? std::optional(std::pair(Off, Off + Size))
+                                  : std::nullopt;
+    if (D.Strides.size() != 1)
+      return std::nullopt;
+    bool ViaArray = false;
+    uint64_t ElemSize = 0;
+    diMemberAt(R.CT, Off, ViaArray, ElemSize);
+    if (!ViaArray || int64_t(ElemSize) != D.Strides.front())
+      return std::nullopt;
+    // Somewhere in the array member that holds Off: its top-level range.
+    for (const DINode *N : R.CT->getElements())
+      if (const auto *M = dyn_cast<DIDerivedType>(N);
+          M && M->getTag() == dwarf::DW_TAG_member && !M->isStaticMember()) {
+        const uint64_t MO = M->getOffsetInBits() / 8;
+        const uint64_t ME = MO + M->getSizeInBits() / 8;
+        if (Off >= MO && Off < ME)
+          return std::pair(MO, ME);
+      }
+    return std::nullopt;
+  }
+
+private:
+  /// The root the debug records of \p V bind it to. \p Vetoed is set when a
+  /// record binds it to another root, or to a pointer to another struct or a
+  /// union: on some path it points there, and no rule may type it.
+  std::optional<unsigned> fromDebugRecords(Value *V, bool &Vetoed) const {
+    SmallVector<DbgValueInst *, 2> DVIs;
+    SmallVector<DbgVariableRecord *, 2> DVRs;
+    findDbgValues(DVIs, V, &DVRs);
+    std::optional<unsigned> Out;
+    bool Conflict = false;
+    auto Consider = [&](const DILocalVariable *Var, const DIExpression *Expr,
+                        bool ArgList) {
+      if (ArgList || !Var || !Expr || Expr->getNumElements())
+        return;
+      if (const auto K = Model.rootOfPointerType(Var->getType())) {
+        if (Out && *Out != *K)
+          Conflict = true;
+        Out = K;
+      } else if (isDIPointerToAggregate(Var->getType())) {
+        // The value is also said to point to another struct or a union: on
+        // some path it does, and a root's test would read its owner there.
+        Conflict = true;
+      }
+    };
+    for (const DbgValueInst *D : DVIs)
+      Consider(D->getVariable(), D->getExpression(), D->hasArgList());
+    for (DbgVariableRecord *D : DVRs)
+      if (D->isDbgValue())
+        Consider(D->getVariable(), D->getExpression(), D->hasArgList());
+    Vetoed = Conflict;
+    return Conflict ? std::nullopt : Out;
+  }
+
+public:
+  LoObjClassifier(const LoObjModel &Model, const DataLayout &DL)
+      : Model(Model), DL(DL) {}
+
+  /// The root type the pointer \p V points to, if the debug records or the
+  /// member it was loaded from say so and nothing says otherwise. Merges are
+  /// typeOfBase's: \p V is not a phi or a select.
+  std::optional<unsigned> typeOf(Value *V) {
+    if (!V->getType()->isPointerTy())
+      return std::nullopt;
+    const auto It = Memo.find(V);
+    if (It != Memo.end())
+      return It->second >= 0 ? std::optional<unsigned>(It->second)
+                             : std::nullopt;
+    Memo[V] = -2;
+    SmallVector<unsigned, 2> Found;
+    // Debug records bind variables to arguments and instructions; a constant
+    // (a global) has none of its own. A veto holds against the member rule
+    // too: the value loaded from a K * member is also used as another struct.
+    bool Vetoed = false;
+    if (isa<Argument>(V) || isa<Instruction>(V))
+      if (const auto K = fromDebugRecords(V, Vetoed))
+        Found.push_back(*K);
+    if (Vetoed) {
+      Memo[V] = -1;
+      return std::nullopt;
+    }
+    if (auto *L = dyn_cast<LoadInst>(V); L && L->isSimple()) {
+      const Decomposed D = decompose(L->getPointerOperand());
+      if (const auto BK = typeOfBase(D.Base); BK && inBounds(*BK, D, 8)) {
+        bool ViaArray = false;
+        uint64_t ElemSize = 0;
+        const DIType *T =
+            diMemberAt(Model.Roots[*BK].CT, uint64_t(D.Off), ViaArray, ElemSize);
+        if (T)
+          if (const auto K = Model.rootOfPointerType(T))
+            Found.push_back(*K);
+      }
+    }
+    int Out = -1;
+    if (!Found.empty() && llvm::all_equal(Found))
+      Out = Found.front();
+    Memo[V] = Out;
+    return Out >= 0 ? std::optional<unsigned>(Out) : std::nullopt;
+  }
+
+  /// The root type of a value accesses are built on. As typeOf, except that a
+  /// phi or a select is typed only by the merge rule: every incoming value is
+  /// typed K (null, undef and poison carry no object and are skipped), and
+  /// the merge's own records may only agree. A record says what a value is
+  /// where the record sits; a merge has a different value on each path, so
+  /// its record alone does not type it (audit A39, finding 1).
+  std::optional<unsigned> typeOfBase(Value *B) {
+    if (!B || !B->getType()->isPointerTy())
+      return std::nullopt;
+    if (!isa<PHINode>(B) && !isa<SelectInst>(B))
+      return typeOf(B);
+    const auto It = MemoBase.find(B);
+    if (It != MemoBase.end())
+      return It->second >= 0 ? std::optional<unsigned>(It->second)
+                             : std::nullopt;
+    MemoBase[B] = -2; // a cycle back to here gives no information
+    SmallVector<Value *, 4> Ins;
+    if (auto *Phi = dyn_cast<PHINode>(B))
+      Ins.append(Phi->incoming_values().begin(), Phi->incoming_values().end());
+    else
+      Ins = {cast<SelectInst>(B)->getTrueValue(),
+             cast<SelectInst>(B)->getFalseValue()};
+    std::optional<unsigned> Common;
+    bool All = true;
+    for (Value *In : Ins) {
+      if (In == B || isa<ConstantPointerNull>(In) || isa<UndefValue>(In))
+        continue;
+      const auto K = typeOfBase(In);
+      if (!K || (Common && *Common != *K)) {
+        All = false;
+        break;
+      }
+      Common = K;
+    }
+    int Out = -1;
+    if (All && Common) {
+      // The merge's own records: absent, or the same root.
+      bool Vetoed = false;
+      const auto R = fromDebugRecords(B, Vetoed);
+      if (!Vetoed && (!R || *R == *Common))
+        Out = int(*Common);
+    }
+    MemoBase[B] = Out;
+    return Out >= 0 ? std::optional<unsigned>(Out) : std::nullopt;
+  }
+
+  /// The root whose lock guards the plain access \p I, if any: an access
+  /// into an object of a root type (outside its excluded members), or into
+  /// the bytes a root's `bytes` member points to.
+  std::optional<LoObjRoot> classify(Instruction *I) {
+    Value *P = getLoadStorePointerOperand(I);
+    // The base the address is built on, if its own type is known
+    // (typeOfBase): a phi or a select whose incoming values are all of one
+    // root type, null aside (GVN's PRE leaves one in a loop that reloads
+    // pCur->pPage), is an object of that type at run time, and the test
+    // reads its owner from that value. getUnderlyingObjects walks through it
+    // to the loads and finds two.
+    Value *O = nullptr;
+    std::optional<unsigned> OK;
+    if (Value *B = decompose(P).Base; B && (OK = typeOfBase(B))) {
+      O = B;
+    } else {
+      SmallVector<const Value *, 4> Objs;
+      getUnderlyingObjects(P, Objs, /*LI=*/nullptr, /*MaxLookup=*/12);
+      if (Objs.size() != 1)
+        return std::nullopt;
+      O = const_cast<Value *>(Objs.front());
+      OK = typeOfBase(O);
+    }
+    if (const auto K = OK) {
+      const auto &R = Model.Roots[*K];
+      // Within the object (a pointer reaching the root through a phi of
+      // offsets cannot be bounded, so it is not guarded).
+      const Decomposed D = decompose(P);
+      const uint64_t Size =
+          DL.getTypeStoreSize(getLoadStoreType(I)).getFixedValue();
+      if (D.Base != O)
+        return std::nullopt;
+      const auto Range = inBounds(*K, D, Size);
+      if (!Range)
+        return std::nullopt;
+      auto Overlaps = [&Range](uint64_t B, uint64_t E) {
+        return Range->first < E && Range->second > B;
+      };
+      for (const auto &[B, E] : R.Excluded)
+        if (Overlaps(B, E))
+          return std::nullopt;
+      // A store to the owner field or to the lock field keeps its check:
+      // the test's answer is about the old value.
+      if (isa<StoreInst>(I) &&
+          ((!R.OwnerIsSelf && Overlaps(R.OwnerOffset, R.OwnerOffset + 8)) ||
+           (R.Name == Model.LockTypeName &&
+            Overlaps(Model.LockOffset, Model.LockOffset + 8))))
+        return std::nullopt;
+      return LoObjRoot{O, *K};
+    }
+    if (auto *L = dyn_cast<LoadInst>(O); L && L->isSimple()) {
+      const Decomposed D = decompose(L->getPointerOperand());
+      if (!D.var() && D.Off >= 0)
+        if (const auto K = typeOfBase(D.Base))
+          if (Model.Roots[*K].BytesFields.contains(uint64_t(D.Off)))
+            return LoObjRoot{D.Base, *K};
+    }
+    // The bytes a param directive's pointer parameter points to: guarded by
+    // the root parameter's owner.
+    if (const auto *A = dyn_cast<Argument>(O))
+      if (const auto It = Model.ParamBytes.find(A);
+          It != Model.ParamBytes.end())
+        return LoObjRoot{It->second.first, It->second.second};
+    return std::nullopt;
+  }
+};
+
+} // namespace
+
+namespace {
+// -tsan-inline-hot-list, read once per process: "line:column" to the path
+// suffixes listed with it. A location matches if its line and column are
+// listed with a suffix of its path (directory and file, dots removed) that
+// starts at a '/'. A location with line 0 never matches.
+struct HotList {
+  StringMap<SmallVector<std::string, 1>> ByLineCol;
+  bool contains(const DILocation *DL) const {
+    if (!DL || !DL->getLine())
+      return false;
+    auto It = ByLineCol.find(
+        (Twine(DL->getLine()) + ":" + Twine(DL->getColumn())).str());
+    if (It == ByLineCol.end())
+      return false;
+    SmallString<256> Full(DL->getFilename());
+    if (!sys::path::is_absolute(Full)) {
+      Full = DL->getDirectory();
+      sys::path::append(Full, DL->getFilename());
+    }
+    sys::path::remove_dots(Full, /*remove_dot_dot=*/true);
+    const StringRef P = Full;
+    for (const std::string &S : It->second)
+      if (P.ends_with(S) &&
+          (P.size() == S.size() || P[P.size() - S.size() - 1] == '/'))
+        return true;
+    return false;
+  }
+};
+} // namespace
+
+static const HotList *getHotList() {
+  if (ClInlineHotList.empty())
+    return nullptr;
+  static std::optional<HotList> L;
+  if (!L) {
+    L.emplace();
+    auto Buf = MemoryBuffer::getFile(ClInlineHotList);
+    if (!Buf)
+      report_fatal_error(Twine("-tsan-inline-hot-list: cannot read ") +
+                             ClInlineHotList,
+                         /*gen_crash_diag=*/false);
+    SmallVector<StringRef> Lines;
+    (*Buf)->getBuffer().split(Lines, '\n', -1, /*KeepEmpty=*/false);
+    for (StringRef Line : Lines) {
+      Line = Line.trim();
+      if (Line.empty() || Line.starts_with("#"))
+        continue;
+      auto [Rest, Col] = Line.rsplit(':');
+      auto [Path, Ln] = Rest.rsplit(':');
+      unsigned LnN, ColN;
+      if (Path.empty() || Ln.getAsInteger(10, LnN) ||
+          Col.getAsInteger(10, ColN) || !LnN)
+        report_fatal_error(Twine("-tsan-inline-hot-list: bad line: ") + Line,
+                           /*gen_crash_diag=*/false);
+      L->ByLineCol[(Twine(LnN) + ":" + Twine(ColN)).str()].push_back(
+          Path.str());
+    }
+  }
+  return &*L;
+}
 
 namespace {
 
@@ -888,6 +2053,12 @@ private:
 
   /// Accesses that some removed access relies on as its cover.
   SmallPtrSet<const Instruction *, 16> DECoverUsed;
+  /// Covers whose covered checks removal mode deleted: if a write, its check
+  /// keeps its record when it reports (audit A38, F1).
+  SmallPtrSet<const Instruction *, 16> DEKeepCover;
+  /// -tsan-de-no-assumed-finite, post-dominance: the current function's loop
+  /// counts computed without assumed finiteness.
+  DenseMap<const Loop *, std::pair<bool, bool>> NoAssumedFiniteCounts;
 
   /// Post-dominance only: true if \p Cover, at its first execution after
   /// \p Removed, accesses the address \p Removed accessed.
@@ -996,6 +2167,23 @@ private:
   SmallVector<Batch, 8> Batches;
   DenseMap<const Instruction *, unsigned> BatchOf;
   FunctionCallee TsanCheckBatch[kMaxBatch + 1];
+  /// -tsan-lo-obj-spec, the current function: the run-time lock tests, each
+  /// placed in front of the first access it serves, and the test that serves
+  /// each guarded access.
+  struct LoObjGuard {
+    Instruction *At;
+    Value *Root;
+    unsigned Type;
+    Value *Elide = nullptr; // "the owner's lock is held", once emitted
+  };
+  SmallVector<LoObjGuard, 8> LoObjGuards;
+  DenseMap<const Instruction *, unsigned> LoObjGuardOf;
+  FunctionCallee TsanLoObjHeld;
+  FunctionCallee TsanLoObjHeldOrPrivate;
+  void planLoObj(Function &F, ArrayRef<InstructionInfo> Accesses,
+                 const TargetLibraryInfo &TLI, DominatorTree *DT,
+                 LoopInfo *LI, ScalarEvolution *SE);
+  void emitLoObjGuards(Function &F, ArrayRef<InstructionInfo> Accesses);
   void planBatches(Function &F, ArrayRef<InstructionInfo> AllInstr,
                    const DataLayout &DL);
   void emitBatch(const Batch &B, const DataLayout &DL);
@@ -1022,11 +2210,20 @@ private:
   FunctionCallee TsanReadMiss2[kNumberOfAccessSizes - 1];
   FunctionCallee TsanWriteMiss2[kNumberOfAccessSizes - 1];
   GlobalVariable *TsanThreadPlaceholder = nullptr;
+  /// -tsan-inline-thr-cse: the function's ThreadState, a stack slot until
+  /// finishThrCache promotes it.
+  AllocaInst *ThrCache = nullptr;
+  Value *emitThrLoad(IRBuilder<> &IRB, bool Volatile);
+  Value *loadThr(IRBuilder<> &IRB, bool Volatile);
+  void finishThrCache(Function &F);
   bool InlineHitTestTarget = false;
   // -tsan-inline-func-entry-exit on a target whose runtime layout the inline
   // form hard-codes.
   bool InlineFuncEntryExitTarget = false;
   void inlineFuncEntryExit(CallInst *Call, Value *PC);
+  void feSinkCensus(Function &F, ArrayRef<WeakTrackingVH> Accesses,
+                    ArrayRef<bool> InEntryBlock);
+  int sinkFuncEntryExit(Function &F, bool InlineHere);
   // With -tsan-inline-hit-test-max-loop, the accesses of the current function
   // that get the inline test; the others keep their call.
   SmallPtrSet<const Instruction *, 16> InlineHitTestSites;
@@ -1041,6 +2238,9 @@ private:
   DenseMap<std::pair<Instruction *, Value *>, Value *> VerifiedHoistedShadow;
   DenseMap<std::tuple<Instruction *, Value *, unsigned>, Value *>
       VerifiedHoistedBits;
+  // -tsan-inline-hit-test-skip-single-unsound-control: the single-mode flag
+  // read at the current function's entry.
+  Value *SingleAtEntry = nullptr;
   FunctionCallee TsanUnalignedRead[kNumberOfAccessSizes];
   FunctionCallee TsanUnalignedWrite[kNumberOfAccessSizes];
   FunctionCallee TsanVolatileRead[kNumberOfAccessSizes];
@@ -1059,7 +2259,11 @@ private:
   FunctionCallee TsanVptrUpdate;
   FunctionCallee TsanVptrLoad;
   FunctionCallee MemmoveFn, MemcpyFn, MemsetFn;
+  FunctionCallee MemmoveNoSrcFn, MemcpyNoSrcFn;
   FunctionCallee TsanReadRangeAll, TsanWriteRangeAll;
+  // -tsan-de-merge's checks, by log2 of the run's size (1-3).
+  FunctionCallee TsanReadMerged[kNumberOfAccessSizes];
+  FunctionCallee TsanWriteMerged[kNumberOfAccessSizes];
 
   // Instrinsics for disabling/enabling instrumentation
   // for specific code section
@@ -1072,6 +2276,15 @@ void insertModuleCtor(Module &M) {
       /*InitArgs=*/{},
       // This callback is invoked when the functions are created the first
       // time. Hook them into the global ctors list in that case:
+      [&](Function *Ctor, FunctionCallee) { appendToGlobalCtors(M, Ctor, 0); });
+}
+
+/// G-EA: tell the runtime, before any thread starts, that private answers may
+/// be given, so that every free from then on is fenced against them.
+void insertLoObjPrivateCtor(Module &M) {
+  getOrCreateSanitizerCtorAndInitFunctions(
+      M, kTsanLoObjPrivateCtorName, kTsanLoObjPrivateEnableName,
+      /*InitArgTypes=*/{}, /*InitArgs=*/{},
       [&](Function *Ctor, FunctionCallee) { appendToGlobalCtors(M, Ctor, 0); });
 }
 }  // namespace
@@ -1216,7 +2429,7 @@ PreservedAnalyses ThreadSanitizerPass::run(Function &F,
     LOI = MAMProxy.getCachedResult<LockOwnership>(*F.getParent());
   const SyncFreeInfo *SFI = nullptr;
   if (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
-      ClUseDominanceAnalysisPostDom)
+      ClUseDominanceAnalysisPostDom || !ClLoObjSpec.empty())
     SFI = MAMProxy.getCachedResult<SyncFreeAnalysis>(*F.getParent());
 
   DominatorTree *DT = nullptr;
@@ -1236,6 +2449,9 @@ PreservedAnalyses ThreadSanitizerPass::run(Function &F,
     // spin forever; a computable backedge-taken count settles it.
     SE = &FAM.getResult<ScalarEvolutionAnalysis>(F);
   }
+  // LO-OBJ-G places its tests by dominance.
+  if (!ClLoObjSpec.empty() && !DT)
+    DT = &FAM.getResult<DominatorTreeAnalysis>(F);
   // The loop guard needs the loops and the addresses' evolution on its own.
   if (ClLoopGuard && !LI) {
     LI = &FAM.getResult<LoopAnalysis>(F);
@@ -1259,6 +2475,10 @@ SyncFreeInfo SyncFreeAnalysis::run(Module &M, ModuleAnalysisManager &MAM) {
       M, MAM.getResult<CallGraphAnalysis>(M),
       MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager());
 }
+
+static bool versionLoObjFunctions(Module &M, ModuleAnalysisManager &MAM);
+static bool insertLoObjLatches(Module &M);
+static bool prepareLoObjParamRoots(Module &M);
 
 PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
                                                  ModuleAnalysisManager &MAM) {
@@ -1300,6 +2520,18 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
   }
   ////
 
+  // LO-OBJ-G's latches, before the plain copies are made, so that both copies
+  // have them.
+  if (!ClLoObjSpec.empty() && insertLoObjLatches(M))
+    MAM.invalidate(M, PreservedAnalyses::none());
+  // LO-OBJ-G's plain copies, before any analysis sees the functions, so that
+  // both copies are analysed and instrumented as any code is.
+  if (!ClLoObjSpec.empty() && ClLoObjVersion && !loObjPrivateMode() &&
+      versionLoObjFunctions(M, MAM))
+    MAM.invalidate(M, PreservedAnalyses::none());
+  if (!ClLoObjSpec.empty() && prepareLoObjParamRoots(M))
+    MAM.invalidate(M, PreservedAnalyses::none());
+
   LLVM_DEBUG({
     dbgs() << "-- Module " << M.getName() << ": ";
     if (ClUseEscapeAnalysis)
@@ -1321,7 +2553,7 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
   });
 
   if (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
-      ClUseDominanceAnalysisPostDom) {
+      ClUseDominanceAnalysisPostDom || !ClLoObjSpec.empty()) {
     MAM.getResult<SyncFreeAnalysis>(M);
   }
 
@@ -1339,6 +2571,8 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
     MAM.getResult<SingleThreaded>(M);
 
   insertModuleCtor(M);
+  if (loObjPrivateMode())
+    insertLoObjPrivateCtor(M);
 
   // Declare an external global variable InterceptorEnabled in the module
   // Thread-local: the runtime defines it as THREADLOCAL, and a process-wide
@@ -1540,6 +2774,23 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
       TsanCheckBatch[K] = FC;
     }
   }
+  if (!ClLoObjSpec.empty()) {
+    // Reads the thread's runtime state and the owner's lock field, and
+    // updates the thread's cached owner: no memory attribute.
+    AttributeList HoldsAttr = Attr.addFnAttribute(Ctx, Attribute::WillReturn);
+    TsanLoObjHeld = M.getOrInsertFunction("__tsan_lo_obj_held", HoldsAttr,
+                                          IRB.getInt32Ty(), IRB.getPtrTy(),
+                                          IRB.getInt64Ty(), IRB.getInt32Ty());
+    // G-EA: held, or private (the lock pointer is null, the private
+    // directives' conditions hold, and owner and root come from the calling
+    // thread). Declared only with a private directive, so that a spec
+    // without one is compiled as before.
+    if (loObjPrivateMode())
+      TsanLoObjHeldOrPrivate = M.getOrInsertFunction(
+          "__tsan_lo_obj_held_or_private", HoldsAttr, IRB.getInt32Ty(),
+          IRB.getPtrTy(), IRB.getInt64Ty(), IRB.getInt32Ty(), IRB.getPtrTy(),
+          IRB.getInt64Ty(), IRB.getPtrTy(), IRB.getInt64Ty());
+  }
   TsanAtomicThreadFence = M.getOrInsertFunction(
       "__tsan_atomic_thread_fence",
       TLI.getAttrList(&Ctx, {0}, /*Signed=*/true, /*Ret=*/false, Attr),
@@ -1556,6 +2807,16 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
   MemcpyFn =
       M.getOrInsertFunction("__tsan_memcpy", Attr, IRB.getPtrTy(),
                             IRB.getPtrTy(), IRB.getPtrTy(), IntptrTy);
+  // Declared only under the flag, so that without it every module stays as it
+  // was.
+  if (ClMemIntrinOneSide) {
+    MemmoveNoSrcFn =
+        M.getOrInsertFunction("__tsan_memmove_nosrc", Attr, IRB.getPtrTy(),
+                              IRB.getPtrTy(), IRB.getPtrTy(), IntptrTy);
+    MemcpyNoSrcFn =
+        M.getOrInsertFunction("__tsan_memcpy_nosrc", Attr, IRB.getPtrTy(),
+                              IRB.getPtrTy(), IRB.getPtrTy(), IntptrTy);
+  }
   // Declared only when they can be used, so that without the flag, or
   // without dominance-based elimination, every module stays as it was.
   if (ClDELoopRanges &&
@@ -1567,6 +2828,22 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
     TsanWriteRangeAll = M.getOrInsertFunction("__tsan_write_range_all", Attr,
                                               IRB.getVoidTy(), IRB.getPtrTy(),
                                               IntptrTy);
+  }
+  // A merged check keeps its record when it reports a race, as the separate
+  // checks it replaces would (audit A26, H2): its own entries, declared only
+  // when merging can happen.
+  if (ClDEMerge &&
+      (ClUseDominanceAnalysis || ClUseDominanceAnalysisDom ||
+       ClUseDominanceAnalysisPostDom)) {
+    for (size_t i = 1; i <= 3; ++i) {
+      const std::string ByteSizeStr = utostr(1U << i);
+      TsanReadMerged[i] = M.getOrInsertFunction(
+          "__tsan_read" + ByteSizeStr + "_merged", Attr, IRB.getVoidTy(),
+          IRB.getPtrTy());
+      TsanWriteMerged[i] = M.getOrInsertFunction(
+          "__tsan_write" + ByteSizeStr + "_merged", Attr, IRB.getVoidTy(),
+          IRB.getPtrTy());
+    }
   }
   MemsetFn = M.getOrInsertFunction(
       "__tsan_memset",
@@ -1999,8 +3276,17 @@ void ThreadSanitizer::chooseInstructionsToInstrument(
     // findAllocaForValue, which also resolves an address built through phis
     // and selects to its single alloca; this baseline predates that commit,
     // so the form is taken from there.
+    // A function with LO-OBJ-G copies has each alloca's uses once per copy
+    // (the copies share the entry block's allocas); the limit on the uses
+    // explored scales with them, so that the answer is at least as precise as
+    // the one-copy answer (running out of uses still answers "captured").
     const AllocaInst *AI = findAllocaForValue(Addr);
-    if (AI && ClOmitNonCaptured && !PointerMayBeCaptured(AI, true, true)) {
+    if (AI && ClOmitNonCaptured &&
+        !PointerMayBeCaptured(
+            AI, true, true,
+            AI->getFunction()->getFnAttributeAsParsedInteger(
+                "tsan-lo-obj-copies", 1) *
+                getDefaultMaxUsesToExploreForCaptureTracking())) {
       LLVM_DEBUG(dbgs() << "PointerMayBeCaptured -- Instruction omitted\n");
       NumOmittedNonCaptured++;
       continue;
@@ -2231,6 +3517,22 @@ bool ThreadSanitizer::locationCovers(Instruction *DomInst,
   const Value *CurrBase = CurrLoc.Ptr->stripAndAccumulateConstantOffsets(
       DL, CurrOff, /*AllowNonInbounds=*/true);
   return DomBase == CurrBase && DomOff == CurrOff;
+}
+
+static bool isTsanAtomic(const Instruction *I);
+
+// A range defers a loop's checks to its exit, and a merged check runs its
+// group's checks at the leader. Every runtime entry delivers pending signals,
+// and a delivery acquires the handler's sync object. -tsan-de-relaxed-atomic-
+// nosync and -tsan-de-fence-nosync let dominance cross a relaxed atomic or a
+// fence on that account (shape 41); ranges and merges do not (audit A38, F8).
+// A ranged loop holds no call at all. A merge window may still hold a call
+// that returns and does not synchronize, and an intercepted one delivers
+// signals too: that loses nothing, as the merged check ran with the smaller
+// clock and its record keeps that epoch, but it may report a race that stock's
+// later member check would find ordered (shape 41; audit A38b, N3).
+static bool entersRuntime(const Instruction *I) {
+  return isTsanAtomic(I) || isa<FenceInst>(I);
 }
 
 /// A value the removed access used is redefined before the cover runs only if
@@ -2690,7 +3992,7 @@ void ThreadSanitizer::mergeAdjacentAccesses(
           }
         }
       }
-      if (classifySyncEffect(I, TLI, SFI) != SYNC_NONE ||
+      if (classifySyncEffect(I, TLI, SFI) != SYNC_NONE || entersRuntime(I) ||
           !isGuaranteedToTransferExecutionToSuccessor(I))
         break;
     }
@@ -2744,14 +4046,50 @@ void ThreadSanitizer::mergeAdjacentAccesses(
   AllInstr.swap(Kept);
 }
 
+/// -tsan-de-no-assumed-finite: for each loop of \p F, whether scalar evolution
+/// computes its symbolic maximum and its exact backedge-taken count without
+/// the finiteness it may assume under mustprogress, where a plain store is no
+/// side effect (audit A38, F2). The function's mustprogress attribute and every
+/// loop's metadata are dropped for a fresh scalar evolution to answer, and put
+/// back.
+static DenseMap<const Loop *, std::pair<bool, bool>>
+countsWithoutAssumedFiniteness(Function &F, const TargetLibraryInfo &TLI,
+                               DominatorTree &DT, LoopInfo &LI) {
+  const bool HadAttr = F.hasFnAttribute(Attribute::MustProgress);
+  if (HadAttr)
+    F.removeFnAttr(Attribute::MustProgress);
+  SmallVector<std::pair<Instruction *, MDNode *>, 8> LoopIDs;
+  for (BasicBlock &BB : F)
+    if (Instruction *Term = BB.getTerminator())
+      if (MDNode *MD = Term->getMetadata(LLVMContext::MD_loop)) {
+        LoopIDs.push_back({Term, MD});
+        Term->setMetadata(LLVMContext::MD_loop, nullptr);
+      }
+  DenseMap<const Loop *, std::pair<bool, bool>> Counts;
+  {
+    AssumptionCache AC(F);
+    ScalarEvolution SE2(F, const_cast<TargetLibraryInfo &>(TLI), AC, DT, LI);
+    for (Loop *L : LI.getLoopsInPreorder())
+      Counts[L] = {
+          !isa<SCEVCouldNotCompute>(SE2.getSymbolicMaxBackedgeTakenCount(L)),
+          !isa<SCEVCouldNotCompute>(SE2.getBackedgeTakenCount(L))};
+  }
+  for (const auto &[Term, MD] : LoopIDs)
+    Term->setMetadata(LLVMContext::MD_loop, MD);
+  if (HadAttr)
+    F.addFnAttr(Attribute::MustProgress);
+  return Counts;
+}
+
 /// A loop's accesses to one array, each at a fixed offset in a stream that
 /// advances by a constant step, can be checked after the loop in one call:
 /// every byte the loop touched, at the epoch it touched it. That holds when
-///   - the loop is innermost, counted (its backedge-taken count is computable,
-///     so the exit is reached), has a preheader, leaves only by branches, and
-///     contains no call but intrinsics that touch no memory and nothing that
-///     synchronizes -- one epoch, one clock, from the first iteration to the
-///     exit edge;
+///   - the loop is innermost, counted (some exit's count is computable; under
+///     mustprogress that count may assume the loop finite, which
+///     -tsan-de-no-assumed-finite refuses), has a preheader, leaves only by
+///     branches, and contains no call but intrinsics that touch no memory,
+///     nothing that synchronizes and no atomic or fence (each a runtime entry)
+///     -- one epoch, one clock, from the first iteration to the exit edge;
 ///   - each access of the stream is plain (as for merging), survives
 ///     elimination, is not a cover some removed access relies on, and runs in
 ///     every iteration, including the one that leaves: its block dominates the
@@ -2794,15 +4132,25 @@ bool ThreadSanitizer::rangeCheckLoops(SmallVectorImpl<InstructionInfo> &AllInstr
 
   // Is L a loop whose body runs in one epoch and certainly ends?
   DenseMap<const Loop *, bool> Eligible;
+  std::optional<DenseMap<const Loop *, std::pair<bool, bool>>> NoAssumed;
   auto eligible = [&](Loop *L) {
     auto [It, Inserted] = Eligible.try_emplace(L, false);
     if (!Inserted)
       return It->second;
     // Some exit whose count scalar evolution can compute bounds the loop, so
-    // the exit is reached; the exact count may depend on the data.
+    // the exit is reached; the exact count may depend on the data. Under
+    // mustprogress the count may rest on the loop being assumed finite
+    // (audit A38, F2); -tsan-de-no-assumed-finite refuses such a count.
     if (!L->isInnermost() || !L->getLoopPreheader() || !L->getLoopLatch() ||
         isa<SCEVCouldNotCompute>(SE.getSymbolicMaxBackedgeTakenCount(L)))
       return false;
+    if (ClDENoAssumedFinite) {
+      if (!NoAssumed)
+        NoAssumed = countsWithoutAssumedFiniteness(
+            *L->getHeader()->getParent(), TLI, DT, LI);
+      if (!NoAssumed->lookup(L).first)
+        return false;
+    }
     SmallVector<BasicBlock *, 4> Exiting;
     L->getExitingBlocks(Exiting);
     for (BasicBlock *E : Exiting)
@@ -2816,7 +4164,7 @@ bool ThreadSanitizer::rangeCheckLoops(SmallVectorImpl<InstructionInfo> &AllInstr
           if (!II || isa<MemIntrinsic>(II) || !II->doesNotAccessMemory())
             return false;
         }
-        if (classifySyncEffect(&I, TLI, SFI) != SYNC_NONE)
+        if (classifySyncEffect(&I, TLI, SFI) != SYNC_NONE || entersRuntime(&I))
           return false;
       }
     Eligible[L] = true;
@@ -2958,6 +4306,9 @@ bool ThreadSanitizer::rangeCheckLoops(SmallVectorImpl<InstructionInfo> &AllInstr
     Value *Last = const_cast<Value *>(getLoadStorePointerOperand(LoInst));
     for (BasicBlock *X : ExitBlocks) {
       InstrumentationIRBuilder IRB(&*X->getFirstInsertionPt());
+      // Report at the stream's lowest-offset access, not at whatever the exit
+      // block starts with (audit A38, F4).
+      IRB.SetCurrentDebugLocation(LoInst->getDebugLoc());
       Value *Lo, *Hi;
       if (P.S->Step > 0) {
         Lo = P.Start;
@@ -3062,8 +4413,9 @@ unsigned ThreadSanitizer::classifySyncEffect(const Instruction *Inst,
   // recorded, and perform the operation; nothing else. This rests on the
   // runtime's default force_seq_cst_atomics=0, which the pass cannot see. The
   // entry runs pending signal handlers, as every intercepted call does: the
-  // delivery's acquire and a handler that synchronizes or does not return are
-  // outside the model (shape 41), which is what lets post-dominance cross it.
+  // delivery's acquire and a handler that synchronizes or does not return to
+  // the interrupted code are outside the model (shape 41), which is what lets
+  // post-dominance cross it. Ranges and merges do not (entersRuntime).
   if (ClDERelaxedAtomicNoSync && isTsanAtomic(Inst) &&
       isRelaxedAtomicTheRuntimeSees(Inst))
     return SYNC_NONE;
@@ -3135,9 +4487,16 @@ unsigned ThreadSanitizer::classifySyncEffect(const Instruction *Inst,
   // callee, the premise may be replaced too, so the attributes are not
   // trusted and the callee is judged by its summary (shape 44).
   const bool AttrsTrusted = !(SFI && SFI->mayReachReplaceableBody(Callee));
+  // A plain call that may unwind leaves the function without reaching the
+  // covering access just as a call that never returns does: the unwind is not
+  // an edge of the CFG post-dominance was computed on. (An invoke's unwind
+  // edge is, so post-dominance already accounts for it.) C code is nounwind
+  // throughout; this is for C++ (MySQL).
+  const bool MayUnwind = isa<CallInst>(CB) && !CB->doesNotThrow();
   const bool MayNotReturn =
-      !(AttrsTrusted && CB->hasFnAttr(Attribute::WillReturn)) &&
-      !(SFI && SFI->isLoopFree(Callee));
+      MayUnwind ||
+      (!(AttrsTrusted && CB->hasFnAttr(Attribute::WillReturn)) &&
+       !(SFI && SFI->isLoopFree(Callee)));
   const unsigned Termination = MayNotReturn ? SYNC_MAY_NOT_RETURN : SYNC_NONE;
 
   // Library and intrinsic calls we recognise: their synchronization behaviour
@@ -3229,7 +4588,8 @@ unsigned ThreadSanitizer::scanPaths(Instruction *FirstInst,
     const auto [It, Inserted] = LoopTerminates.try_emplace(L, false);
     if (Inserted)
       It->second =
-          SE && !isa<SCEVCouldNotCompute>(SE->getBackedgeTakenCount(L));
+          SE && !isa<SCEVCouldNotCompute>(SE->getBackedgeTakenCount(L)) &&
+          (!ClDENoAssumedFinite || NoAssumedFiniteCounts.lookup(L).second);
     if (!It->second)
       Effect |= SYNC_MAY_NOT_RETURN;
   };
@@ -3410,6 +4770,10 @@ void ThreadSanitizer::eliminateInstrByPrePostDominance(
   assert((!IsPostDom || DT) && "post-dominance also needs the dominator tree");
   if (AllInstr.empty())
     return;
+  if (IsPostDom && ClDENoAssumedFinite && LI && DT)
+    NoAssumedFiniteCounts = countsWithoutAssumedFiniteness(
+        *AllInstr.front().Inst->getFunction(), TLI,
+        const_cast<DominatorTree &>(*DT), const_cast<LoopInfo &>(*LI));
   // -tsan-de-verified keeps a covered access's check as the runtime's own
   // hit test, which is stock's check up to its first branch. A cover that
   // runs later cannot be verified at the covered access, which runs first.
@@ -3582,6 +4946,11 @@ void ThreadSanitizer::eliminateInstrByPrePostDominance(
     return;
   }
 
+  // The covered checks go; a cover that reports a race must keep its record,
+  // as they would have been stored after it (audit A38, F1).
+  for (size_t k = 0; k < AllInstr.size(); ++k)
+    if (ToRemove[k])
+      DEKeepCover.insert(AllInstr[CoverRoot[k]].Inst);
   SmallVector<InstructionInfo, 8> NewAllInstr;
   NewAllInstr.reserve(AllInstr.size() - RemovedCount);
   for (size_t k = 0; k < AllInstr.size(); ++k)
@@ -4147,6 +5516,7 @@ bool ThreadSanitizer::sanitizeFunction(
     "%%%%%%%%%%%%%%%%%%%% Func " << F.getName() << "\t%%%%%%%%%%%%%%%%%%%%%%\n"
     "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%\n");
   M = F.getParent();
+  ThrCache = nullptr;
   SFI = SyncFree;
   CurLOI = LOI;
   Func = &F;
@@ -4155,8 +5525,11 @@ bool ThreadSanitizer::sanitizeFunction(
   ReturnsTwiceCache.reset();
   Cycles.reset();
   DECoverUsed.clear();
+  DEKeepCover.clear();
+  NoAssumedFiniteCounts.clear();
   VerifiedHoistedShadow.clear();
   VerifiedHoistedBits.clear();
+  SingleAtEntry = nullptr;
   MTCondLeader.clear();
   ThreadCountGuard = ClTsanUseActiveThreadCountFastPath &&
                      !moduleIgnoresSync(*F.getParent());
@@ -4167,10 +5540,13 @@ bool ThreadSanitizer::sanitizeFunction(
   LoopGuardAllocas.clear();
   Batches.clear();
   BatchOf.clear();
+  LoObjGuards.clear();
+  LoObjGuardOf.clear();
 
   // This is required to prevent instrumenting call to __tsan_init from within
   // the module constructor.
-  if (F.getName() == kTsanModuleCtorName)
+  if (F.getName() == kTsanModuleCtorName ||
+      F.getName() == kTsanLoObjPrivateCtorName)
     return false;
   // Naked functions can not have prologue/epilogue
   // (__tsan_func_entry/__tsan_func_exit) generated, so don't instrument them at
@@ -4310,6 +5686,11 @@ bool ThreadSanitizer::sanitizeFunction(
       ClInstrumentMemoryAccesses &&
       (ClDEVerifiedWide || ClDEVerifiedWideCensus))
     placeWideTests(AllLoadsAndStores, TLI, *LI);
+
+  // After DE, whose removals are final, and on the original CFG.
+  if (!ClLoObjSpec.empty() && ClInstrumentMemoryAccesses && SanitizeFunction &&
+      !ClBatchChecks)
+    planLoObj(F, AllLoadsAndStores, TLI, DT, LI, SE);
 
   //////////////////////////////////////////////////////////////////////////////
   // This is for disabling/enabling TSan instrumentation
@@ -4474,6 +5855,19 @@ bool ThreadSanitizer::sanitizeFunction(
     }
   }
 
+  // Every planning step above ran on the original CFG; the tests split it.
+  emitLoObjGuards(F, AllLoadsAndStores);
+
+  // -tsan-fe-sink-census: the accesses as weak handles, before instrumenting
+  // them splits their blocks.
+  SmallVector<WeakTrackingVH, 16> CensusAccesses;
+  SmallVector<bool, 16> CensusInEntry;
+  if (ClFESinkCensus)
+    for (const auto &II : AllLoadsAndStores) {
+      CensusAccesses.push_back(II.Inst);
+      CensusInEntry.push_back(II.Inst->getParent() == &F.getEntryBlock());
+    }
+
   // Instrument memory accesses only if we want to report bugs in the function.
   if (ClInstrumentMemoryAccesses && SanitizeFunction) {
     // A batch is emitted when its first member comes up, so the accesses go
@@ -4534,6 +5928,10 @@ bool ThreadSanitizer::sanitizeFunction(
     insertEvConfLatch(F);
     Res = true;
   }
+
+  if (ClFESinkCensus && (Res || HasCalls))
+    feSinkCensus(F, CensusAccesses, CensusInEntry);
+
   // Instrument function entry/exit points if there were instrumented accesses.
   const bool SkipEntryExit =
       ClStcSkipFuncEntryExit && ClUseSingleThreadedAnalysis &&
@@ -4541,10 +5939,29 @@ bool ThreadSanitizer::sanitizeFunction(
   if ((Res || HasCalls) && ClInstrumentFuncEntryExit && !SkipEntryExit) {
     // A function larger than -tsan-inline-func-entry-exit-max-insts keeps the
     // calls: there they are a small share of its cost.
-    const bool InlineHere =
+    bool InlineHere =
         InlineFuncEntryExitTarget &&
         (!ClInlineFuncEntryExitMaxInsts ||
          OriginalInsts <= ClInlineFuncEntryExitMaxInsts);
+    // -tsan-inline-hot-list: a function runs often enough to repay its inline
+    // entry and exit if a listed access lies in it, its own or inlined.
+    if (InlineHere && ClInlineHotListScope == HotListScope::All)
+      if (const HotList *HL = getHotList();
+          HL && none_of(instructions(F), [&](const Instruction &I) {
+            return HL->contains(I.getDebugLoc().get());
+          })) {
+        InlineHere = false;
+        NumHotListColdFunctions++;
+      }
+    // -tsan-fe-sink: the entry before the first event point on each path, the
+    // exits only where it happened; -1 keeps the placement below.
+    if (ClFESink && !functionCallsReturnsTwice(F)) {
+      const int Sunk = sinkFuncEntryExit(F, InlineHere);
+      if (Sunk >= 0) {
+        finishThrCache(F);
+        return true;
+      }
+    }
     // Before the entry's place is taken: merging the returns may replace the
     // entry block's own return.
     if (InlineHere && ClInlineFuncExitUnified)
@@ -4597,7 +6014,353 @@ bool ThreadSanitizer::sanitizeFunction(
     }
     Res = true;
   }
+  finishThrCache(F);
   return Res;
+}
+
+/// The ThreadState pointer, placeholder->current (byte 40 of the thread's
+/// __tsan_thread_placeholder).
+Value *ThreadSanitizer::emitThrLoad(IRBuilder<> &IRB, bool Volatile) {
+  Value *TP = IRB.CreateThreadLocalAddress(TsanThreadPlaceholder);
+  LoadInst *L = IRB.CreateAlignedLoad(
+      IRB.getPtrTy(), IRB.CreateConstInBoundsGEP1_64(IRB.getInt8Ty(), TP, 40),
+      Align(8), Volatile, "tsan.thr");
+  L->setMetadata(LLVMContext::MD_nosanitize,
+                 MDNode::get(IRB.getContext(), {}));
+  return L;
+}
+
+/// -tsan-inline-thr-cse: the function's ThreadState from one slot, loaded at
+/// the top of the entry block and reloaded by finishThrCache after each call
+/// that may change it. Only a fiber switch changes placeholder->current
+/// (__tsan_switch_to_fiber, reachable from any call but the instrumentation's
+/// own entries), so the slot holds the value a load at the use would give.
+Value *ThreadSanitizer::loadThr(IRBuilder<> &IRB, bool Volatile) {
+  if (!ClInlineThrCSE)
+    return emitThrLoad(IRB, Volatile);
+  if (!ThrCache) {
+    BasicBlock &EntryBB = IRB.GetInsertBlock()->getParent()->getEntryBlock();
+    BasicBlock::iterator IP = EntryBB.getFirstNonPHIIt();
+    while (isa<AllocaInst>(*IP) || isa<DbgInfoIntrinsic>(*IP))
+      ++IP;
+    IRBuilder<> EB(&*IP);
+    ThrCache = EB.CreateAlloca(IRB.getPtrTy(), nullptr, "tsan.thr.cache");
+    EB.CreateStore(emitThrLoad(EB, /*Volatile=*/false), ThrCache);
+  }
+  LoadInst *L = IRB.CreateLoad(IRB.getPtrTy(), ThrCache, "tsan.thr");
+  L->setMetadata(LLVMContext::MD_nosanitize,
+                 MDNode::get(IRB.getContext(), {}));
+  return L;
+}
+
+void ThreadSanitizer::finishThrCache(Function &F) {
+  if (!ThrCache)
+    return;
+  // The instrumentation's own entries never switch fibers; every other call
+  // may (the fiber API itself is __tsan_switch_to_fiber).
+  auto IsOwnEntry = [](const Function *Callee) {
+    if (!Callee)
+      return false;
+    const StringRef N = Callee->getName();
+    for (const char *P :
+         {"__tsan_read", "__tsan_write", "__tsan_unaligned_read",
+          "__tsan_unaligned_write", "__tsan_func_entry", "__tsan_func_exit",
+          "__tsan_atomic", "__tsan_vptr_", "__tsan_memcpy", "__tsan_memset",
+          "__tsan_memmove", "__tsan_check_batch"})
+      if (N.starts_with(P))
+        return true;
+    return false;
+  };
+  SmallVector<CallBase *, 16> Calls;
+  for (BasicBlock &BB : F)
+    for (Instruction &I : BB)
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (CB->isInlineAsm())
+          continue;
+        const Function *Callee = CB->getCalledFunction();
+        if (Callee && (Callee->isIntrinsic() || IsOwnEntry(Callee)))
+          continue;
+        Calls.push_back(CB);
+      }
+  auto Reload = [&](BasicBlock::iterator IP) {
+    IRBuilder<> B(IP->getParent(), IP);
+    B.CreateStore(emitThrLoad(B, /*Volatile=*/false), ThrCache);
+  };
+  for (CallBase *CB : Calls) {
+    if (auto *CI = dyn_cast<CallInst>(CB)) {
+      if (!CI->isMustTailCall())  // a return follows it
+        Reload(std::next(CI->getIterator()));
+    } else if (auto *II = dyn_cast<InvokeInst>(CB)) {
+      BasicBlock *Normal = II->getNormalDest();
+      if (!Normal->getSinglePredecessor())
+        Normal = SplitEdge(II->getParent(), Normal);
+      Reload(Normal->getFirstInsertionPt());
+      Reload(II->getUnwindDest()->getFirstInsertionPt());
+    } else {
+      for (BasicBlock *S : successors(CB->getParent()))
+        Reload(S->getFirstInsertionPt());
+    }
+  }
+  DominatorTree DT(F);
+  PromoteMemToReg({ThrCache}, DT);
+  ThrCache = nullptr;
+}
+
+/// -tsan-fe-sink. The frame is needed only at an event point: a call that
+/// may record a trace event, report or read the shadow stack, or call code
+/// that may (every call but inline assembly and non-memory intrinsics; a
+/// callee's frame needs this one beneath it), and an inline test's miss call,
+/// whose event and report need it. A flag, false at the start, records the
+/// entry: the first event point of each block that some path from the entry
+/// reaches without passing an event point gets "if (!entered) { entry;
+/// entered = true; }", and every exit (returns, EscapeEnumerator's cleanups)
+/// "if (entered) exit". Every path's first event point is therefore preceded
+/// by an entry, and every later one on the path finds the frame pushed, so the
+/// shadow stack at each event point is the one the entry at the top would
+/// give; only trace positions differ (P-EV). A musttail call is not an event
+/// point: the exits go before it, as without sinking. Returns -1, keeping the
+/// entry at the top, when a reporting call is in the entry block anyway;
+/// 0 when no event point exists (no frame is ever needed, none is pushed).
+int ThreadSanitizer::sinkFuncEntryExit(Function &F, bool InlineHere) {
+  auto IsMiss = [](const Instruction &I) {
+    const auto *CB = dyn_cast<CallBase>(&I);
+    const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+    return Callee && Callee->getName().starts_with("__tsan_") &&
+           Callee->getName().ends_with("_miss2");
+  };
+  auto IsEvent = [](const Instruction &I) {
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB || CB->isInlineAsm())
+      return false;
+    if (const auto *CI = dyn_cast<CallInst>(CB))
+      if (CI->isMustTailCall())
+        return false;
+    const Function *Callee = CB->getCalledFunction();
+    if (Callee && Callee->isIntrinsic())
+      return isa<MemIntrinsic>(CB);
+    return true;
+  };
+  DenseMap<const BasicBlock *, Instruction *> FirstEvent;
+  for (BasicBlock &BB : F)
+    for (Instruction &I : BB)
+      if (IsEvent(I))
+        FirstEvent.try_emplace(&BB, &I);
+  if (FirstEvent.empty()) {
+    ++NumFESinkNoFrame;
+    return 0;
+  }
+  BasicBlock &EntryBB = F.getEntryBlock();
+  if (const auto It = FirstEvent.find(&EntryBB);
+      It != FirstEvent.end() && !IsMiss(*It->second)) {
+    ++NumFESinkKeptTop;
+    return -1;
+  }
+  // The blocks some path from the entry reaches without passing an event
+  // point, in function order.
+  SmallPtrSet<const BasicBlock *, 32> Pre;
+  SmallVector<const BasicBlock *, 32> Work{&EntryBB};
+  while (!Work.empty()) {
+    const BasicBlock *BB = Work.pop_back_val();
+    if (!Pre.insert(BB).second || FirstEvent.count(BB))
+      continue;
+    for (const BasicBlock *Succ : successors(BB))
+      Work.push_back(Succ);
+  }
+  SmallVector<Instruction *, 16> EntryPoints;
+  for (BasicBlock &BB : F)
+    if (Pre.contains(&BB))
+      if (Instruction *E = FirstEvent.lookup(&BB))
+        EntryPoints.push_back(E);
+
+  // The flag and the return address at the top, after the entry block's
+  // allocas: splitting above them would make them dynamic.
+  BasicBlock::iterator IP = EntryBB.getFirstNonPHIIt();
+  while (isa<AllocaInst>(*IP) || isa<DbgInfoIntrinsic>(*IP))
+    ++IP;
+  InstrumentationIRBuilder IRB(&*IP);
+  AllocaInst *Entered =
+      IRB.CreateAlloca(IRB.getInt1Ty(), nullptr, "tsan.entered");
+  IRB.CreateStore(IRB.getFalse(), Entered);
+  Value *ReturnAddress = IRB.CreateCall(
+      Intrinsic::getDeclaration(F.getParent(), Intrinsic::returnaddress),
+      IRB.getInt32(0));
+
+  // The entries, before EscapeEnumerator turns calls that may unwind into
+  // invokes (the entry itself is nounwind and stays a call).
+  SmallVector<WeakTrackingVH, 8> Entries;
+  for (Instruction *E : EntryPoints) {
+    InstrumentationIRBuilder B(E);
+    // An inline test's miss call enters by itself: *_miss2_fe gets the return
+    // address unless the flag says the frame is there, pushes it, and then
+    // checks the access from scratch. The test's access word would be stale
+    // if the entry's trace event switched trace parts and the part switch
+    // re-attached the thread to a new slot, so it cannot be an entry of its
+    // own in front of the miss call. A select and one argument, where a
+    // guarded entry would be a block, a test and a call.
+    if (IsMiss(*E)) {
+      auto *Miss = cast<CallInst>(E);
+      Function *Callee = Miss->getCalledFunction();
+      SmallVector<Type *, 5> Params(Callee->getFunctionType()->params());
+      Params.push_back(B.getPtrTy());
+      FunctionCallee MissFE = F.getParent()->getOrInsertFunction(
+          (Callee->getName() + "_fe").str(),
+          FunctionType::get(B.getVoidTy(), Params, /*isVarArg=*/false),
+          Callee->getAttributes());
+      Value *Was = B.CreateLoad(B.getInt1Ty(), Entered, "tsan.was.entered");
+      Value *EntryPC = B.CreateSelect(
+          Was, ConstantPointerNull::get(B.getPtrTy()), ReturnAddress,
+          "tsan.entry.pc");
+      SmallVector<Value *, 5> Args(Miss->args());
+      Args.push_back(EntryPC);
+      B.CreateCall(MissFE, Args);
+      B.CreateStore(B.getTrue(), Entered);
+      Miss->eraseFromParent();
+      ++NumFESinkMissEntries;
+      continue;
+    }
+    Value *Was = B.CreateLoad(B.getInt1Ty(), Entered, "tsan.was.entered");
+    Instruction *Then =
+        SplitBlockAndInsertIfThen(B.CreateNot(Was), E, /*Unreachable=*/false);
+    InstrumentationIRBuilder TB(Then);
+    Entries.push_back(TB.CreateCall(TsanFuncEntry, ReturnAddress));
+    TB.CreateStore(TB.getTrue(), Entered);
+  }
+
+  // The exits as calls first (rewriting them while EscapeEnumerator walks the
+  // function would show it the split blocks again), then each only where the
+  // entry happened.
+  SmallVector<WeakTrackingVH, 8> Exits;
+  EscapeEnumerator EE(F, "tsan_cleanup", ClHandleCxxExceptions);
+  while (IRBuilder<> *AtExit = EE.Next()) {
+    InstrumentationIRBuilder::ensureDebugInfo(*AtExit, F);
+    Exits.push_back(AtExit->CreateCall(TsanFuncExit, {}));
+  }
+  for (const WeakTrackingVH &V : Exits) {
+    auto *Call = dyn_cast_or_null<CallInst>(V);
+    if (!Call)
+      continue;
+    InstrumentationIRBuilder B(Call);
+    Value *Was = B.CreateLoad(B.getInt1Ty(), Entered, "tsan.was.entered");
+    Instruction *Then = SplitBlockAndInsertIfThen(Was, Call, false);
+    Call->moveBefore(Then);
+  }
+
+  if (InlineHere) {
+    auto Rewrite = [&](Value *V, Value *PC) {
+      if (auto *Call = dyn_cast_or_null<CallInst>(V))
+        inlineFuncEntryExit(Call, PC);
+    };
+    for (const WeakTrackingVH &E : Entries)
+      Rewrite(E, ReturnAddress);
+    auto IsReturnExit = [](Value *V) {
+      auto *Call = dyn_cast_or_null<CallInst>(V);
+      if (!Call)
+        return false;
+      // The conditional exit's block ends in a branch to the block that holds
+      // the return or the resume.
+      const Instruction *T = Call->getParent()->getTerminator();
+      const BasicBlock *Next =
+          T->getNumSuccessors() == 1 ? T->getSuccessor(0) : nullptr;
+      return Next && isa<ReturnInst>(Next->getTerminator());
+    };
+    SmallVector<Value *, 8> ToInline;
+    for (const WeakTrackingVH &X : Exits)
+      if (!ClInlineFuncExitColdUnwind || IsReturnExit(X))
+        ToInline.push_back(X);
+    if (ToInline.size() <= ClInlineFuncExitMax)
+      for (Value *X : ToInline)
+        Rewrite(X, nullptr);
+  }
+
+  DominatorTree DT(F);
+  PromoteMemToReg({Entered}, DT);
+  ++NumFESinkFunctions;
+  NumFESinkEntries += EntryPoints.size();
+  return EntryPoints.size();
+}
+
+/// -tsan-fe-sink-census (measurement only). After the accesses are
+/// instrumented and before the entry and exits are placed, a function's
+/// reporting points are its calls that may record a trace event or a report,
+/// or call code that may: everything except an inline test's miss call
+/// (__tsan_*_miss2, which FE-SINK would precede with a lazy entry), inline
+/// assembly and intrinsics other than the memory intrinsics. A function with
+/// none is a leaf (FE-LAZY: its frame is needed on a miss path only). Otherwise
+/// an access is "pre" when some path from the entry reaches it without passing
+/// a reporting point (a sunk entry would not yet have happened there), and
+/// "post" when every path passes one.
+void ThreadSanitizer::feSinkCensus(Function &F,
+                                  ArrayRef<WeakTrackingVH> Accesses,
+                                  ArrayRef<bool> InEntryBlock) {
+  auto IsReporting = [](const Instruction &I) {
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB || CB->isInlineAsm())
+      return false;
+    const Function *Callee = CB->getCalledFunction();
+    if (Callee && Callee->isIntrinsic())
+      return isa<MemIntrinsic>(CB);
+    if (Callee && Callee->getName().starts_with("__tsan_") &&
+        Callee->getName().ends_with("_miss2"))
+      return false;
+    return true;
+  };
+  unsigned NMiss = 0, NReport = 0;
+  DenseMap<const BasicBlock *, const Instruction *> FirstReport;
+  for (BasicBlock &BB : F)
+    for (Instruction &I : BB) {
+      if (const auto *CB = dyn_cast<CallBase>(&I))
+        if (const Function *Callee = CB->getCalledFunction())
+          if (Callee->getName().starts_with("__tsan_") &&
+              Callee->getName().ends_with("_miss2"))
+            ++NMiss;
+      if (IsReporting(I)) {
+        ++NReport;
+        FirstReport.try_emplace(&BB, &I);
+      }
+    }
+  // Blocks some path from the entry reaches without passing a reporting point
+  // (it may reach one inside the block itself).
+  SmallPtrSet<const BasicBlock *, 32> Pre;
+  SmallVector<const BasicBlock *, 32> Work{&F.getEntryBlock()};
+  while (!Work.empty()) {
+    const BasicBlock *BB = Work.pop_back_val();
+    if (!Pre.insert(BB).second || FirstReport.count(BB))
+      continue;
+    for (const BasicBlock *Succ : successors(BB))
+      Work.push_back(Succ);
+  }
+  const char *Class = !NReport ? "leaf"
+                      : FirstReport.count(&F.getEntryBlock()) ? "entry-report"
+                                                              : "sinkable";
+  errs() << "FESINK\t" << F.getName() << "\t" << Class << "\t" << NMiss << "\t"
+         << NReport << "\t" << Accesses.size() << "\n";
+  for (size_t K = 0; K < Accesses.size(); ++K) {
+    const auto *I = dyn_cast_or_null<Instruction>(Accesses[K]);
+    if (!I)
+      continue;
+    const BasicBlock *BB = I->getParent();
+    const char *Region = "post";
+    if (!NReport)
+      Region = "leaf";
+    else if (Pre.contains(BB)) {
+      const Instruction *R = FirstReport.lookup(BB);
+      Region = (!R || I->comesBefore(R)) ? "pre" : "post";
+    }
+    const DebugLoc &DLoc = I->getDebugLoc();
+    errs() << "FESINKACC\t" << Region << "\t";
+    if (DLoc) {
+      StringRef File = DLoc->getFilename(), Dir = DLoc->getDirectory();
+      if (!File.starts_with("/") && !Dir.empty())
+        errs() << Dir << "/";
+      errs() << File << ":" << DLoc.getLine() << ":" << DLoc.getCol();
+    }
+    else
+      errs() << "?";
+    // An access of the original entry block runs once per call: its count
+    // estimates the function's calls.
+    errs() << "\t" << F.getName() << "\t"
+           << (InEntryBlock[K] ? "entry" : "body") << "\n";
+  }
 }
 
 /// -tsan-inline-func-entry-exit: the fast path of FuncEntry/FuncExit
@@ -4627,10 +6390,7 @@ void ThreadSanitizer::inlineFuncEntryExit(CallInst *Call, Value *PC) {
     return V;
   };
   IRBuilder<> IRB(Call);  // the call's location for everything emitted
-  Value *TP = IRB.CreateThreadLocalAddress(TsanThreadPlaceholder);
-  Value *Thr = Mark(IRB.CreateAlignedLoad(
-      PtrTy, IRB.CreateConstInBoundsGEP1_64(I8, TP, 40), Align(8),
-      /*isVolatile=*/true, "tsan.thr"));
+  Value *Thr = loadThr(IRB, /*Volatile=*/true);
   Value *TracePosP = IRB.CreateConstInBoundsGEP1_64(I8, Thr, 24);
   LoadInst *Pos = IRB.CreateAlignedLoad(I64, TracePosP, Align(8),
                                         /*isVolatile=*/true, "tsan.tpos");
@@ -4895,9 +6655,17 @@ void ThreadSanitizer::emitCheck(IRBuilder<> &IRB, Instruction *Access,
                                 bool Plain, Instruction *HoistAt) {
   // -tsan-inline-hit-test inlines the test everywhere (or in its chosen
   // loops); -tsan-de-verified only where dominance covers the access.
-  const bool Wanted =
+  bool Wanted =
       Verified || (ClInlineHitTest && (!ClInlineHitTestMaxLoop ||
                                        InlineHitTestSites.contains(Access)));
+  // -tsan-inline-hot-list places the tests -tsan-inline-hit-test adds; those
+  // -tsan-de-verified makes stay where they are.
+  if (Wanted && !Verified)
+    if (const HotList *HL = getHotList();
+        HL && !HL->contains(Access->getDebugLoc().get())) {
+      Wanted = false;
+      NumHotListCold++;
+    }
   if (!InlineHitTestTarget || !Plain || Idx < 0 ||
       Idx + 1 >= static_cast<int>(kNumberOfAccessSizes) || !Wanted) {
     createAccessCall(IRB, OnAccessFunc, Addr);
@@ -4912,15 +6680,76 @@ void ThreadSanitizer::emitCheck(IRBuilder<> &IRB, Instruction *Access,
       I->setMetadata(LLVMContext::MD_nosanitize, NoSanitize);
     return V;
   };
-  Value *TP = IRB.CreateThreadLocalAddress(TsanThreadPlaceholder);
-  Value *Thr = Mark(IRB.CreateLoad(
-      IRB.getPtrTy(), IRB.CreateConstInBoundsGEP1_64(IRB.getInt8Ty(), TP, 40),
-      "tsan.thr"));
+  Value *Thr = loadThr(IRB, /*Volatile=*/false);
+  // DynSTC-RT's single mode (ThreadState::dynstc_single, byte 12): the runtime
+  // does nothing for an access then -- a hit returns, and a miss returns in
+  // MemoryAccessGivenTest before tracing or checking -- so the test and its
+  // miss call, or the miss call alone, are skipped. Read at every test: only
+  // this thread writes the flag, inside runtime calls (its start, its own
+  // pthread_create, fiber creation and joins, pthread_tryjoin_np and
+  // pthread_timedjoin_np included, and fork), and no call lies between this
+  // read and the access. Volatile, as the fast state below. Code runs where
+  // the flag is clear, so the branch favours the test.
+  // =fs reads the flag's copy instead: bit 30 of the fast state, which the
+  // runtime writes together with the flag (SetDynstcSingle), so the test adds
+  // no load. The bit is Shadow's read bit; a word that carries it reaches the
+  // runtime only in single mode, where it is never used.
+  constexpr uint64_t SingleBit = 0x40000000;
+  auto SkipIfSingle = [&](Value *FS) {
+    Value *Single;
+    if (ClInlineHitTestSkipSingleUnsoundControl) {
+      static bool Warned = false;
+      if (!Warned) {
+        errs() << "warning: -tsan-inline-hit-test-skip-single-unsound-control "
+                  "is UNSOUND; for negative-test controls only\n";
+        Warned = true;
+      }
+      if (!SingleAtEntry) {
+        Function &F = *Access->getFunction();
+        BasicBlock::iterator IP = F.getEntryBlock().getFirstNonPHIIt();
+        while (isa<AllocaInst>(*IP) || isa<DbgInfoIntrinsic>(*IP))
+          ++IP;
+        IRBuilder<> EB(&*IP);
+        Value *ETP = EB.CreateThreadLocalAddress(TsanThreadPlaceholder);
+        Value *EThr = Mark(EB.CreateLoad(
+            EB.getPtrTy(),
+            EB.CreateConstInBoundsGEP1_64(EB.getInt8Ty(), ETP, 40),
+            "tsan.thr.entry"));
+        if (FS)
+          SingleAtEntry = EB.CreateAnd(
+              Mark(EB.CreateLoad(I32, EThr, /*isVolatile=*/true,
+                                 "tsan.fs.entry")),
+              ConstantInt::get(I32, SingleBit), "tsan.single.entry");
+        else
+          SingleAtEntry = Mark(EB.CreateLoad(
+              I32, EB.CreateConstInBoundsGEP1_64(EB.getInt8Ty(), EThr, 12),
+              /*isVolatile=*/true, "tsan.single.entry"));
+      }
+      Single = SingleAtEntry;
+    } else if (FS) {
+      Single = IRB.CreateAnd(FS, ConstantInt::get(I32, SingleBit),
+                             "tsan.single");
+    } else {
+      Single = Mark(IRB.CreateLoad(
+          I32, IRB.CreateConstInBoundsGEP1_64(IRB.getInt8Ty(), Thr, 12),
+          /*isVolatile=*/true, "tsan.single"));
+    }
+    Instruction *Term = SplitBlockAndInsertIfThen(
+        IRB.CreateICmpEQ(Single, ConstantInt::get(I32, 0), "tsan.multi"),
+        &*IRB.GetInsertPoint(), /*Unreachable=*/false,
+        MDBuilder(C).createLikelyBranchWeights());
+    IRB.SetInsertPoint(Term);
+    NumSkipSingleTests++;
+  };
+  if (ClInlineHitTestSkipSingle == SkipSingle::Front)
+    SkipIfSingle(nullptr);
   // Volatile: a synchronous signal's handler runs at the faulting access, not
   // in a runtime call, and a release there moves the thread's epoch between
   // two tests with no call between them; a reused fast state would then match
   // a record of the old epoch.
   Value *FastState = Mark(IRB.CreateLoad(I32, Thr, /*isVolatile=*/true, "tsan.fs"));
+  if (ClInlineHitTestSkipSingle == SkipSingle::Fs)
+    SkipIfSingle(FastState);
   // The shadow address and the access's byte mask depend on the pointer
   // alone.
   auto ShadowOf = [&](IRBuilderBase &B, Value *A) {
@@ -4988,6 +6817,10 @@ void ThreadSanitizer::emitCheck(IRBuilder<> &IRB, Instruction *Access,
       IRB.CreateNot(Hit), &*IRB.GetInsertPoint(), /*Unreachable=*/false,
       MDBuilder(C).createBranchWeights(1, 2000));
   IRB.SetInsertPoint(MissTerm);
+  // =miss: a hit costs nothing more; single mode still runs the test, which
+  // always misses there, but not the call.
+  if (ClInlineHitTestSkipSingle == SkipSingle::Miss)
+    SkipIfSingle(nullptr);
   // The call's return address is the report's pc, as for the plain entry.
   // SetInsertPoint took the split's location, the access's own; an access
   // without one gets the line-0 location the plain call gets.
@@ -5112,6 +6945,9 @@ void ThreadSanitizer::planBatches(Function &F,
       NumBatchExcludedMerged++;
       continue;
     }
+    // A cover of deleted checks calls its keep-on-race entry (audit A38, F1).
+    if (DEKeepCover.count(I))
+      continue;
     // -tsan-de-verified: a covered access keeps its own hit test.
     if (II.Flags & InstructionInfo::kDEVerified)
       continue;
@@ -5294,6 +7130,713 @@ void ThreadSanitizer::emitBatch(const Batch &B, const DataLayout &DL) {
   NumBatches++;
 }
 
+/// -tsan-lo-obj-version: the metadata that marks the plain copy's accesses.
+static constexpr StringLiteral kLoObjPlainMD = "tsan.lo.plain";
+
+/// One of the runtime's thread-locals for the tests (tsan_rtl.cpp).
+static GlobalVariable *loObjTLS(Module &M, StringRef Name, Type *Ty) {
+  return cast<GlobalVariable>(M.getOrInsertGlobal(Name, Ty, [&] {
+    return new GlobalVariable(M, Ty, /*isConstant=*/false,
+                              GlobalValue::ExternalLinkage, nullptr, Name,
+                              nullptr, GlobalValue::InitialExecTLSModel);
+  }));
+}
+
+/// -tsan-lo-obj-spec. Which checked accesses the spec's lock guards, and the
+/// run-time tests that decide, per execution, whether their checks run.
+///
+/// A test at an access A0 loads A0's root's owner and its lock and asks the
+/// runtime whether this thread holds the lock. A later access A with the same
+/// root reuses it when A0 dominates A and no path from A0 to A, nor from A
+/// back to itself, may release a lock (DE's path scan: a release, or a call
+/// that may synchronize). Every other access gets its own test. On the
+/// function's original CFG, before any instrumentation changes it.
+void ThreadSanitizer::planLoObj(Function &F,
+                                ArrayRef<InstructionInfo> Accesses,
+                                const TargetLibraryInfo &TLI,
+                                DominatorTree *DT, LoopInfo *LI,
+                                ScalarEvolution *SE) {
+  LoObjGuards.clear();
+  LoObjGuardOf.clear();
+  const LoObjModel &Model = loObjModel(*F.getParent());
+  if (!Model.Valid) {
+    NumLoObjSpecUnresolved++;
+    return;
+  }
+  // The runtime defines the tests' thread-locals on ELF targets only.
+  if (Triple(F.getParent()->getTargetTriple()).isOSDarwin())
+    return;
+  LoObjClassifier Classify(Model, F.getParent()->getDataLayout());
+
+  // A test answers for the owner field's value and that owner's lock field
+  // as they were when it ran. Where this function may write the owner field
+  // of an object of a root type, answers are not reused for roots of that
+  // type; where it may write the lock field, not at all (audit A24, finding
+  // 2). A write of a lock field also clears the thread's cached owner right
+  // after it (A24b, N1): a cache hit does not re-read the lock. Writes
+  // through untyped pointers are the debug-typing premise's. These fields
+  // are written where objects are set up, so little is lost.
+  const DataLayout &DL = F.getParent()->getDataLayout();
+  SmallDenseSet<unsigned, 4> OwnerWrittenTypes;
+  bool LockWritten = false;
+  SmallVector<Instruction *, 4> LockWriters;
+  // Whether a write through Ptr may reach an owner field (of which root
+  // types) or a lock field.
+  auto Consider = [&](Value *Ptr, std::optional<uint64_t> Size,
+                      SmallDenseSet<unsigned, 4> &OwnerTypes) {
+    bool Lock = false;
+    SmallVector<const Value *, 4> Objs;
+    // A base classify types stands for the object written, with an exact
+    // range: a store through a typed merge writes that object's field, and
+    // the merge's incoming values are that same object (audit A39, finding
+    // 2). Otherwise the underlying objects, whose range is dropped when the
+    // base is not one of them.
+    if (Value *B = Classify.decompose(Ptr).Base; B && Classify.typeOfBase(B))
+      Objs.push_back(B);
+    else
+      getUnderlyingObjects(Ptr, Objs, /*LI=*/nullptr, /*MaxLookup=*/12);
+    for (const Value *O : Objs) {
+      const auto K = Classify.typeOfBase(const_cast<Value *>(O));
+      if (!K)
+        continue;
+      const auto &R = Model.Roots[*K];
+      std::optional<std::pair<uint64_t, uint64_t>> Range;
+      if (Size) {
+        const auto D = Classify.decompose(Ptr);
+        if (D.Base == O)
+          Range = Classify.inBounds(*K, D, *Size);
+      }
+      auto Hits = [&Range](uint64_t B) {
+        return !Range || (Range->first < B + 8 && Range->second > B);
+      };
+      if (!R.OwnerIsSelf && Hits(R.OwnerOffset))
+        OwnerTypes.insert(*K);
+      if (R.Name == Model.LockTypeName && Hits(Model.LockOffset))
+        Lock = true;
+    }
+    return Lock;
+  };
+  for (Instruction &I : instructions(F)) {
+    SmallDenseSet<unsigned, 4> OwnerTypes;
+    bool Lock = false;
+    bool Syncs = false;
+    if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      Lock = Consider(SI->getPointerOperand(),
+                      DL.getTypeStoreSize(SI->getValueOperand()->getType())
+                          .getFixedValue(),
+                      OwnerTypes);
+    } else if (auto *MI = dyn_cast<AnyMemIntrinsic>(&I)) {
+      Lock = Consider(MI->getRawDest(), std::nullopt, OwnerTypes);
+    } else if (auto *CB = dyn_cast<CallBase>(&I); CB && !CB->onlyReadsMemory()) {
+      for (Value *Arg : CB->args())
+        if (Arg->getType()->isPointerTy())
+          Lock |= Consider(Arg, std::nullopt, OwnerTypes);
+      // A call that may synchronize ends reuse where it is already.
+      Syncs = classifySyncEffect(CB, TLI, SFI) & (SYNC_RELEASE | SYNC_UNKNOWN);
+    }
+    if (Lock)
+      LockWriters.push_back(&I);
+    if (!Syncs) {
+      LockWritten |= Lock;
+      OwnerWrittenTypes.insert(OwnerTypes.begin(), OwnerTypes.end());
+    }
+  }
+
+  // No cached answer survives a write of a lock field (A24b, N1): clear it
+  // right after each, now, while the writers are the program's own
+  // instructions (a memory intrinsic is replaced later). A store and no new
+  // block: the planning below still sees the original CFG. Clearing is
+  // always safe, so every successor of a terminator gets it.
+  for (Instruction *W : LockWriters) {
+    SmallVector<BasicBlock::iterator, 2> At;
+    if (W->isTerminator()) {
+      for (BasicBlock *Succ : successors(W->getParent()))
+        if (auto It = Succ->getFirstInsertionPt(); It != Succ->end())
+          At.push_back(It);
+    } else {
+      At.push_back(std::next(W->getIterator()));
+    }
+    for (BasicBlock::iterator It : At) {
+      InstrumentationIRBuilder B(&*It);
+      auto *Clear = B.CreateStore(
+          Constant::getNullValue(B.getPtrTy()),
+          B.CreateThreadLocalAddress(loObjTLS(
+              *F.getParent(), "__tsan_lo_obj_cached_owner", B.getPtrTy())));
+      Clear->setMetadata(LLVMContext::MD_nosanitize,
+                         MDNode::get(F.getContext(), {}));
+      // G-EA: a private answer is about the lock field's value too.
+      if (loObjPrivateMode()) {
+        auto *ClearP = B.CreateStore(
+            Constant::getNullValue(B.getPtrTy()),
+            B.CreateThreadLocalAddress(loObjTLS(*F.getParent(),
+                                                "__tsan_lo_obj_cached_private",
+                                                B.getPtrTy())));
+        ClearP->setMetadata(LLVMContext::MD_nosanitize,
+                            MDNode::get(F.getContext(), {}));
+      }
+      NumLoObjCacheClears++;
+    }
+  }
+
+  // A second return from setjmp enters the function past a release that the
+  // CFG does not show, with a test's old answer.
+  if (functionCallsReturnsTwice(F))
+    return;
+  std::optional<DominatorTree> LocalDT;
+  if (!DT) {
+    LocalDT.emplace(F);
+    DT = &*LocalDT;
+  }
+  DenseMap<const Instruction *, unsigned> Order;
+  unsigned N = 0;
+  for (BasicBlock *BB : ReversePostOrderTraversal<Function *>(&F))
+    for (Instruction &I : *BB)
+      Order[&I] = N++;
+
+  SmallVector<std::pair<Instruction *, LoObjRoot>, 16> Guarded;
+  for (const InstructionInfo &II : Accesses) {
+    Instruction *I = II.Inst;
+    if (!Order.count(I) || isVtableAccess(I))
+      continue;
+    if (auto *L = dyn_cast<LoadInst>(I); L && !L->isSimple())
+      continue;
+    if (auto *S = dyn_cast<StoreInst>(I); S && !S->isSimple())
+      continue;
+    // The plain copy runs only while the thread holds no mutex: no test.
+    if (I->hasMetadata(kLoObjPlainMD))
+      continue;
+    if (const auto R = Classify.classify(I))
+      Guarded.push_back({I, *R});
+  }
+  llvm::sort(Guarded, [&Order](const auto &A, const auto &B) {
+    return Order.lookup(A.first) < Order.lookup(B.first);
+  });
+
+  std::optional<raw_fd_ostream> Report;
+  if (!ClLoObjReport.empty()) {
+    std::error_code EC;
+    Report.emplace(ClLoObjReport.getValue(), EC, sys::fs::OF_Append);
+    if (EC)
+      Report.reset();
+  }
+  for (const auto &[A, R] : Guarded) {
+    int Use = -1;
+    for (int G = int(LoObjGuards.size()) - 1; G >= 0 && Use < 0; --G) {
+      const LoObjGuard &Cand = LoObjGuards[G];
+      if (LockWritten || OwnerWrittenTypes.contains(R.Type) ||
+          Cand.Root != R.Root || Cand.Type != R.Type ||
+          !DT->dominates(Cand.At, A))
+        continue;
+      const unsigned Effect =
+          scanPaths(Cand.At, A, A, TLI, LI, SE, /*NeedTermination=*/false);
+      if (!(Effect & (SYNC_RELEASE | SYNC_UNKNOWN)))
+        Use = G;
+    }
+    if (Use < 0) {
+      LoObjGuards.push_back({A, R.Root, R.Type});
+      Use = LoObjGuards.size() - 1;
+    }
+    LoObjGuardOf[A] = Use;
+    if (Report) {
+      const DebugLoc &Loc = A->getDebugLoc();
+      *Report << (Loc ? Loc->getFilename() : StringRef("?")) << ":"
+              << (Loc ? Loc.getLine() : 0) << ":" << (Loc ? Loc.getCol() : 0)
+              << "\t" << F.getName() << "\t"
+              << (isa<StoreInst>(A) ? "write" : "read") << "\t"
+              << Model.Roots[R.Type].Name << "\t" << Use << "\n";
+    }
+  }
+}
+
+/// -tsan-lo-obj-spec: each planned test that a wrapped check uses, in front of
+/// its access.
+///   if the thread holds no mutex (__tsan_lo_obj_any_held == 0): not held
+///   owner = root, or the root's owner field
+///   else if owner != null && owner == __tsan_lo_obj_cached_owner: held (the
+///     runtime said so and the thread has released nothing since)
+///   else held = __tsan_lo_obj_held(owner, lock offset, lock is a pointer)
+/// The root is the object the access itself touches, or the one its bytes
+/// pointer was loaded from, so reading its owner field normally cannot fault
+/// (the exception is a root pointer to a smaller object, A24 finding 4). The
+/// owner may not be set yet (a cursor being initialised): the runtime reads
+/// its lock only inside a live primary-allocator block. Tests whose accesses are all
+/// checked another way (merged, loop-guarded, batched, or removed) are not
+/// emitted.
+void ThreadSanitizer::emitLoObjGuards(Function &F,
+                                      ArrayRef<InstructionInfo> Accesses) {
+  if (LoObjGuards.empty())
+    return;
+  SmallVector<bool, 8> Used(LoObjGuards.size(), false);
+  for (const InstructionInfo &II : Accesses)
+    if (const auto It = LoObjGuardOf.find(II.Inst);
+        It != LoObjGuardOf.end() && !II.MergedSize &&
+        !LoopGuardFlag.count(II.Inst) && !BatchOf.count(II.Inst))
+      Used[It->second] = true;
+  const LoObjModel &Model = loObjModel(*F.getParent());
+  Module &Mod = *F.getParent();
+  LLVMContext &C = F.getContext();
+  auto *NoSanitize = MDNode::get(C, {});
+  Type *I8 = Type::getInt8Ty(C);
+  Type *I32 = Type::getInt32Ty(C);
+  Type *Ptr = PointerType::getUnqual(C);
+  GlobalVariable *AnyHeld = loObjTLS(Mod, "__tsan_lo_obj_any_held", I32);
+  GlobalVariable *Cached = loObjTLS(Mod, "__tsan_lo_obj_cached_owner", Ptr);
+  auto Mark = [&](Instruction *I) {
+    I->setMetadata(LLVMContext::MD_nosanitize, NoSanitize);
+    return I;
+  };
+  if (LoObjGuards.empty())
+    return;
+  // G-EA: every test runs (a thread with private owners holds no mutex):
+  //   owner = root, or the root's owner field
+  //   elide if owner != null and owner == the cached held owner, or if
+  //     owner == the cached private owner, the root is that owner or lies in
+  //     the root block cached with it, no free of a private owner happened
+  //     since (the global epoch), every 'private null' global is still null,
+  //     and the owner's lock pointer is still null
+  //   else elide = __tsan_lo_obj_held_or_private(owner, lock offset, lock is
+  //     a pointer, the conditions, their count, root, the lock type's size)
+  // The cached private owner and root block were live primary-allocator
+  // blocks of this thread when the runtime cached them, so reading the lock
+  // field again cannot fault. A unit that cannot name every condition gets
+  // LO-OBJ-G's test below.
+  if (loObjPrivateMode() && Model.PrivateOk) {
+    Type *I64 = Type::getInt64Ty(C);
+    GlobalVariable *CachedP =
+        loObjTLS(Mod, "__tsan_lo_obj_cached_private", Ptr);
+    // The runtime's kLoObjPrivateRoots {beg, end} pairs (tsan_rtl.h).
+    constexpr unsigned LoObjPrivateRoots = 4;
+    auto *RootsTy = ArrayType::get(I64, 2 * LoObjPrivateRoots);
+    GlobalVariable *CachedRoots =
+        loObjTLS(Mod, "__tsan_lo_obj_cached_proots", RootsTy);
+    GlobalVariable *CachedEp =
+        loObjTLS(Mod, "__tsan_lo_obj_cached_pepoch", I64);
+    auto *Epoch = cast<GlobalVariable>(
+        Mod.getOrInsertGlobal("__tsan_lo_obj_private_epoch", I64));
+    // The conditions for the runtime: {address, size, must be null}.
+    StructType *CondTy = StructType::get(C, {Ptr, I64, I64});
+    SmallVector<Constant *, 4> Conds;
+    for (const auto &PC : Model.PrivateConds)
+      Conds.push_back(ConstantStruct::get(
+          CondTy, {ConstantExpr::getInBoundsGetElementPtr(
+                       I8, PC.GV, ConstantInt::get(I64, PC.Offset)),
+                   ConstantInt::get(I64, PC.Size),
+                   ConstantInt::get(I64, PC.WantNull)}));
+    ArrayType *CondsTy = ArrayType::get(CondTy, Conds.size());
+    auto *CondsGV = cast<GlobalVariable>(
+        Mod.getOrInsertGlobal("tsan.loobj.private.conds", CondsTy, [&] {
+          auto *GV = new GlobalVariable(Mod, CondsTy, /*isConstant=*/true,
+                                        GlobalValue::PrivateLinkage,
+                                        ConstantArray::get(CondsTy, Conds),
+                                        "tsan.loobj.private.conds");
+          return GV;
+        }));
+    for (unsigned GI = 0; GI < LoObjGuards.size(); ++GI) {
+      if (!Used[GI])
+        continue;
+      LoObjGuard &G = LoObjGuards[GI];
+      const auto &R = Model.Roots[G.Type];
+      if (auto *A = dyn_cast<Argument>(G.Root)) {
+        A->removeAttr(Attribute::ReadNone);
+        A->removeAttr(Attribute::WriteOnly);
+      }
+      BasicBlock *Head = G.At->getParent();
+      InstrumentationIRBuilder B1(G.At);
+      Value *Owner = G.Root;
+      if (!R.OwnerIsSelf)
+        Owner = Mark(B1.CreateAlignedLoad(
+            Ptr, B1.CreateConstInBoundsGEP1_64(I8, G.Root, R.OwnerOffset),
+            Align(1), "tsan.loobj.owner"));
+      Value *NotNull = B1.CreateIsNotNull(Owner);
+      Value *LastH = Mark(B1.CreateLoad(Ptr, B1.CreateThreadLocalAddress(Cached),
+                                        "tsan.loobj.cached"));
+      Value *LastP = Mark(B1.CreateLoad(
+          Ptr, B1.CreateThreadLocalAddress(CachedP), "tsan.loobj.cachedp"));
+      Value *HitH = B1.CreateAnd(B1.CreateICmpEQ(Owner, LastH), NotNull);
+      Value *IsP = B1.CreateAnd(B1.CreateICmpEQ(Owner, LastP), NotNull,
+                                "tsan.loobj.isp");
+      // Read only when the owner matched.
+      Instruction *TP = SplitBlockAndInsertIfThen(IsP, G.At,
+                                                  /*Unreachable=*/false);
+      InstrumentationIRBuilder BP(TP);
+      // The root is the owner, or lies in one of the cached root blocks
+      // (an empty pair {0, 0} holds nothing).
+      Value *RootI = BP.CreatePtrToInt(G.Root, I64);
+      Value *RootsP = BP.CreateThreadLocalAddress(CachedRoots);
+      Value *InRange = BP.CreateICmpEQ(G.Root, Owner);
+      for (unsigned K = 0; K < LoObjPrivateRoots; ++K) {
+        Value *RB = Mark(BP.CreateAlignedLoad(
+            I64, BP.CreateConstInBoundsGEP2_64(RootsTy, RootsP, 0, 2 * K),
+            Align(8), "tsan.loobj.prb"));
+        Value *RE = Mark(BP.CreateAlignedLoad(
+            I64, BP.CreateConstInBoundsGEP2_64(RootsTy, RootsP, 0, 2 * K + 1),
+            Align(8), "tsan.loobj.pre"));
+        InRange = BP.CreateOr(InRange,
+                              BP.CreateAnd(BP.CreateICmpULE(RB, RootI),
+                                           BP.CreateICmpULT(RootI, RE)));
+      }
+      InRange->setName("tsan.loobj.proot");
+      Value *EpC = Mark(BP.CreateLoad(I64, BP.CreateThreadLocalAddress(CachedEp),
+                                      "tsan.loobj.pepoch"));
+      Value *EpG = Mark(BP.CreateAlignedLoad(I64, Epoch, Align(8),
+                                             "tsan.loobj.gepoch"));
+      Value *Ok =
+          BP.CreateAnd(InRange, BP.CreateICmpEQ(EpC, EpG, "tsan.loobj.pepeq"),
+                       "tsan.loobj.pok");
+      for (const auto &PC : Model.PrivateConds)
+        if (PC.WantNull)
+          Ok = BP.CreateAnd(
+              Ok,
+              BP.CreateIsNull(Mark(BP.CreateAlignedLoad(I64, PC.GV, Align(1),
+                                                        "tsan.loobj.pnull")),
+                              "tsan.loobj.pnullok"),
+              "tsan.loobj.pok");
+      Value *Lock = Mark(BP.CreateAlignedLoad(
+          Ptr, BP.CreateConstInBoundsGEP1_64(I8, Owner, Model.LockOffset),
+          Align(1), "tsan.loobj.plock"));
+      Ok = BP.CreateAnd(Ok, BP.CreateIsNull(Lock, "tsan.loobj.plockok"),
+                        "tsan.loobj.pok");
+      PHINode *HitP = PHINode::Create(BP.getInt1Ty(), 2, "tsan.loobj.hitp");
+      HitP->insertBefore(G.At->getParent()->begin());
+      HitP->addIncoming(BP.getFalse(), Head);
+      HitP->addIncoming(Ok, TP->getParent());
+      InstrumentationIRBuilder B2(G.At);
+      Value *Hit = B2.CreateOr(HitH, HitP, "tsan.loobj.hit");
+      BasicBlock *Mid = G.At->getParent();
+      Instruction *T2 = SplitBlockAndInsertIfThen(B2.CreateNot(Hit), G.At,
+                                                  /*Unreachable=*/false);
+      InstrumentationIRBuilder B3(T2);
+      Value *Held = B3.CreateICmpNE(
+          B3.CreateCall(TsanLoObjHeldOrPrivate,
+                        {Owner, B3.getInt64(Model.LockOffset),
+                         B3.getInt32(Model.LockIsPointer), CondsGV,
+                         B3.getInt64(Conds.size()), G.Root,
+                         B3.getInt64(Model.LockTypeSize)}),
+          B3.getInt32(0));
+      PHINode *Elide = PHINode::Create(B3.getInt1Ty(), 2, "tsan.loobj.elide");
+      Elide->insertBefore(G.At->getParent()->begin());
+      Elide->addIncoming(B3.getTrue(), Mid);
+      Elide->addIncoming(Held, T2->getParent());
+      G.Elide = Elide;
+      NumLoObjGuards++;
+    }
+    return;
+  }
+  for (unsigned GI = 0; GI < LoObjGuards.size(); ++GI) {
+    if (!Used[GI])
+      continue;
+    LoObjGuard &G = LoObjGuards[GI];
+    const auto &R = Model.Roots[G.Type];
+    InstrumentationIRBuilder IRB(G.At);
+    Value *Any = Mark(IRB.CreateLoad(I32, IRB.CreateThreadLocalAddress(AnyHeld),
+                                     "tsan.loobj.any"));
+    BasicBlock *Head = G.At->getParent();
+    Instruction *T1 = SplitBlockAndInsertIfThen(IRB.CreateICmpNE(Any, IRB.getInt32(0)),
+                                                G.At, /*Unreachable=*/false);
+    InstrumentationIRBuilder B1(T1);
+    Value *Owner = G.Root;
+    // The test reads through its root; a root argument the body itself
+    // never reads (a param directive's) may say it is not read.
+    if (auto *A = dyn_cast<Argument>(G.Root)) {
+      A->removeAttr(Attribute::ReadNone);
+      A->removeAttr(Attribute::WriteOnly);
+    }
+    if (!R.OwnerIsSelf)
+      Owner = Mark(B1.CreateAlignedLoad(
+          Ptr, B1.CreateConstInBoundsGEP1_64(I8, G.Root, R.OwnerOffset),
+          Align(1), "tsan.loobj.owner"));
+    Value *Last = Mark(B1.CreateLoad(Ptr, B1.CreateThreadLocalAddress(Cached),
+                                     "tsan.loobj.cached"));
+    Value *Hit = B1.CreateAnd(B1.CreateICmpEQ(Owner, Last),
+                              B1.CreateIsNotNull(Owner), "tsan.loobj.hit");
+    BasicBlock *Mid = T1->getParent();
+    Instruction *T2 = SplitBlockAndInsertIfThen(B1.CreateNot(Hit), T1,
+                                                /*Unreachable=*/false);
+    InstrumentationIRBuilder B2(T2);
+    Value *Held = B2.CreateICmpNE(
+        B2.CreateCall(TsanLoObjHeld, {Owner, B2.getInt64(Model.LockOffset),
+                                      B2.getInt32(Model.LockIsPointer)}),
+        B2.getInt32(0));
+    PHINode *Inner = PHINode::Create(B2.getInt1Ty(), 2, "tsan.loobj.held");
+    Inner->insertBefore(&*T1->getParent()->begin());
+    Inner->addIncoming(B2.getTrue(), Mid);
+    Inner->addIncoming(Held, T2->getParent());
+    PHINode *Elide = PHINode::Create(B2.getInt1Ty(), 2, "tsan.loobj.elide");
+    Elide->insertBefore(&*G.At->getParent()->begin());
+    Elide->addIncoming(B2.getFalse(), Head);
+    Elide->addIncoming(Inner, T1->getParent());
+    G.Elide = Elide;
+    NumLoObjGuards++;
+  }
+}
+
+/// A plain load or store, the only accesses a spec lock may guard.
+static bool loObjCandidate(const Instruction &I) {
+  if (I.hasMetadata(LLVMContext::MD_nosanitize))
+    return false;
+  if (const auto *L = dyn_cast<LoadInst>(&I))
+    return L->isSimple();
+  if (const auto *S = dyn_cast<StoreInst>(&I))
+    return S->isSimple();
+  return false;
+}
+
+/// Whether \p F can be given a plain copy, and has an access the spec guards.
+static bool loObjVersionable(Function &F, const LoObjModel &Model) {
+  if (F.isDeclaration() || !F.hasFnAttribute(Attribute::SanitizeThread) ||
+      F.hasFnAttribute(Attribute::Naked) ||
+      F.hasFnAttribute(Attribute::DisableSanitizerInstrumentation) ||
+      F.isPresplitCoroutine() || F.callsFunctionThatReturnsTwice())
+    return false;
+  if (llvm::any_of(loObjDirectives(), [&F](const LoObjDirective &D) {
+        return D.K == LoObjDirective::NoCopy && D.Type == F.getName();
+      }))
+    return false;
+  LoObjClassifier Classify(Model, F.getParent()->getDataLayout());
+  bool Guarded = false;
+  unsigned N = 0;
+  for (BasicBlock &BB : F) {
+    // A block whose address is taken cannot be copied: the copy would have
+    // none, and an indirect branch reaches only the original.
+    if (BB.hasAddressTaken() || BB.isEHPad())
+      return false;
+    for (Instruction &I : BB) {
+      if (++N > ClLoObjVersionMaxInsts)
+        return false;
+      // Exception handling, indirect branches and tokens are left alone.
+      if (isa<InvokeInst>(I) || isa<CallBrInst>(I) || isa<IndirectBrInst>(I) ||
+          I.getType()->isTokenTy())
+        return false;
+      if (const auto *AI = dyn_cast<AllocaInst>(&I); AI && !AI->isStaticAlloca())
+        return false;
+      if (const auto *CI = dyn_cast<CallInst>(&I)) {
+        if (CI->isMustTailCall())
+          return false;
+        // The __tsan_disable/__tsan_enable counter runs over the blocks in
+        // layout order, so a region left open in the guarded copy would
+        // reach into the plain copy after it (audit A25, finding 1).
+        if (const Function *Callee = CI->getCalledFunction();
+            Callee && (Callee->getName() == "__tsan_disable" ||
+                       Callee->getName() == "__tsan_enable"))
+          return false;
+        if (const auto *II = dyn_cast<IntrinsicInst>(CI);
+            II && (II->getIntrinsicID() == Intrinsic::localescape ||
+                   II->getIntrinsicID() == Intrinsic::localrecover))
+          return false;
+      }
+      if (!Guarded && loObjCandidate(I))
+        Guarded = Classify.classify(&I).has_value();
+    }
+  }
+  return Guarded;
+}
+
+/// -tsan-lo-obj-spec's latch directives (audit A39b, B1): a function that
+/// reads objects the spec guards without taking their lock calls
+/// __tsan_lo_obj_latch at entry, and from then on, for the rest of the
+/// process, every test answers "not held" and every check runs. That loses no
+/// race with the function's unlocked reads if it takes and releases the
+/// owner's lock between its entry and those reads, as sqlite3_serialize does
+/// (sqlite3_file_control, then the page_count statement): a store not ordered
+/// before such a read lies in a critical section entered after that release;
+/// its thread's last unlock cleared its cached owner and ended the reuse of its
+/// answers, and the release makes the latch visible to that section's first
+/// test (lo-obj-g-design.md 6.16.1).
+/// A latch that may not run is a compile error (audit A39c, C1): a copy of the
+/// function inlined before this pass has no call, and a module whose objects
+/// the spec guards must define the function itself, since no unit can see
+/// whether another one gave it its call. The function is kept from being
+/// inlined later.
+static bool insertLoObjLatches(Module &M) {
+  SmallVector<StringRef, 2> Names;
+  for (const LoObjDirective &D : loObjDirectives())
+    if (D.K == LoObjDirective::Latch)
+      Names.push_back(D.Type);
+  if (Names.empty())
+    return false;
+  auto Fail = [](const Twine &Msg) {
+    report_fatal_error("-tsan-lo-obj-spec=" + Twine(ClLoObjSpec.getValue()) +
+                           ": " + Msg,
+                       /*gen_crash_diag=*/false);
+  };
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      for (const DILocation *L = I.getDebugLoc().get(); L;
+           L = L->getInlinedAt()) {
+        const DISubprogram *SP =
+            L->getInlinedAt() ? L->getScope()->getSubprogram() : nullptr;
+        if (SP && llvm::any_of(Names, [SP](StringRef N) {
+              return SP->getName() == N || SP->getLinkageName() == N;
+            }))
+          Fail("latch function '" + SP->getName() + "' is inlined into '" +
+               F.getName() + "', where it would not set the latch; mark it "
+               "noinline");
+      }
+  const bool Guards = loObjModel(M).Valid;
+  FunctionCallee Latch;
+  bool Changed = false;
+  for (StringRef Name : Names) {
+    Function *F = M.getFunction(Name);
+    if (!F || F->isDeclaration()) {
+      if (Guards)
+        Fail("latch function '" + Name + "' is not defined in this module, " +
+             "whose objects the spec guards");
+      continue;
+    }
+    if (F->hasFnAttribute(Attribute::AlwaysInline))
+      Fail("latch function '" + Name + "' is always_inline");
+    F->addFnAttr(Attribute::NoInline);
+    if (!Latch) {
+      // It writes the runtime's latch, the calling thread's cached owner and
+      // the private epoch (a release): no memory or nosync attribute.
+      LLVMContext &C = M.getContext();
+      AttrBuilder B(C);
+      B.addAttribute(Attribute::NoUnwind);
+      B.addAttribute(Attribute::WillReturn);
+      Latch = M.getOrInsertFunction(
+          "__tsan_lo_obj_latch",
+          AttributeList::get(C, AttributeList::FunctionIndex, B),
+          Type::getVoidTy(C));
+    }
+    BasicBlock::iterator IP = F->getEntryBlock().getFirstNonPHIIt();
+    while (isa<AllocaInst>(*IP) || isa<DbgInfoIntrinsic>(*IP))
+      ++IP;
+    InstrumentationIRBuilder IRB(&*IP);
+    IRB.CreateCall(Latch, {});
+    Changed = true;
+  }
+  return Changed;
+}
+
+/// Gives \p F its plain copy (see versionLoObjFunctions).
+static void versionLoObjFunction(Function &F) {
+  LLVMContext &C = F.getContext();
+  Type *I32 = Type::getInt32Ty(C);
+
+  // The entry block keeps the static allocas and the declares that describe
+  // them, and does nothing else: both copies share them.
+  BasicBlock *Entry = &F.getEntryBlock();
+  SmallVector<AllocaInst *, 8> Allocas;
+  Instruction *FirstOther = nullptr;
+  for (Instruction &I : *Entry) {
+    if (auto *AI = dyn_cast<AllocaInst>(&I); AI && AI->isStaticAlloca())
+      Allocas.push_back(AI);
+    else if (!FirstOther)
+      FirstOther = &I;
+  }
+  for (AllocaInst *AI : Allocas)
+    if (FirstOther->comesBefore(AI))
+      AI->moveBefore(FirstOther);
+  BasicBlock *Body = Entry->splitBasicBlock(FirstOther, "tsan.lo.guarded");
+  for (AllocaInst *AI : Allocas) {
+    for (DbgDeclareInst *DDI : findDbgDeclares(AI))
+      DDI->moveBefore(Entry->getTerminator());
+    for (DbgVariableRecord *DVR : findDVRDeclares(AI)) {
+      DVR->removeFromParent();
+      Entry->insertDbgRecordBefore(DVR, Entry->getTerminator()->getIterator());
+    }
+  }
+
+  // The plain copy of everything else; its accesses get no test.
+  SmallVector<BasicBlock *, 0> Orig, Plain;
+  for (BasicBlock &BB : F)
+    if (&BB != Entry)
+      Orig.push_back(&BB);
+  ValueToValueMapTy VMap;
+  for (BasicBlock *BB : Orig) {
+    BasicBlock *NB = CloneBasicBlock(BB, VMap, ".lo.plain", &F);
+    VMap[BB] = NB;
+    Plain.push_back(NB);
+  }
+  remapInstructionsInBlocks(Plain, VMap);
+  auto *MD = MDNode::get(C, {});
+  for (BasicBlock *BB : Plain)
+    for (Instruction &I : *BB)
+      if (isa<LoadInst>(I) || isa<StoreInst>(I))
+        I.setMetadata(kLoObjPlainMD, MD);
+
+  // The test at entry.
+  Instruction *T = Entry->getTerminator();
+  IRBuilder<> B(T);
+  auto *Any = B.CreateLoad(
+      I32,
+      B.CreateThreadLocalAddress(
+          loObjTLS(*F.getParent(), "__tsan_lo_obj_any_held", I32)),
+      "tsan.loobj.entry");
+  Any->setMetadata(LLVMContext::MD_nosanitize, MD);
+  B.CreateCondBr(B.CreateICmpEQ(Any, B.getInt32(0)),
+                 cast<BasicBlock>(VMap[Body]), Body);
+  T->eraseFromParent();
+  // Each static alloca now has its uses once per copy: capture tracking,
+  // which gives up after a number of uses, scales that number by this (in
+  // this pass and in escape analysis), so that each copy is analysed at least
+  // as precisely as the function was. Any value is sound: running out of
+  // uses still answers "captured".
+  F.addFnAttr("tsan-lo-obj-copies", "2");
+  NumLoObjVersioned++;
+}
+
+/// -tsan-lo-obj-version. A test answers "not held" whenever the thread holds
+/// no mutex at all, and code that never holds one (SQLite's connections with
+/// private caches) paid for every test and every wrapped check. So a function
+/// with guarded accesses becomes
+///   entry: allocas; if (__tsan_lo_obj_any_held == 0) plain else guarded
+/// where guarded is the function as it was, planned and tested as before, and
+/// plain is a copy whose accesses get no test and keep their plain checks.
+/// The plain copy elides nothing. A lock taken inside a call that entered the
+/// plain copy costs the elisions after it, never a check: moving to a
+/// resume copy there, and back after a release, removed the rest of
+/// walthread1's tests but joined each value across the copies (SQLite's
+/// module took 45 times as long to instrument) and cost stress1 30 % of
+/// its elisions.
+static bool versionLoObjFunctions(Module &M, ModuleAnalysisManager &MAM) {
+  const LoObjModel &Model = loObjModel(M);
+  if (!Model.Valid || Triple(M.getTargetTriple()).isOSDarwin())
+    return false;
+  FunctionAnalysisManager &FAM =
+      MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+  bool Changed = false;
+  for (Function &F : M) {
+    if (!loObjVersionable(F, Model))
+      continue;
+    versionLoObjFunction(F);
+    FAM.invalidate(F, PreservedAnalyses::none());
+    Changed = true;
+  }
+  return Changed;
+}
+
+/// -tsan-lo-obj-spec: a param directive's root parameter is read by the test
+/// (its owner field, then that owner's lock field) although the body need not
+/// read it at all. So neither the argument, nor the calls of its function, nor
+/// the function's memory effects may say that it is not read, or that nothing
+/// else is (audit A25b, finding 2).
+static bool prepareLoObjParamRoots(Module &M) {
+  const LoObjModel &Model = loObjModel(M);
+  if (!Model.Valid)
+    return false;
+  bool Changed = false;
+  for (const auto &[Ptr, RootAndType] : Model.ParamBytes) {
+    Argument *Root = RootAndType.first;
+    Function *F = Root->getParent();
+    const unsigned No = Root->getArgNo();
+    Root->removeAttr(Attribute::ReadNone);
+    Root->removeAttr(Attribute::WriteOnly);
+    if (F->hasFnAttribute(Attribute::Memory))
+      F->setMemoryEffects(F->getMemoryEffects() | MemoryEffects::readOnly());
+    for (User *U : F->users())
+      if (auto *CB = dyn_cast<CallBase>(U); CB && CB->getCalledOperand() == F) {
+        CB->removeParamAttr(No, Attribute::ReadNone);
+        CB->removeParamAttr(No, Attribute::WriteOnly);
+        if (CB->hasFnAttr(Attribute::Memory))
+          CB->setMemoryEffects(CB->getMemoryEffects() |
+                               MemoryEffects::readOnly());
+      }
+    Changed = true;
+  }
+  return Changed;
+}
+
 bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
                                             const DataLayout &DL) {
   InstrumentationIRBuilder IRB(II.Inst);
@@ -5348,15 +7891,31 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
   assert((!IsVolatile || !IsCompoundRW) && "Compound volatile invalid!");
 
   const uint32_t TypeSize = DL.getTypeStoreSizeInBits(OrigTy);
+  // A write that covers checks removal mode deleted keeps its record when it
+  // reports a race, as those checks, run after it, would have stored theirs
+  // (audit A38, F1). Declared only where needed.
+  const bool KeepOnRace = IsWrite && !II.MergedSize && !IsCompoundRW &&
+                          !IsVolatile && DEKeepCover.count(II.Inst);
+  auto keepEntry = [&](bool Unaligned) {
+    AttributeList Attr;
+    Attr = Attr.addFnAttribute(IRB.getContext(), Attribute::NoUnwind);
+    return II.Inst->getModule()->getOrInsertFunction(
+        std::string(Unaligned ? "__tsan_unaligned_write" : "__tsan_write") +
+            utostr(1U << Idx) + "_keep",
+        Attr, IRB.getVoidTy(), IRB.getPtrTy());
+  };
   FunctionCallee OnAccessFunc = nullptr;
   if (II.MergedSize) {
-    OnAccessFunc = IsWrite ? TsanWrite[Idx] : TsanRead[Idx];
+    assert(Idx >= 1 && Idx <= 3 && "a merged run is 2, 4 or 8 bytes");
+    OnAccessFunc = IsWrite ? TsanWriteMerged[Idx] : TsanReadMerged[Idx];
   } else if (Alignment >= Align(8) ||
              (Alignment.value() % (TypeSize / 8)) == 0) {
     if (IsCompoundRW)
       OnAccessFunc = TsanCompoundRW[Idx];
     else if (IsVolatile)
       OnAccessFunc = IsWrite ? TsanVolatileWrite[Idx] : TsanVolatileRead[Idx];
+    else if (KeepOnRace)
+      OnAccessFunc = keepEntry(/*Unaligned=*/false);
     else
       OnAccessFunc = IsWrite ? TsanWrite[Idx] : TsanRead[Idx];
   } else {
@@ -5365,6 +7924,8 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
     else if (IsVolatile)
       OnAccessFunc = IsWrite ? TsanUnalignedVolatileWrite[Idx]
                              : TsanUnalignedVolatileRead[Idx];
+    else if (KeepOnRace)
+      OnAccessFunc = keepEntry(/*Unaligned=*/true);
     else
       OnAccessFunc = IsWrite ? TsanUnalignedWrite[Idx] : TsanUnalignedRead[Idx];
   }
@@ -5428,6 +7989,7 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
   // address: not a merged check, and not a loop-guarded one, whose call
   // is already the guard's rare path.
   const bool Plain = !IsCompoundRW && !IsVolatile && !II.MergedSize &&
+                     !KeepOnRace &&
                      (Alignment >= Align(8) ||
                       (Alignment.value() % (TypeSize / 8)) == 0);
   // Counted to decide whether inlining merged checks would pay.
@@ -5471,6 +8033,17 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
     IRB.CreateStore(Gen, It->second.SeenGen);
     NumLoopGuarded++;
   } else {
+    // -tsan-lo-obj-spec: the check runs unless this thread holds the lock
+    // that guards the object (a merged check covers more than this access).
+    if (const auto It = LoObjGuardOf.find(II.Inst);
+        It != LoObjGuardOf.end() && !II.MergedSize &&
+        LoObjGuards[It->second].Elide) {
+      Instruction *ThenTerm = SplitBlockAndInsertIfThen(
+          IRB.CreateNot(LoObjGuards[It->second].Elide),
+          &*IRB.GetInsertPoint(), /*Unreachable=*/false);
+      IRB.SetInsertPoint(ThenTerm);
+      NumLoObjWrapped++;
+    }
     const bool Verified = II.Flags & InstructionInfo::kDEVerified;
     emitCheck(IRB, II.Inst, Verified, OnAccessFunc, Addr, Idx, IsWrite,
               Plain, Verified ? II.VerifiedHoist : nullptr);
@@ -5536,6 +8109,55 @@ isPointerEscaped(Value *Ptr, Instruction *I, const TargetLibraryInfo &TLI,
   const bool Volatile =
       (AnywhereReason & EscReasonTy(EscapeAnalysisInfo::VOLATILE)).any();
   return LE.ArgObject || Volatile || !LE.noUnorderedPublication();
+}
+
+/// Whether no other thread can access the memory a memcpy/memmove reads at
+/// \p Ptr, so that no race can involve that read (-tsan-memintrin-one-side):
+/// - a constant global defined here with its final contents
+///   (hasDefinitiveInitializer: not a declaration, not interposable, not
+///   externally initialized) and in no explicit section. Clang marks such a
+///   definition constant only when nothing writes it at run time. A mere
+///   declaration is constant by its type alone -- a const view of a linker
+///   set (extern const T __start_x[]) whose entries another thread updates,
+///   or a C++ extern const whose definition elsewhere has a dynamic
+///   initializer -- and a weak or common constant may be replaced by a
+///   written one at link time; a sectioned object may be a linker-set
+///   sentinel read past its end (audit A18, F1-F3). The definition must also
+///   be exact (hasExactDefinition: not linkonce_odr or weak_odr): LLVM takes
+///   every copy of an ODR constant to be equivalent, but a program that breaks
+///   the ODR -- one unit initializing dynamically what another initializes
+///   constantly, or a selectany constant overridden by a strong written
+///   definition -- keeps a copy that is written at run time (A18b, K5). C has
+///   no ODR linkage, so this costs nothing on C programs;
+/// - an alloca whose address is never captured -- not stored, returned,
+///   converted to an integer or passed to a capturing callee. Only this
+///   activation's SSA values reach it, so only this thread does. This is the
+///   rule by which stock TSan omits plain accesses to locals, and it applies
+///   only where that omission does (-tsan-omit-by-pointer-capturing). Not in a
+///   coroutine before it is split: such an alloca may live across a suspend
+///   and be resumed on another thread. This pass meets presplit coroutines
+///   with -sanitizer-early-opt-ep at -O0 and in the default ThinLTO pre-link
+///   (-flto=thin at -O1 and above skips CoroSplit before the optimizer's
+///   end-of-pipeline callbacks). An alloca that enters a coroutine only after
+///   this pass, by ThinLTO post-link inlining, rests on the premise stock's
+///   capture rule shares: one activation runs on one thread at a time, and a
+///   migration synchronizes (audit A18 M2 and K4, A18b).
+/// Escape analysis's verdict is not used: it lets an object be copied into
+/// shared memory by the very memcpy in question (it follows the copy's bytes,
+/// not its own address), so an object holding its own address would be
+/// published by the copy while its read went unrecorded, and a racy reader of
+/// the copy would then race with nothing. The both-sides toggle never meets
+/// that case because it also requires the destination to be private.
+static bool isUnsharedSource(Value *Ptr, const Function &F) {
+  const Value *Obj = getUnderlyingObject(Ptr);
+  if (auto *GV = dyn_cast<GlobalVariable>(Obj))
+    return GV->isConstant() && GV->hasDefinitiveInitializer() &&
+           GV->hasExactDefinition() && !GV->hasSection();
+  if (isa<AllocaInst>(Obj))
+    return ClOmitNonCaptured && !F.isPresplitCoroutine() &&
+           !PointerMayBeCaptured(Obj, /*ReturnCaptures=*/true,
+                                 /*StoreCaptures=*/true);
+  return false;
 }
 
 bool ThreadSanitizer::instrumentInterceptedCalls(
@@ -5624,6 +8246,22 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
       disableInterceptorForInstr(I, IRB);
       NumMemIntrinsicsInterceptorSkipped++;
       // The toggle is IR the pass added; report it as such.
+      return true;
+    }
+
+    // One side only: the source can race with nothing, so only the
+    // destination is checked. The _nosrc entries are __tsan_memcpy and
+    // __tsan_memmove without the source's read range: the destination is
+    // checked in the same interceptor scope, with the same caller pc and
+    // ignore handling; a report's top frame names the _nosrc entry.
+    if (ClMemIntrinOneSide &&
+        isUnsharedSource(M->getArgOperand(1), *I->getFunction())) {
+      NumMemTransferSrcUnchecked++;
+      IRB.CreateCall(
+          isa<MemCpyInst>(M) ? MemcpyNoSrcFn : MemmoveNoSrcFn,
+          {M->getArgOperand(0), M->getArgOperand(1),
+           IRB.CreateIntCast(M->getArgOperand(2), IntptrTy, false)});
+      I->eraseFromParent();
       return true;
     }
 

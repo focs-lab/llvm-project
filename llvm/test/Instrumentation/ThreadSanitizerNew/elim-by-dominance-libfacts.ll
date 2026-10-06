@@ -12,8 +12,10 @@
 ; RUN: opt < %t/c.ll -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis -S | FileCheck %s --check-prefix=DEFINED
 
 ; CHECK-LABEL: @across_table_sync_free
-; ON:          call void @__tsan_write4(ptr @x)
-; ON-NOT:      call void @__tsan_write4(ptr @x)
+; In removal mode the dominating store covers the elided one, so it calls the
+; _keep entry (keep-on-race covers, audit A38).
+; ON:          call void @__tsan_write4_keep(ptr @x)
+; ON-NOT:      call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; OFF-COUNT-2: call void @__tsan_write4(ptr @x)
 ; CHECK:       ret void
 ; CHECK-LABEL: @across_unknown_name

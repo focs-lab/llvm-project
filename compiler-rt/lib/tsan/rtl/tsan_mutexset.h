@@ -28,6 +28,9 @@ class MutexSet {
     u32 seq;
     u32 count;
     bool write;
+    // Taken inside an ignore-sync region: the acquire moved no clock, so the
+    // lock orders nothing and HoldsWrite answers false for it.
+    bool ignored;
 
     Desc() { internal_memset(this, 0, sizeof(*this)); }
     Desc(const Desc& other) { *this = other; }
@@ -39,10 +42,13 @@ class MutexSet {
 
   MutexSet();
   void Reset();
-  void AddAddr(uptr addr, StackID stack_id, bool write);
+  void AddAddr(uptr addr, StackID stack_id, bool write, bool ignored = false);
   void DelAddr(uptr addr, bool destroy = false);
   uptr Size() const;
   Desc Get(uptr i) const;
+  // Whether the set records \p addr as held in write mode. False when the
+  // entry was dropped on overflow: callers may only use a true answer.
+  bool HoldsWrite(uptr addr) const;
 
  private:
 #if !SANITIZER_GO
@@ -78,10 +84,11 @@ class DynamicMutexSet {
 #if SANITIZER_GO
 MutexSet::MutexSet() {}
 void MutexSet::Reset() {}
-void MutexSet::AddAddr(uptr addr, StackID stack_id, bool write) {}
+void MutexSet::AddAddr(uptr addr, StackID stack_id, bool write, bool ignored) {}
 void MutexSet::DelAddr(uptr addr, bool destroy) {}
 uptr MutexSet::Size() const { return 0; }
 MutexSet::Desc MutexSet::Get(uptr i) const { return Desc(); }
+bool MutexSet::HoldsWrite(uptr addr) const { return false; }
 DynamicMutexSet::DynamicMutexSet() : ptr_(&set_) {}
 DynamicMutexSet::~DynamicMutexSet() {}
 #endif

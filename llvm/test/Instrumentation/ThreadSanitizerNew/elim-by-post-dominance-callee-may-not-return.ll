@@ -1,3 +1,5 @@
+; Callees are nounwind, as clang emits them for C: post-dominance refuses a
+; plain call that may unwind.
 ; Post-dominance may cross a call only if the callee returns, and a callee is
 ; known to return when neither it nor anything it calls has a cycle. A natural
 ; loop is not the only cycle: a cycle with two entries is invisible to
@@ -13,7 +15,7 @@ target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:
 target triple = "x86_64-unknown-linux-gnu"
 
 ; Two entries, E1 and E2; spins while the flag stays zero.
-define internal void @spin_two_entries(ptr %flag, i1 %c0) {
+define internal void @spin_two_entries(ptr %flag, i1 %c0) nounwind {
 entry:
   br i1 %c0, label %E1, label %E2
 E1:
@@ -29,7 +31,7 @@ X:
 }
 
 ; The same blocks without the back edges: no cycle, it returns.
-define internal void @check_twice(ptr %flag, i1 %c0) {
+define internal void @check_twice(ptr %flag, i1 %c0) nounwind {
 entry:
   br i1 %c0, label %E1, label %E2
 E1:
@@ -44,7 +46,7 @@ X:
 }
 
 ; Polls the flag by calling itself.
-define internal void @poll_self(ptr %flag) {
+define internal void @poll_self(ptr %flag) nounwind {
 entry:
   %v = load volatile i32, ptr %flag, align 4
   %t = icmp eq i32 %v, 0
@@ -57,7 +59,7 @@ done:
 }
 
 ; Polls the flag by mutual recursion.
-define internal void @poll_a(ptr %flag) {
+define internal void @poll_a(ptr %flag) nounwind {
 entry:
   %v = load volatile i32, ptr %flag, align 4
   %t = icmp eq i32 %v, 0
@@ -68,7 +70,7 @@ again:
 done:
   ret void
 }
-define internal void @poll_b(ptr %flag) {
+define internal void @poll_b(ptr %flag) nounwind {
 entry:
   %v = load volatile i32, ptr %flag, align 4
   %t = icmp eq i32 %v, 0
@@ -81,18 +83,18 @@ done:
 }
 
 ; A callee that calls another loop-free callee: a chain, not a cycle.
-define internal void @chain(ptr %flag, i1 %c0) {
+define internal void @chain(ptr %flag, i1 %c0) nounwind {
   call void @check_twice(ptr %flag, i1 %c0)
   ret void
 }
 
 ; nosync by attribute, so its call through a pointer does not make it
 ; synchronizing; that callee may still never return.
-define internal void @through_pointer(ptr %fn) nosync {
+define internal void @through_pointer(ptr %fn) nounwind nosync {
   call void %fn()
   ret void
 }
-define internal void @direct(ptr %flag) nosync {
+define internal void @direct(ptr %flag) nounwind nosync {
   %v = load volatile i32, ptr %flag, align 4
   ret void
 }
@@ -100,7 +102,7 @@ define internal void @direct(ptr %flag) nosync {
 ; CHECK-LABEL: @across_two_entries
 ; CHECK:         call void @__tsan_write4(ptr %p)
 ; CHECK-NEXT:    store i32 1, ptr %p
-define void @across_two_entries(ptr %p, ptr %flag, i1 %c0) sanitize_thread {
+define void @across_two_entries(ptr %p, ptr %flag, i1 %c0) nounwind sanitize_thread {
   store i32 1, ptr %p, align 8
   call void @spin_two_entries(ptr %flag, i1 %c0)
   store i64 2, ptr %p, align 8
@@ -111,9 +113,9 @@ define void @across_two_entries(ptr %p, ptr %flag, i1 %c0) sanitize_thread {
 ; CHECK-LABEL: @across_no_cycle
 ; CHECK-NOT:     call void @__tsan_write4
 ; CHECK:         store i32 1, ptr %p
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_keep(ptr %p)
 ; CHECK-NEXT:    store i64 2, ptr %p
-define void @across_no_cycle(ptr %p, ptr %flag, i1 %c0) sanitize_thread {
+define void @across_no_cycle(ptr %p, ptr %flag, i1 %c0) nounwind sanitize_thread {
   store i32 1, ptr %p, align 8
   call void @check_twice(ptr %flag, i1 %c0)
   store i64 2, ptr %p, align 8
@@ -123,7 +125,7 @@ define void @across_no_cycle(ptr %p, ptr %flag, i1 %c0) sanitize_thread {
 ; CHECK-LABEL: @across_self_recursion
 ; CHECK:         call void @__tsan_write4(ptr %p)
 ; CHECK-NEXT:    store i32 1, ptr %p
-define void @across_self_recursion(ptr %p, ptr %flag) sanitize_thread {
+define void @across_self_recursion(ptr %p, ptr %flag) nounwind sanitize_thread {
   store i32 1, ptr %p, align 8
   call void @poll_self(ptr %flag)
   store i64 2, ptr %p, align 8
@@ -133,7 +135,7 @@ define void @across_self_recursion(ptr %p, ptr %flag) sanitize_thread {
 ; CHECK-LABEL: @across_mutual_recursion
 ; CHECK:         call void @__tsan_write4(ptr %p)
 ; CHECK-NEXT:    store i32 1, ptr %p
-define void @across_mutual_recursion(ptr %p, ptr %flag) sanitize_thread {
+define void @across_mutual_recursion(ptr %p, ptr %flag) nounwind sanitize_thread {
   store i32 1, ptr %p, align 8
   call void @poll_a(ptr %flag)
   store i64 2, ptr %p, align 8
@@ -144,9 +146,9 @@ define void @across_mutual_recursion(ptr %p, ptr %flag) sanitize_thread {
 ; CHECK-LABEL: @across_chain
 ; CHECK-NOT:     call void @__tsan_write4
 ; CHECK:         store i32 1, ptr %p
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_keep(ptr %p)
 ; CHECK-NEXT:    store i64 2, ptr %p
-define void @across_chain(ptr %p, ptr %flag, i1 %c0) sanitize_thread {
+define void @across_chain(ptr %p, ptr %flag, i1 %c0) nounwind sanitize_thread {
   store i32 1, ptr %p, align 8
   call void @chain(ptr %flag, i1 %c0)
   store i64 2, ptr %p, align 8
@@ -156,7 +158,7 @@ define void @across_chain(ptr %p, ptr %flag, i1 %c0) sanitize_thread {
 ; CHECK-LABEL: @across_call_through_pointer
 ; CHECK:         call void @__tsan_write4(ptr %p)
 ; CHECK-NEXT:    store i32 1, ptr %p
-define void @across_call_through_pointer(ptr %p, ptr %fn) sanitize_thread {
+define void @across_call_through_pointer(ptr %p, ptr %fn) nounwind sanitize_thread {
   store i32 1, ptr %p, align 8
   call void @through_pointer(ptr %fn)
   store i64 2, ptr %p, align 8
@@ -167,9 +169,9 @@ define void @across_call_through_pointer(ptr %p, ptr %fn) sanitize_thread {
 ; CHECK-LABEL: @across_nosync_direct
 ; CHECK-NOT:     call void @__tsan_write4
 ; CHECK:         store i32 1, ptr %p
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_keep(ptr %p)
 ; CHECK-NEXT:    store i64 2, ptr %p
-define void @across_nosync_direct(ptr %p, ptr %flag) sanitize_thread {
+define void @across_nosync_direct(ptr %p, ptr %flag) nounwind sanitize_thread {
   store i32 1, ptr %p, align 8
   call void @direct(ptr %flag)
   store i64 2, ptr %p, align 8

@@ -46,6 +46,15 @@ void *user_aligned_alloc(ThreadState *thr, uptr pc, uptr align, uptr sz);
 void *user_valloc(ThreadState *thr, uptr pc, uptr sz);
 void *user_pvalloc(ThreadState *thr, uptr pc, uptr sz);
 uptr user_alloc_usable_size(const void *p);
+// Whether [p, p + size) lies inside one live user heap block. Reads no user
+// memory, so it is safe on any pointer value (-tsan-lo-obj-spec's owners).
+bool user_heap_contains(uptr p, uptr size);
+// The thread that allocated the live primary-allocator block holding \p p,
+// and the block's start and size in \p beg and \p size; kInvalidTid when
+// \p p is in no such block.
+Tid user_heap_block_owner(uptr p, uptr *beg, uptr *size);
+// G-EA: a block of \p size at \p p is being freed (any thread).
+void LoObjPrivateOnFree(uptr p, uptr size);
 
 // Invoking malloc/free hooks that may be installed by the user.
 void invoke_malloc_hook(void *ptr, uptr size);

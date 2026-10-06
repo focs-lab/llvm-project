@@ -23,7 +23,7 @@ define void @i24_dominates_i16(ptr %p) sanitize_thread {
 ; Positive twin: a 4-byte store covers the 2-byte one.
 define void @i32_dominates_i16(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @i32_dominates_i16
-; CHECK:         call void @__tsan_write4(ptr %p)
+; CHECK:         call void @__tsan_write4_keep(ptr %p)
 ; CHECK-NEXT:    store i32 7, ptr %p
 ; CHECK-NOT:     call void @__tsan_write
 ; CHECK:         ret void
@@ -56,7 +56,7 @@ define void @i16_postdominated_by_i24(ptr %p) sanitize_thread {
 define void @i16_postdominated_by_i32(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @i16_postdominated_by_i32
 ; CHECK-NOT:     call void @__tsan_write2
-; CHECK:         call void @__tsan_write4(ptr %p)
+; CHECK:         call void @__tsan_write4_keep(ptr %p)
 ; CHECK-NEXT:    store i32 7, ptr %p
   store i16 1, ptr %p, align 8
   store i32 7, ptr %p, align 8

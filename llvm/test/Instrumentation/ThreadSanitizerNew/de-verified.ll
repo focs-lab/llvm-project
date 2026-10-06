@@ -45,10 +45,10 @@ define void @two_stores() sanitize_thread {
 ; VER:         %tsan.cells{{[0-9]*}} = load volatile <4 x i32>
 ; VER:         br i1 %{{.*}}, !prof
 ; VER:         call void @__tsan_write4_miss2(ptr %tsan.thr{{[0-9]*}}, ptr @x, ptr %tsan.shadow{{[0-9]*}}, i32 %{{.*}})
-; VER-NOT:     call void @__tsan_write4(ptr @x)
+; VER-NOT:     call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; VER:         store i32 2, ptr @x
 ; DOM-LABEL: define void @two_stores(
-; DOM:         call void @__tsan_write4(ptr @x)
+; DOM:         call void @__tsan_write4_keep(ptr @x)
 ; DOM-NEXT:    store i32 1, ptr @x
 ; DOM-NEXT:    store i32 2, ptr @x
 ; NODE-LABEL: define void @two_stores(
@@ -59,7 +59,7 @@ define void @two_stores() sanitize_thread {
 ; NODE-NEXT:    store i32 2, ptr @x
 ; PD-LABEL: define void @two_stores(
 ; PD:         store i32 1, ptr @x
-; PD-NEXT:    call void @__tsan_write4(ptr @x)
+; PD-NEXT:    call void @__tsan_write4_keep(ptr @x)
 ; PD-NEXT:    store i32 2, ptr @x
 ; AARCH64-LABEL: define void @two_stores(
 ; AARCH64-NOT:     __tsan_write4_miss2
@@ -95,7 +95,7 @@ entry:
 ; Merging is off under the flag: no widened call.
 define void @merge_pair() sanitize_thread {
 ; MERGE-LABEL: define void @merge_pair(
-; MERGE:         call void @__tsan_write8(ptr @s)
+; MERGE:         call void @__tsan_write8_merged(ptr @s)
 ; MERGE-VER-LABEL: define void @merge_pair(
 ; MERGE-VER-NOT:   call void @__tsan_write8
 ; MERGE-VER:       call void @__tsan_write4(ptr @s)

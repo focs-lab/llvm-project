@@ -53,7 +53,7 @@ entry:
 ;--- this is what keeps the two tests above honest.
 define void @same_array_element() nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @same_array_element
-; CHECK:       call void @__tsan_write4(ptr getelementptr
+; CHECK:       call void @__tsan_write4_keep(ptr getelementptr
 ; CHECK-NOT:   call void @__tsan_write4
 ; CHECK:       ret void
 ; NODOM-LABEL: @same_array_element
@@ -86,7 +86,7 @@ entry:
 ;--- A wide access does cover a narrower one at the same address.
 define void @wide_covers_narrow() nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @wide_covers_narrow
-; CHECK:       call void @__tsan_write8(ptr @gv)
+; CHECK:       call void @__tsan_write8_keep(ptr @gv)
 ; CHECK-NOT:   call void @__tsan_write4
 ; CHECK:       ret void
 ; NODOM-LABEL: @wide_covers_narrow

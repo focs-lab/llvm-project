@@ -57,9 +57,9 @@ entry:
 ;--- if every call blocked elimination.
 define void @path_quiet_local_call() nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @path_quiet_local_call
-; CHECK:       call void @__tsan_write4(ptr @g)
+; CHECK:       call void @__tsan_write4_keep(ptr @g)
 ; CHECK:       call void @quiet_local()
-; CHECK-NOT:   call void @__tsan_write4(ptr @g)
+; CHECK-NOT:   call void @__tsan_write4{{(_keep)?}}(ptr @g)
 ; CHECK:       ret void
 ; NODOM-LABEL: @path_quiet_local_call
 ; NODOM:       call void @__tsan_write4(ptr @g)
@@ -115,9 +115,9 @@ entry:
 ;--- earlier access would have missed.
 define void @path_acquire_only() nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @path_acquire_only
-; CHECK:       call void @__tsan_write4(ptr @g)
+; CHECK:       call void @__tsan_write4_keep(ptr @g)
 ; CHECK:       call i32 @pthread_mutex_lock
-; CHECK-NOT:   call void @__tsan_write4(ptr @g)
+; CHECK-NOT:   call void @__tsan_write4{{(_keep)?}}(ptr @g)
 ; CHECK:       ret void
 ; NODOM-LABEL: @path_acquire_only
 ; NODOM:       call void @__tsan_write4(ptr @g)
@@ -168,8 +168,8 @@ exit:
 ;--- above would also pass if loops simply disabled the optimization.
 define void @loop_backedge_quiet(i32 %n) nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @loop_backedge_quiet
-; CHECK:       call void @__tsan_write4(ptr @g)
-; CHECK-NOT:   call void @__tsan_write4(ptr @g)
+; CHECK:       call void @__tsan_write4_keep(ptr @g)
+; CHECK-NOT:   call void @__tsan_write4{{(_keep)?}}(ptr @g)
 ; CHECK:       ret void
 ; NODOM-LABEL: @loop_backedge_quiet
 ; NODOM:       call void @__tsan_write4(ptr @g)
@@ -200,9 +200,9 @@ exit:
 ;--- the elimination: nothing on it can run between the two accesses.
 define void @diverging_branch_does_not_veto(i1 %c) nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @diverging_branch_does_not_veto
-; CHECK:       call void @__tsan_write4(ptr @g)
+; CHECK:       call void @__tsan_write4_keep(ptr @g)
 ; CHECK:       br i1
-; CHECK-NOT:   call void @__tsan_write4(ptr @g)
+; CHECK-NOT:   call void @__tsan_write4{{(_keep)?}}(ptr @g)
 ; CHECK:       ret void
 ; NODOM-LABEL: @diverging_branch_does_not_veto
 ; NODOM:       call void @__tsan_write4(ptr @g)

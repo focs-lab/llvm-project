@@ -32,7 +32,8 @@ declare i32 @setjmp(ptr) returns_twice
 
 ; Positive: lock; cover; access; unlock -- all in one block of the loop.
 ; DOM-LABEL:     @dom_cover_same_block
-; DOM:           call void @__tsan_write4(ptr @x)
+; DOM-NOCUT:           call void @__tsan_write4(ptr @x)
+; DOM-CUT:           call void @__tsan_write4_keep(ptr @x)
 ; DOM-NEXT:      store i32 1, ptr @x
 ; DOM-NOCUT-NEXT: call void @__tsan_write4(ptr @x)
 ; DOM-NOCUT-NEXT: store i32 2, ptr @x
@@ -57,7 +58,8 @@ exit:
 ; the latch; every cycle through the body passes the header, and so does every
 ; path from the header to the body other than the direct edge.
 ; DOM-LABEL:     @dom_cover_in_header
-; DOM:           call void @__tsan_write4(ptr @x)
+; DOM-NOCUT:           call void @__tsan_write4(ptr @x)
+; DOM-CUT:           call void @__tsan_write4_keep(ptr @x)
 ; DOM-NEXT:      store i32 1, ptr @x
 ; DOM:         body:
 ; DOM-NOCUT-NEXT: call void @__tsan_write4(ptr @x)
@@ -173,7 +175,8 @@ exit:
 ; straight from the header; the unlock in the latch lies only on paths that
 ; return to the cover's block.
 ; DOM-LABEL:     @dom_access_after_loop
-; DOM:           call void @__tsan_write4(ptr @x)
+; DOM-NOCUT:           call void @__tsan_write4(ptr @x)
+; DOM-CUT:           call void @__tsan_write4_keep(ptr @x)
 ; DOM-NEXT:      store i32 1, ptr @x
 ; DOM:         after:
 ; DOM-NOCUT-NEXT: call void @__tsan_write4(ptr @x)
@@ -280,7 +283,8 @@ exit:
 ; Positive twin: the unlock moves to the outer latch, on the cycles that pass
 ; the cover; the inner cycle is clean.
 ; DOM-LABEL:     @dom_two_block_cycle_clean
-; DOM:           call void @__tsan_write4(ptr @x)
+; DOM-NOCUT:           call void @__tsan_write4(ptr @x)
+; DOM-CUT:           call void @__tsan_write4_keep(ptr @x)
 ; DOM-NEXT:      store i32 1, ptr @x
 ; DOM:         inner:
 ; DOM-NOCUT-NEXT: call void @__tsan_write4(ptr @x)
@@ -390,9 +394,10 @@ after:
 ; PD-LABEL:      @pd_cover_same_block
 ; PD-NOCUT:      call void @__tsan_write4(ptr @x)
 ; PD-NOCUT-NEXT: store i32 1, ptr @x
-; PD-CUT-NOT:    call void @__tsan_write4(ptr @x)
+; PD-CUT-NOT:    call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; PD-CUT:        store i32 1, ptr @x
-; PD-NEXT:       call void @__tsan_write4(ptr @x)
+; PD-NOCUT-NEXT:       call void @__tsan_write4(ptr @x)
+; PD-CUT-NEXT:       call void @__tsan_write4_keep(ptr @x)
 ; PD-NEXT:       store i32 2, ptr @x
 define void @pd_cover_same_block(i32 %n) sanitize_thread {
 entry:

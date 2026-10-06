@@ -41,8 +41,8 @@ define void @across_mfence() nounwind uwtable sanitize_thread {
 ;--- An intrinsic that touches no memory has nothing to synchronize through.
 define void @across_fabs(float %x) nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @across_fabs
-; CHECK:       call void @__tsan_write4(ptr @g)
-; CHECK-NOT:   call void @__tsan_write4(ptr @g)
+; CHECK:       call void @__tsan_write4_keep(ptr @g)
+; CHECK-NOT:   call void @__tsan_write4{{(_keep)?}}(ptr @g)
 ; CHECK:       ret void
 ; NODOM-LABEL: @across_fabs
 ; NODOM:       call void @__tsan_write4(ptr @g)
@@ -60,8 +60,8 @@ define void @across_fabs(float %x) nounwind uwtable sanitize_thread {
 ;--- what the analysis achieves.
 define void @across_memset(ptr %p) nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @across_memset
-; CHECK:       call void @__tsan_write4(ptr @g)
-; CHECK-NOT:   call void @__tsan_write4(ptr @g)
+; CHECK:       call void @__tsan_write4_keep(ptr @g)
+; CHECK-NOT:   call void @__tsan_write4{{(_keep)?}}(ptr @g)
 ; CHECK:       ret void
 ; NODOM-LABEL: @across_memset
 ; NODOM:       call void @__tsan_write4(ptr @g)

@@ -14,7 +14,7 @@ define void @predom_diamond_write_covers_load(i1 %cond) nounwind uwtable sanitiz
 entry:
   ; CHECK-LABEL: @predom_diamond_write_covers_load
   ; This is the pre-dominating store. It must be instrumented.
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 1, ptr @GV1, align 4
   store i32 1, ptr @GV1, align 4
   br i1 %cond, label %branch1, label %branch2
@@ -54,7 +54,7 @@ define void @predom_diamond_path_not_clear(i1 %cond) nounwind uwtable sanitize_t
 entry:
   ; CHECK-LABEL: @predom_diamond_path_not_clear
   ; The pre-dominating store is instrumented as usual.
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 1, ptr @GV1, align 4
   store i32 1, ptr @GV1, align 4
   br i1 %cond, label %branch1, label %branch2

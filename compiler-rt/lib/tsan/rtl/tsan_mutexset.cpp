@@ -21,12 +21,13 @@ MutexSet::MutexSet() {
 
 void MutexSet::Reset() { internal_memset(this, 0, sizeof(*this)); }
 
-void MutexSet::AddAddr(uptr addr, StackID stack_id, bool write) {
+void MutexSet::AddAddr(uptr addr, StackID stack_id, bool write, bool ignored) {
   // Look up existing mutex with the same id.
   for (uptr i = 0; i < size_; i++) {
     if (descs_[i].addr == addr) {
       descs_[i].count++;
       descs_[i].seq = seq_++;
+      descs_[i].ignored |= ignored;
       return;
     }
   }
@@ -46,6 +47,7 @@ void MutexSet::AddAddr(uptr addr, StackID stack_id, bool write) {
   descs_[size_].write = write;
   descs_[size_].seq = seq_++;
   descs_[size_].count = 1;
+  descs_[size_].ignored = ignored;
   size_++;
 }
 
@@ -67,6 +69,13 @@ void MutexSet::RemovePos(uptr i) {
 
 uptr MutexSet::Size() const {
   return size_;
+}
+
+bool MutexSet::HoldsWrite(uptr addr) const {
+  for (uptr i = 0; i < size_; i++)
+    if (descs_[i].addr == addr)
+      return descs_[i].write && !descs_[i].ignored;
+  return false;
 }
 
 MutexSet::Desc MutexSet::Get(uptr i) const {

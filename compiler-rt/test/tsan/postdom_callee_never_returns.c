@@ -71,7 +71,7 @@ __attribute__((noinline)) int wait_for_flag(volatile int *f, int c0) {
 // of 2 the only one of that value, so the checks cannot match elsewhere.
 // CONTROL-LABEL: define {{.*}}@load_call_store
 // CONTROL-NOT:     call void @__tsan_read4
-// CONTROL:         call void @__tsan_write8(ptr @x)
+// CONTROL:         call void @__tsan_write8_keep(ptr @x)
 // CONTROL-NEXT:    store i64 2, ptr @x
 // KEPT-LABEL:    define {{.*}}@load_call_store
 // KEPT:            call void @__tsan_read4(ptr @x)

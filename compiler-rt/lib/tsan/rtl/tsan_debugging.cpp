@@ -37,6 +37,8 @@ static const char *ReportTypeDescription(ReportType typ) {
     case ReportTypeDeadlock: return "lock-order-inversion";
     case ReportTypeMutexHeldWrongContext:
       return "mutex-held-in-wrong-context";
+    case ReportTypeLoObjPrivate:
+      return "lo-obj-private-second-thread";
       // No default case so compiler warns us if we miss one
   }
   UNREACHABLE("missing case");

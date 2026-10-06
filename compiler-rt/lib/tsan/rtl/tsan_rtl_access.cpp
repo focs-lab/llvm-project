@@ -11,6 +11,7 @@
 // Definitions of memory access and function entry/exit entry points.
 //===----------------------------------------------------------------------===//
 
+#include "sanitizer_common/sanitizer_ptrauth.h"
 #include "tsan_rtl.h"
 #if TSAN_REX_FILTER
 #include "tsan_filter.h"
@@ -233,6 +234,33 @@ ALWAYS_INLINE void NoteEviction(ThreadState* thr, RawShadow* shadow_mem,
 }
 #endif
 
+// A race report leaves the granule [kRodata, empty, empty, empty] and stores
+// nothing of the access that raced. kAccessKeepOnRace marks a check that
+// stands for several of the program's accesses: a merged group, or a granule
+// of a loop range. Checked one by one, the accesses after the one that raced
+// would be stored, so a later race on one of them is still reported; the one
+// wider check stores the record anyway, in the first free cell after the
+// marker (audit A26, H2). Other threads may have filled the granule while the
+// report ran; the record then evicts a cell chosen by the trace position, as
+// CheckRaces does, but never cell 0 (the marker, or a freed granule's
+// FreedMarker) nor a freed granule's cell 1, the freeing thread's record
+// (audit A38, F6).
+ALWAYS_INLINE void StoreAfterRace(ThreadState* thr, RawShadow* shadow_mem,
+                                  Shadow cur) {
+  for (uptr i = 1; i < kShadowCnt; i++) {
+    if (LoadShadow(&shadow_mem[i]) == Shadow::kEmpty) {
+      StoreShadow(&shadow_mem[i], cur.raw());
+      return;
+    }
+  }
+  const uptr first =
+      Shadow(LoadShadow(&shadow_mem[0])).sid() == kFreeSid ? 2 : 1;
+  const uptr index =
+      first + atomic_load_relaxed(&thr->trace_pos) / sizeof(Event) %
+                  (kShadowCnt - first);
+  StoreShadow(&shadow_mem[index], cur.raw());
+}
+
 #if !TSAN_VECTORIZE
 ALWAYS_INLINE
 bool ContainsSameAccess(RawShadow* s, Shadow cur, int unused0, int unused1,
@@ -283,6 +311,8 @@ bool CheckRaces(ThreadState* thr, RawShadow* shadow_mem, Shadow cur,
     if (LIKELY(thr->clock.Get(old.sid()) >= old.epoch()))
       continue;
     DoReportRace(thr, shadow_mem, cur, old, typ);
+    if (typ & kAccessKeepOnRace)
+      StoreAfterRace(thr, shadow_mem, cur);
     return true;
   }
   // We did not find any races and had already stored
@@ -464,6 +494,8 @@ SHARED:
     goto STORE;
 
   DoReportRaceV(thr, shadow_mem, cur, concurrent_mask, shadow, typ);
+  if (typ & kAccessKeepOnRace)
+    StoreAfterRace(thr, shadow_mem, cur);
   return true;
 }
 
@@ -551,6 +583,9 @@ ALWAYS_INLINE void MemoryAccessGivenTest(ThreadState* thr, uptr pc, uptr addr,
   if (UNLIKELY(thr->fast_state.GetIgnoreBit()))
     return;
 #if !SANITIZER_GO
+  // cur_raw is the fast state with the access's bits, loaded with no runtime
+  // call since: if it carries the single bit (Shadow's read bit), the flag
+  // was set then and still is, and cur is never used.
   if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
     return;
 #endif
@@ -570,6 +605,11 @@ void CheckInlineHitTestAbi(ThreadState* thr) {
            0);
   CHECK_EQ(reinterpret_cast<uptr>(&thr->current) - reinterpret_cast<uptr>(thr),
            40);
+  // -tsan-inline-hit-test-skip-single loads the single-mode flag as a u32.
+  CHECK_EQ(reinterpret_cast<uptr>(&thr->dynstc_single) -
+               reinterpret_cast<uptr>(thr),
+           12);
+  CHECK_EQ(sizeof(thr->dynstc_single), 4);
   CHECK_EQ(reinterpret_cast<uptr>(thr),
            reinterpret_cast<uptr>(__tsan_thread_placeholder));
   CHECK_EQ(static_cast<u32>(Shadow::kRodata), 0x40000000u);
@@ -578,6 +618,20 @@ void CheckInlineHitTestAbi(ThreadState* thr) {
   const u32 fs_word = *reinterpret_cast<const u32*>(thr);
   Shadow w(thr->fast_state, 0x1003, 2, kAccessRead);
   CHECK_EQ(static_cast<u32>(w.raw()), fs_word | (3u << 3) | 0x40000000u);
+  // -tsan-inline-hit-test-skip-single=fs tests bit 30 of that word: the
+  // single bit, which a Shadow built from the fast state drops.
+  FastState single_fs = thr->fast_state;
+  single_fs.SetSingleBit(true);
+  u32 single_word;
+  internal_memcpy(&single_word, &single_fs, sizeof(single_word));
+  CHECK_EQ(single_word, fs_word | 0x40000000u);
+  single_fs.SetSingleBit(false);
+  internal_memcpy(&single_word, &single_fs, sizeof(single_word));
+  CHECK_EQ(single_word, fs_word & ~0x40000000u);
+  single_fs.SetSingleBit(true);
+  CHECK_EQ(static_cast<u32>(
+               Shadow(single_fs, 0x1000, 4, kAccessWrite).raw()) & 0x40000000u,
+           0);
   // Shadow cell: a global, the stack, and addresses in the heap and the
   // executable's ranges (the mapping is arithmetic; nothing is dereferenced).
   static char probe_global;
@@ -652,7 +706,11 @@ ALWAYS_INLINE USED void MemoryAccess16(ThreadState* thr, uptr pc, uptr addr,
     if (!TryTraceMemoryAccessRange(thr, pc, addr, size, typ))
       return RestartMemoryAccess16(thr, pc, addr, typ);
     traced = true;
-    if (UNLIKELY(CheckRaces(thr, shadow_mem, cur, shadow, access, typ)))
+    // A check that keeps its record (kAccessKeepOnRace) stands for other
+    // checks of the same bytes, which would have gone on to the second
+    // granule: so does it.
+    if (UNLIKELY(CheckRaces(thr, shadow_mem, cur, shadow, access, typ)) &&
+        !(typ & kAccessKeepOnRace))
       return;
   }
 SECOND:
@@ -694,7 +752,11 @@ ALWAYS_INLINE USED void UnalignedMemoryAccess(ThreadState* thr, uptr pc,
     if (!TryTraceMemoryAccessRange(thr, pc, addr, size, typ))
       return RestartUnalignedMemoryAccess(thr, pc, addr, size, typ);
     traced = true;
-    if (UNLIKELY(CheckRaces(thr, shadow_mem, cur, shadow, access, typ)))
+    // A check that keeps its record (kAccessKeepOnRace) stands for other
+    // checks of the same bytes, which would have gone on to the second
+    // granule: so does it.
+    if (UNLIKELY(CheckRaces(thr, shadow_mem, cur, shadow, access, typ)) &&
+        !(typ & kAccessKeepOnRace))
       return;
   }
 SECOND:
@@ -942,7 +1004,10 @@ template void MemoryAccessRangeT<false>(ThreadState* thr, uptr pc, uptr addr,
 // first granule holds kRodata -- the marker a race report leaves behind -- so
 // after one report on a[0] it would never check the rest of a again, while
 // the per-access checks it replaces each check their own granule. Reads still
-// pass over .rodata granule by granule, as those per-access checks do.
+// pass over .rodata granule by granule, as those per-access checks do. A
+// granule that reports a race keeps its record (kAccessKeepOnRace): it stands
+// for every access of the loop to that granule, and those after the racing one
+// would have been stored.
 template <bool is_read>
 NOINLINE void RestartMemoryAccessRangeAll(ThreadState* thr, uptr pc, uptr addr,
                                           uptr size) {
@@ -954,7 +1019,8 @@ template <bool is_read>
 void MemoryAccessRangeAllT(ThreadState* thr, uptr pc, uptr addr, uptr size) {
   if (size == 0)
     return;
-  const AccessType typ = is_read ? kAccessRead : kAccessWrite;
+  const AccessType typ =
+      (is_read ? kAccessRead : kAccessWrite) | kAccessKeepOnRace;
   RawShadow* shadow_mem = MemToShadow(addr);
   FastState fast_state = thr->fast_state;
   if (UNLIKELY(fast_state.GetIgnoreBit()))
@@ -1046,6 +1112,41 @@ TSAN_MISS2(__tsan_write2_miss2, 2, kAccessWrite)
 TSAN_MISS2(__tsan_write4_miss2, 4, kAccessWrite)
 TSAN_MISS2(__tsan_write8_miss2, 8, kAccessWrite)
 #  undef TSAN_MISS2
+
+// The miss entries of an inline test that may come first on its path under
+// -tsan-fe-sink, where the function's frame may not be pushed yet. With a null
+// entry_pc they are the plain miss entries. Otherwise they push the frame and
+// then take the full MemoryAccess, keeping only the test's verdict: the
+// frame's trace event may switch trace parts, and a part switch may re-attach
+// the thread to a new slot (SlotLock), so the access word and fast state the
+// test computed can be stale by then.
+#  define TSAN_MISS2_FE(NAME, SIZE, TYP)                                       \
+    extern "C" SANITIZER_INTERFACE_ATTRIBUTE void NAME(                        \
+        void* thr, void* addr, void* shadow, __sanitizer::u32 cur,            \
+        void* entry_pc) {                                                      \
+      __tsan::ThreadState* t = static_cast<__tsan::ThreadState*>(thr);         \
+      const __sanitizer::uptr pc =                                             \
+          (__sanitizer::uptr)__builtin_return_address(0);                      \
+      if (UNLIKELY(entry_pc)) {                                                \
+        __tsan::FuncEntry(t, (__sanitizer::uptr)ptrauth_strip(entry_pc, 0));   \
+        __tsan::MemoryAccess(t, pc, (__sanitizer::uptr)addr, SIZE,             \
+                             __tsan::TYP);                                     \
+        return;                                                                \
+      }                                                                        \
+      __tsan::MemoryAccessGivenTest(t, pc, (__sanitizer::uptr)addr, SIZE,      \
+                                    __tsan::TYP,                               \
+                                    static_cast<__tsan::RawShadow*>(shadow),   \
+                                    cur);                                      \
+    }
+TSAN_MISS2_FE(__tsan_read1_miss2_fe, 1, kAccessRead)
+TSAN_MISS2_FE(__tsan_read2_miss2_fe, 2, kAccessRead)
+TSAN_MISS2_FE(__tsan_read4_miss2_fe, 4, kAccessRead)
+TSAN_MISS2_FE(__tsan_read8_miss2_fe, 8, kAccessRead)
+TSAN_MISS2_FE(__tsan_write1_miss2_fe, 1, kAccessWrite)
+TSAN_MISS2_FE(__tsan_write2_miss2_fe, 2, kAccessWrite)
+TSAN_MISS2_FE(__tsan_write4_miss2_fe, 4, kAccessWrite)
+TSAN_MISS2_FE(__tsan_write8_miss2_fe, 8, kAccessWrite)
+#  undef TSAN_MISS2_FE
 #endif  // !SANITIZER_GO
 
 #if !SANITIZER_GO

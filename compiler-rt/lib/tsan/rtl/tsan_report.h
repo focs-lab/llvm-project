@@ -35,7 +35,8 @@ enum ReportType {
   ReportTypeSignalUnsafe,
   ReportTypeErrnoInSignal,
   ReportTypeDeadlock,
-  ReportTypeMutexHeldWrongContext
+  ReportTypeMutexHeldWrongContext,
+  ReportTypeLoObjPrivate
 };
 
 struct ReportStack {

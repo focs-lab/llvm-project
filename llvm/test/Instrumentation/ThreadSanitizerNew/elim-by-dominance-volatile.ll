@@ -17,8 +17,8 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 ; CHECK: call void @__tsan_volatile_write4(ptr @x)
 ; CHECK: ret void
 ; PLAIN-LABEL: @mixed
-; PLAIN: call void @__tsan_write4(ptr @x)
-; PLAIN-NOT: call void @__tsan_write4(ptr @x)
+; PLAIN: call void @__tsan_write4_keep(ptr @x)
+; PLAIN-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; PLAIN: ret void
 define void @mixed() sanitize_thread {
   store i32 1, ptr @x, align 4

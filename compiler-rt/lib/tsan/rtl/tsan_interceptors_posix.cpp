@@ -2113,6 +2113,12 @@ static void CallUserSignalHandler(ThreadState *thr, bool sync, bool acquire,
       thr->fast_state.SetIgnoreBit();
     thr->ignore_interceptors = ignore_interceptors;
     thr->ignore_sync = ignore_sync;
+#if !SANITIZER_APPLE
+    // -tsan-lo-obj-spec: an answer the handler cached does not hold inside an
+    // ignore-sync region (tsan_rtl.cpp).
+    if (ignore_sync)
+      __tsan_lo_obj_cached_owner = 0;
+#endif
     thr->in_symbolizer = in_symbolizer;
   }
   // We do not detect errno spoiling for SIGTERM,

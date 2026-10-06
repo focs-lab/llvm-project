@@ -177,6 +177,7 @@ enum : AccessType {
   kAccessCheckOnly = 1 << 5,   // check for races, but don't store
   kAccessNoRodata = 1 << 6,    // don't check for .rodata marker
   kAccessSlotLocked = 1 << 7,  // memory access with TidSlot locked
+  kAccessKeepOnRace = 1 << 8,  // store the access even when it reports a race
 };
 
 // Descriptor of user's memory block.

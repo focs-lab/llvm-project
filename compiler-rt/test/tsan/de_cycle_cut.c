@@ -31,7 +31,7 @@ __attribute__((noinline)) void spin(long n) {
 }
 
 // CUT-LABEL:   define {{.*}}@body(
-// CUT:           call void @__tsan_write8(ptr @x)
+// CUT:           call void @__tsan_write8_keep(ptr @x)
 // CUT-NEXT:      store volatile i64 1, ptr @x
 // CUT-NEXT:      store volatile i64 2, ptr @x
 // NOCUT-LABEL: define {{.*}}@body(

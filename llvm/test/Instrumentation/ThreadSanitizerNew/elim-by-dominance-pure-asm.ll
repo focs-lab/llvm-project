@@ -12,10 +12,11 @@ target triple = "x86_64-unknown-linux-gnu"
 @x = global i32 0, align 4
 
 ; CHECK-LABEL: @across_pure_asm(
-; CHECK:         call void @__tsan_write4(ptr @x)
+; OFF:         call void @__tsan_write4(ptr @x)
+; ON:         call void @__tsan_write4_keep(ptr @x)
 ; CHECK-NEXT:    store i32 1, ptr @x
 ; OFF:           call void @__tsan_write4(ptr @x)
-; ON-NOT:        call void @__tsan_write4(ptr @x)
+; ON-NOT:        call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK:         store i32 %r, ptr @x
 define void @across_pure_asm() sanitize_thread {
   store i32 1, ptr @x, align 4

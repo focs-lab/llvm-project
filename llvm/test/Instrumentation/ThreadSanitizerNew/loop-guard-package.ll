@@ -22,7 +22,7 @@ target triple = "x86_64-unknown-linux-gnu"
 ; its own guarded __tsan_write4, whether merge is on or not.
 define void @fields(i32 %k) sanitize_thread {
 ; MERGE-LABEL: @fields(
-; MERGE:         call void @__tsan_write8(ptr @s)
+; MERGE:         call void @__tsan_write8_merged(ptr @s)
 ; MERGE-NOT:     call void @__tsan_write4
 ; MERGE:         ret void
 ; GUARD-LABEL: @fields(

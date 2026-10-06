@@ -55,7 +55,7 @@ entry:
 ; 8-byte store and load of the same address, one granule. The load is removed.
 define i64 @eight_bytes(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @eight_bytes
-; CHECK:         call void @__tsan_write8(ptr %p)
+; CHECK:         call void @__tsan_write8_keep(ptr %p)
 ; CHECK-NOT:     call void @__tsan_read8
 ; CHECK:         ret i64
 entry:
@@ -68,7 +68,7 @@ entry:
 ; straddle. The load is removed.
 define i32 @aligned_four_bytes(ptr %p) sanitize_thread {
 ; CHECK-LABEL: @aligned_four_bytes
-; CHECK:         call void @__tsan_write4(ptr %p)
+; CHECK:         call void @__tsan_write4_keep(ptr %p)
 ; CHECK-NOT:     call void @__tsan_read4
 ; CHECK:         ret i32
 entry:

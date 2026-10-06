@@ -19,7 +19,7 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 define void @write_covers_earlier_read(i1 %c) nounwind uwtable sanitize_thread {
 ; CHECK-LABEL: @write_covers_earlier_read
 ; CHECK-NOT:   call void @__tsan_read4(ptr @g)
-; CHECK:       call void @__tsan_write4(ptr @g)
+; CHECK:       call void @__tsan_write4_keep(ptr @g)
 ; CHECK:       ret void
 ; NOPOSTDOM-LABEL: @write_covers_earlier_read
 ; NOPOSTDOM:       call void @__tsan_read4(ptr @g)

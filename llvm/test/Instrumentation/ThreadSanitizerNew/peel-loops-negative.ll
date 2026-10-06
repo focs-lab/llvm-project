@@ -13,7 +13,7 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 
 ; CHECK-LABEL: @walk
 ; CHECK-COUNT-1: call void @__tsan_write4(
-; CHECK-NOT: call void @__tsan_write4(
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(
 ; CHECK: ret void
 define void @walk(ptr %a, i32 %n) sanitize_thread {
 entry:
@@ -31,7 +31,7 @@ exit:
 
 ; CHECK-LABEL: @volatile_only
 ; CHECK-COUNT-1: call void @__tsan_write4(ptr @v)
-; CHECK-NOT: call void @__tsan_write4(ptr @v)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @v)
 ; CHECK: ret void
 define void @volatile_only(i32 %n) sanitize_thread {
 entry:
@@ -47,7 +47,7 @@ exit:
 }
 
 ; CHECK-LABEL: @invariant
-; CHECK: call void @__tsan_write4(ptr @g)
+; CHECK: call void @__tsan_write4_keep(ptr @g)
 ; CHECK: ret void
 define void @invariant(i32 %n) sanitize_thread {
 entry:

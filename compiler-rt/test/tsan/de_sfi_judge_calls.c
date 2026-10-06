@@ -33,9 +33,9 @@ __attribute__((noinline)) void work(int n) {
 }
 
 // JUDGED-LABEL: define {{.*}}@body(
-// JUDGED:         call void @__tsan_write8(ptr @x)
+// JUDGED:         call void @__tsan_write8_keep(ptr @x)
 // JUDGED-NEXT:    store volatile i64 1, ptr @x
-// JUDGED-NOT:     call void @__tsan_write8(ptr @x)
+// JUDGED-NOT:     call void @__tsan_write8{{(_keep)?}}(ptr @x)
 // JUDGED:         store volatile i64 2, ptr @x
 // KEPT-LABEL:   define {{.*}}@body(
 // KEPT:           call void @__tsan_write8(ptr @x)

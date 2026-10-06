@@ -109,7 +109,7 @@ branch2:
 merge:
   ; CHECK:      merge:
   ; access_B, the post-dominator, is instrumented.
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 3, ptr @GV1, align 4
   store i32 3, ptr @GV1, align 4
   ret void
@@ -147,7 +147,7 @@ branch2:
 merge:
   ; CHECK:      merge:
   ; access_B, the post-dominator, is instrumented.
-  ; CHECK-NEXT: call void @__tsan_write4(ptr @GV1)
+  ; CHECK-NEXT: call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 3, ptr @GV1, align 4
   store i32 3, ptr @GV1, align 4
   ret void

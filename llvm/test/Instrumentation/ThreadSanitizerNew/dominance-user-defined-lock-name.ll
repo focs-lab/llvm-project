@@ -61,7 +61,7 @@ define void @writer_decl() sanitize_thread {
 ; CHECK: {{call|invoke}} void @acquire_lock()
 ; CHECK: call void @__tsan_write4(ptr @x)
 ; CHECK-LABEL: define void @writer_decl(
-; CHECK: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write4_keep(ptr @x)
 ; CHECK: {{call|invoke}} i32 @pthread_mutex_lock(
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void

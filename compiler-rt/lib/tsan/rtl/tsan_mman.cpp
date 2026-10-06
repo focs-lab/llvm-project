@@ -264,16 +264,35 @@ void OnUserAlloc(ThreadState *thr, uptr pc, uptr p, uptr sz, bool write) {
     MemoryResetRange(thr, pc, (uptr)p, sz);
 }
 
+// -tsan-lo-obj-spec's cached owner (tsan_rtl.cpp) must not outlive the owner:
+// a new object at the same address may have another lock. Frees by other
+// threads are a stated condition (no owner is freed while a thread holds its
+// lock).
+static void ForgetFreedLoObjOwner(uptr p, uptr sz) {
+#if !SANITIZER_GO && !SANITIZER_APPLE
+  if (__tsan_lo_obj_cached_owner - p < sz)
+    __tsan_lo_obj_cached_owner = 0;
+  if (__tsan_lo_obj_cached_private - p < sz)
+    __tsan_lo_obj_cached_private = 0;
+  for (int i = 0; i < 2 * kLoObjPrivateRoots; i += 2)
+    if (__tsan_lo_obj_cached_proots[i] - p < sz)
+      __tsan_lo_obj_cached_proots[i] = __tsan_lo_obj_cached_proots[i + 1] = 0;
+  LoObjPrivateOnFree(p, sz);
+#endif
+}
+
 void OnUserFree(ThreadState *thr, uptr pc, uptr p, bool write) {
   CHECK_NE(p, (void*)0);
   if (!thr->slot) {
     // Very early/late in thread lifetime, or during fork.
     UNUSED uptr sz = ctx->metamap.FreeBlock(thr->proc(), p, false);
+    ForgetFreedLoObjOwner(p, sz);
     DPrintf("#%d: free(0x%zx, %zu) (no slot)\n", thr->tid, p, sz);
     return;
   }
   SlotLocker locker(thr);
   uptr sz = ctx->metamap.FreeBlock(thr->proc(), p, true);
+  ForgetFreedLoObjOwner(p, sz);
   DPrintf("#%d: free(0x%zx, %zu)\n", thr->tid, p, sz);
   if (write && thr->ignore_reads_and_writes == 0)
     MemoryRangeFreed(thr, pc, (uptr)p, sz);
@@ -366,6 +385,33 @@ static const void *user_alloc_begin(const void *p) {
     return nullptr;  // Not a valid pointer.
 
   return (const void *)beg;
+}
+
+bool user_heap_contains(uptr p, uptr size) {
+  // The primary allocator never unmaps its chunks, so a read after this check
+  // cannot fault even if the block is freed meanwhile; the secondary unmaps
+  // large blocks after its lock, and scanning it takes a global lock.
+  if (!allocator()->FromPrimary((const void *)p))
+    return false;
+  const void *beg = user_alloc_begin((const void *)p);
+  if (!beg)
+    return false;
+  MBlock *b = ctx->metamap.GetBlock((uptr)beg);
+  return b && p + size <= (uptr)beg + b->siz;
+}
+
+Tid user_heap_block_owner(uptr p, uptr *beg, uptr *size) {
+  if (!allocator()->FromPrimary((const void *)p))
+    return kInvalidTid;
+  const void *b = user_alloc_begin((const void *)p);
+  if (!b)
+    return kInvalidTid;
+  const MBlock *m = ctx->metamap.GetBlock((uptr)b);
+  if (!m)
+    return kInvalidTid;
+  *beg = (uptr)b;
+  *size = m->siz;
+  return m->tid;
 }
 
 uptr user_alloc_usable_size(const void *p) {

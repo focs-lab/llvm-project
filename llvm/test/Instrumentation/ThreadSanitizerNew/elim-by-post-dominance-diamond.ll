@@ -37,7 +37,7 @@ merge:
   ; CHECK:      merge:
   ; This is the post-dominating store. It must be instrumented.
   ; INSTRUMENTATION EXPECTED.
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 3, ptr @GV1, align 4
   store i32 3, ptr @GV1, align 4
   ; CHECK:      ret void
@@ -80,7 +80,7 @@ branch2:
 merge:
   ; CHECK:      merge:
   ; The post-dominating store is always instrumented.
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 3, ptr @GV1, align 4
   store i32 3, ptr @GV1, align 4
   ; CHECK:      ret void

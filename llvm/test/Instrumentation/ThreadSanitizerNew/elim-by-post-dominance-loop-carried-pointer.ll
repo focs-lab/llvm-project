@@ -76,7 +76,7 @@ exit:
 define void @invariant_pointer_cover_in_next_iteration(ptr %base, i64 %n, ptr %m) sanitize_thread {
 ; CHECK-LABEL: @invariant_pointer_cover_in_next_iteration
 ; CHECK:       header:
-; CHECK:         call void @__tsan_write4(ptr %base)
+; CHECK:         call void @__tsan_write4_keep(ptr %base)
 ; CHECK:       body:
 ; CHECK:         @pthread_mutex_unlock
 ; CHECK:       r.noexc:
@@ -109,7 +109,7 @@ define void @phi_pointer_cover_in_same_iteration(ptr %base, i64 %n, ptr %m) sani
 ; CHECK:         store i32 1, ptr %p
 ; CHECK:         @pthread_mutex_unlock
 ; CHECK:       r.noexc:
-; CHECK-NEXT:    call void @__tsan_write4(ptr %p)
+; CHECK-NEXT:    call void @__tsan_write4_keep(ptr %p)
 ; CHECK-NEXT:    store i32 2, ptr %p
 entry:
   br label %body

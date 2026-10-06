@@ -12,8 +12,8 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 @x = global i64 0, align 8
 
 ; CHECK-LABEL: @wide_covers_narrow
-; CHECK: call void @__tsan_write8(ptr @x)
-; CHECK-NOT: call void @__tsan_write4(ptr @x)
+; CHECK: call void @__tsan_write8_keep(ptr @x)
+; CHECK-NOT: call void @__tsan_write4{{(_keep)?}}(ptr @x)
 ; CHECK: ret void
 define void @wide_covers_narrow() sanitize_thread {
   store i64 1, ptr @x, align 8

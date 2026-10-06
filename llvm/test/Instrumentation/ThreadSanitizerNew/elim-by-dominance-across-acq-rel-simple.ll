@@ -66,7 +66,7 @@ entry:
   call i32 @pthread_mutex_unlock(ptr @mutex)
 
   ; access_B, the post-dominator, is instrumented.
-  ; CHECK:      call void @__tsan_write4(ptr @GV1)
+  ; CHECK:      call void @__tsan_write4_keep(ptr @GV1)
   ; CHECK-NEXT: store i32 2, ptr @GV1, align 4
   store i32 2, ptr @GV1, align 4
   ret void

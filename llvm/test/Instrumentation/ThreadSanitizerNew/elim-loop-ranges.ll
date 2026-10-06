@@ -280,7 +280,7 @@ exit:
 ; stay where it is.
 define i32 @store_covers_load(ptr %a, i64 %n) sanitize_thread {
 ; CHECK-LABEL: @store_covers_load
-; CHECK:         call void @__tsan_write4(ptr %p)
+; CHECK:         call void @__tsan_write4_keep(ptr %p)
 ; CHECK-NOT:     __tsan_write_range_all
 ; CHECK:         ret i32
 entry:
