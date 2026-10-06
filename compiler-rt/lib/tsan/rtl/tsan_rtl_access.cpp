@@ -160,7 +160,6 @@ NOINLINE void DoReportRace(ThreadState* thr, RawShadow* shadow_mem, Shadow cur,
   // This prevents trapping on this address in future.
   for (uptr i = 0; i < kShadowCnt; i++)
     StoreShadow(&shadow_mem[i], i == 0 ? Shadow::kRodata : Shadow::kEmpty);
-  BumpShadowGeneration();
   // See the comment in MemoryRangeFreed as to why the slot is locked
   // for free memory accesses. ReportRace must not be called with
   // the slot locked because of the fork. But MemoryRangeFreed is not
@@ -325,8 +324,6 @@ bool CheckRaces(ThreadState* thr, RawShadow* shadow_mem, Shadow cur,
 #if TSAN_EVICTION_STATS
   Shadow old(LoadShadow(&shadow_mem[index]));
 #endif
-  if (UNLIKELY(LoadShadow(&shadow_mem[index]) == Shadow::kRodata))
-    BumpShadowGeneration();  // a race report's marker goes: records again
   StoreShadow(&shadow_mem[index], cur.raw());
 #if TSAN_EVICTION_STATS
   NoteEviction(thr, shadow_mem, old, cur);
@@ -457,11 +454,8 @@ STORE : {
       return false;
     }
 #else
-    if (UNLIKELY(index == 0)) {
+    if (UNLIKELY(index == 0))
       index = (atomic_load_relaxed(&thr->trace_pos) / 2) % 16;
-      if (UNLIKELY(LoadShadow(&shadow_mem[index / 4]) == Shadow::kRodata))
-        BumpShadowGeneration();  // a race report's marker goes
-    }
 #endif
   }
   StoreShadow(&shadow_mem[index / 4], cur.raw());
@@ -555,17 +549,15 @@ ALWAYS_INLINE USED void MemoryAccess(ThreadState* thr, uptr pc, uptr addr,
            DumpShadow(memBuf[3], shadow_mem[3]));
 
   FastState fast_state = thr->fast_state;
-  Shadow cur(fast_state, addr, size, typ);
+  Shadow cur(fast_state, addr, size, typ, Shadow::KeepSingle());
 
   LOAD_CURRENT_SHADOW(cur, shadow_mem);
   if (LIKELY(ContainsSameAccess(shadow_mem, cur, shadow, access, typ)))
     return;
-  if (UNLIKELY(fast_state.GetIgnoreBit()))
+  // The ignore bit, or the single bit (ThreadState::dynstc_single's copy),
+  // in one test of the word already in a register.
+  if (UNLIKELY(fast_state.SkipsAccesses()))
     return;
-#if !SANITIZER_GO
-  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
-    return;
-#endif
   if (!TryTraceMemoryAccess(thr, pc, addr, size, typ))
     return TraceRestartMemoryAccess(thr, pc, addr, size, typ);
   CheckRaces(thr, shadow_mem, cur, shadow, access, typ);
@@ -580,15 +572,11 @@ ALWAYS_INLINE void MemoryAccessGivenTest(ThreadState* thr, uptr pc, uptr addr,
                                          RawShadow* shadow_mem, u32 cur_raw) {
   Shadow cur(static_cast<RawShadow>(cur_raw));
   LOAD_CURRENT_SHADOW(cur, shadow_mem);
-  if (UNLIKELY(thr->fast_state.GetIgnoreBit()))
-    return;
-#if !SANITIZER_GO
   // cur_raw is the fast state with the access's bits, loaded with no runtime
-  // call since: if it carries the single bit (Shadow's read bit), the flag
-  // was set then and still is, and cur is never used.
-  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
+  // call since: if it carries the single bit (Shadow's read bit), the bit is
+  // still set, the test returns, and cur is never used.
+  if (UNLIKELY(thr->fast_state.SkipsAccesses()))
     return;
-#endif
   if (!TryTraceMemoryAccess(thr, pc, addr, size, typ))
     return TraceRestartMemoryAccess(thr, pc, addr, size, typ);
   CheckRaces(thr, shadow_mem, cur, shadow, access, typ);
@@ -632,6 +620,12 @@ void CheckInlineHitTestAbi(ThreadState* thr) {
   CHECK_EQ(static_cast<u32>(
                Shadow(single_fs, 0x1000, 4, kAccessWrite).raw()) & 0x40000000u,
            0);
+  // The access paths' word keeps it, as compiled code's does.
+  CHECK_EQ(static_cast<u32>(Shadow(single_fs, 0x1000, 4, kAccessWrite,
+                                   Shadow::KeepSingle())
+                                .raw()) &
+               0x40000000u,
+           0x40000000u);
   // Shadow cell: a global, the stack, and addresses in the heap and the
   // executable's ranges (the mapping is arithmetic; nothing is dereferenced).
   static char probe_global;
@@ -690,13 +684,11 @@ ALWAYS_INLINE USED void MemoryAccess16(ThreadState* thr, uptr pc, uptr addr,
                                        AccessType typ) {
   const uptr size = 16;
   FastState fast_state = thr->fast_state;
-  if (UNLIKELY(fast_state.GetIgnoreBit()))
+  // The ignore and single bits; past this test both are 0, so the words
+  // below need not clear the single bit (Shadow::KeepSingle).
+  if (UNLIKELY(fast_state.SkipsAccesses()))
     return;
-#if !SANITIZER_GO
-  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
-    return;
-#endif
-  Shadow cur(fast_state, 0, 8, typ);
+  Shadow cur(fast_state, 0, 8, typ, Shadow::KeepSingle());
   RawShadow* shadow_mem = MemToShadow(addr);
   bool traced = false;
   {
@@ -735,17 +727,15 @@ ALWAYS_INLINE USED void UnalignedMemoryAccess(ThreadState* thr, uptr pc,
                                               AccessType typ) {
   DCHECK_LE(size, 8);
   FastState fast_state = thr->fast_state;
-  if (UNLIKELY(fast_state.GetIgnoreBit()))
+  // The ignore and single bits; past this test both are 0, so the words
+  // below need not clear the single bit (Shadow::KeepSingle).
+  if (UNLIKELY(fast_state.SkipsAccesses()))
     return;
-#if !SANITIZER_GO
-  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
-    return;
-#endif
   RawShadow* shadow_mem = MemToShadow(addr);
   bool traced = false;
   uptr size1 = Min<uptr>(size, RoundUp(addr + 1, kShadowCell) - addr);
   {
-    Shadow cur(fast_state, addr, size1, typ);
+    Shadow cur(fast_state, addr, size1, typ, Shadow::KeepSingle());
     LOAD_CURRENT_SHADOW(cur, shadow_mem);
     if (LIKELY(ContainsSameAccess(shadow_mem, cur, shadow, access, typ)))
       goto SECOND;
@@ -764,7 +754,7 @@ SECOND:
   if (LIKELY(size2 == 0))
     return;
   shadow_mem += kShadowCnt;
-  Shadow cur(fast_state, 0, size2, typ);
+  Shadow cur(fast_state, 0, size2, typ, Shadow::KeepSingle());
   LOAD_CURRENT_SHADOW(cur, shadow_mem);
   if (LIKELY(ContainsSameAccess(shadow_mem, cur, shadow, access, typ)))
     return;
@@ -959,12 +949,10 @@ void MemoryAccessRangeT(ThreadState* thr, uptr pc, uptr addr, uptr size) {
     return;
 
   FastState fast_state = thr->fast_state;
-  if (UNLIKELY(fast_state.GetIgnoreBit()))
+  // The ignore and single bits; past this test both are 0, so the words
+  // below need not clear the single bit (Shadow::KeepSingle).
+  if (UNLIKELY(fast_state.SkipsAccesses()))
     return;
-#if !SANITIZER_GO
-  if (UNLIKELY(thr->dynstc_single))  // see ThreadState::dynstc_single
-    return;
-#endif
 
   if (!TryTraceMemoryAccessRange(thr, pc, addr, size, typ))
     return RestartMemoryAccessRange<is_read>(thr, pc, addr, size);
@@ -973,20 +961,20 @@ void MemoryAccessRangeT(ThreadState* thr, uptr pc, uptr addr, uptr size) {
     // Handle unaligned beginning, if any.
     uptr size1 = Min(size, RoundUp(addr, kShadowCell) - addr);
     size -= size1;
-    Shadow cur(fast_state, addr, size1, typ);
+    Shadow cur(fast_state, addr, size1, typ, Shadow::KeepSingle());
     if (UNLIKELY(MemoryAccessRangeOne(thr, shadow_mem, cur, typ)))
       return;
     shadow_mem += kShadowCnt;
   }
   // Handle middle part, if any.
-  Shadow cur(fast_state, 0, kShadowCell, typ);
+  Shadow cur(fast_state, 0, kShadowCell, typ, Shadow::KeepSingle());
   for (; size >= kShadowCell; size -= kShadowCell, shadow_mem += kShadowCnt) {
     if (UNLIKELY(MemoryAccessRangeOne(thr, shadow_mem, cur, typ)))
       return;
   }
   // Handle ending, if any.
   if (UNLIKELY(size)) {
-    Shadow cur(fast_state, 0, size, typ);
+    Shadow cur(fast_state, 0, size, typ, Shadow::KeepSingle());
     if (UNLIKELY(MemoryAccessRangeOne(thr, shadow_mem, cur, typ)))
       return;
   }

@@ -1,15 +1,9 @@
-; -tsan-loop-guard with the DE package's -tsan-de-merge and -tsan-de-loop-ranges.
-; An access the loop guard takes keeps its own check, guarded, and takes no
-; part in merging: the guard's argument is about that access's own check, and
-; a widened call would need an argument of its own. A range stream steps
-; through memory and a guarded address is the same in every iteration, so the
-; two never claim one access. Each flag alone is the control.
+; The DE package's -tsan-de-merge and -tsan-de-loop-ranges, each alone, on the
+; loops that also exercised -tsan-loop-guard with them; the compiler now
+; rejects that flag (loop-guard.ll).
 
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis -tsan-de-merge -S | FileCheck %s --check-prefix=MERGE
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis -tsan-loop-guard -S | FileCheck %s --check-prefixes=GUARD,GUARD-NR
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis -tsan-loop-guard -tsan-de-merge -S | FileCheck %s --check-prefixes=GUARD,GUARD-NR
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis -tsan-de-loop-ranges -S | FileCheck %s --check-prefix=RANGES
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis -tsan-loop-guard -tsan-de-merge -tsan-de-loop-ranges -S | FileCheck %s --check-prefixes=GUARD,ALL
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
@@ -25,14 +19,6 @@ define void @fields(i32 %k) sanitize_thread {
 ; MERGE:         call void @__tsan_write8_merged(ptr @s)
 ; MERGE-NOT:     call void @__tsan_write4
 ; MERGE:         ret void
-; GUARD-LABEL: @fields(
-; GUARD-NOT:     call void @__tsan_write8
-; GUARD:         load atomic volatile i64, ptr @__tsan_shadow_generation acquire
-; GUARD:         call void @__tsan_write4(ptr @s)
-; GUARD:         load atomic volatile i64, ptr @__tsan_shadow_generation acquire
-; GUARD:         call void @__tsan_write4(ptr getelementptr inbounds (i8, ptr @s, i64 4))
-; GUARD-NOT:     call void @__tsan_write8
-; GUARD:         ret void
 entry:
   br label %loop
 loop:
@@ -57,20 +43,6 @@ define void @stream_and_invariant(ptr %a, i64 %n) sanitize_thread {
 ; RANGES-NOT:     call void @__tsan_write4
 ; RANGES:         br i1
 ; RANGES:         call void @__tsan_write_range_all(ptr %a, i64
-; GUARD-NR-LABEL: @stream_and_invariant(
-; GUARD-NR:       body:
-; GUARD-NR:         load atomic volatile i64, ptr @__tsan_shadow_generation acquire
-; GUARD-NR:         call void @__tsan_read4(ptr @g)
-; GUARD-NR:         call void @__tsan_write4(ptr %p)
-; GUARD-NR-NOT:     call void @__tsan_write_range_all
-; GUARD-NR:         ret void
-; ALL-LABEL: @stream_and_invariant(
-; ALL:       body:
-; ALL:         load atomic volatile i64, ptr @__tsan_shadow_generation acquire
-; ALL:         call void @__tsan_read4(ptr @g)
-; ALL-NOT:     call void @__tsan_write4
-; ALL:         call void @__tsan_write_range_all(ptr %a, i64
-; ALL:         ret void
 entry:
   %c0 = icmp sgt i64 %n, 0
   br i1 %c0, label %ph, label %exit

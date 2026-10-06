@@ -38,9 +38,6 @@ volatile int __tsan_resumed = 0;
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE volatile __sanitizer::atomic_uint32_t
     __tsan_active_thread_count{0};
 
-extern "C" SANITIZER_INTERFACE_ATTRIBUTE ShadowGenerationLine
-    __tsan_shadow_generation{};
-
 extern "C" void __tsan_resume() {
   __tsan_resumed = 1;
 }
@@ -269,10 +266,6 @@ static void DoResetImpl(uptr epoch) {
   DPrintf("Resetting meta shadow...\n");
   ctx->metamap.ResetClocks();
   StoreShadow(&ctx->last_spurious_race, Shadow::kEmpty);
-  // After the wipe, not before: a thread that re-checks between the two
-  // would find its own record still there, store the new generation, and
-  // then skip for as long as nothing else bumps.
-  BumpShadowGeneration();
   ctx->resetting = false;
 }
 
@@ -348,7 +341,6 @@ void SlotAttachAndLock(ThreadState* thr) {
   CHECK(!thr->slot);
   slot->thr = thr;
   thr->slot = slot;
-  BumpShadowGeneration();
   Epoch epoch = EpochInc(slot->epoch());
   CHECK(!EpochOverflow(epoch));
   slot->SetEpoch(epoch);
@@ -786,6 +778,20 @@ void Initialize(ThreadState *thr) {
   Tid tid = ThreadCreate(nullptr, 0, 0, true);
   CHECK_EQ(tid, kMainTid);
   ThreadStart(thr, tid, GetTid(), ThreadType::Regular);
+  // The access paths test the fast state's ignore and single bits as one
+  // mask (FastState::SkipsAccesses).
+  CHECK(FastState::SkipBitsAsLaidOut());
+#if !SANITIZER_GO && !SANITIZER_APPLE
+  // EA's interceptor toggle (ThreadSanitizer.cpp, disableInterceptorForInstr)
+  // adds 1 to the int at byte 8 of the running state, which it finds at byte
+  // 40 of __tsan_thread_placeholder (ThreadState::current).
+  CHECK_EQ(reinterpret_cast<uptr>(&thr->ignore_interceptors) -
+               reinterpret_cast<uptr>(thr),
+           8);
+  CHECK_EQ(sizeof(thr->ignore_interceptors), 4);
+  CHECK_EQ(reinterpret_cast<uptr>(&thr->current) - reinterpret_cast<uptr>(thr),
+           40);
+#endif
 #if !SANITIZER_GO
   CheckInlineHitTestAbi(thr);
   CheckInlineFuncEntryExitAbi(thr);

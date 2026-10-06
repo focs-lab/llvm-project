@@ -17,12 +17,12 @@
 ; one whose address is never captured. Without the flag nothing changes and the
 ; _nosrc entries are not even declared.
 
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-memintrin-one-side -S | FileCheck %s --check-prefixes=CHECK,ONE,EA
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -S | FileCheck %s --check-prefixes=CHECK,OFF --implicit-check-not=_nosrc
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-toggle-without-summary -tsan-memintrin-one-side -S | FileCheck %s --check-prefixes=CHECK,ONE,EA
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-toggle-without-summary -S | FileCheck %s --check-prefixes=CHECK,OFF --implicit-check-not=_nosrc
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-memintrin-one-side -S | FileCheck %s --check-prefixes=CHECK,ONE,NOEA
 ; With stock's omission of uncaptured locals turned off, the local rule is off
 ; too; constants still qualify.
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-memintrin-one-side -tsan-omit-by-pointer-capturing=false -S | FileCheck %s --check-prefixes=CHECK,EA,NOOMIT
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-toggle-without-summary -tsan-memintrin-one-side -tsan-omit-by-pointer-capturing=false -S | FileCheck %s --check-prefixes=CHECK,EA,NOOMIT
 
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v64:64:64-v128:128:128-a0:0:64-s0:64:64-f80:128:128-n8:16:32:64-S128"
 
@@ -250,9 +250,9 @@ define void @move_from_mutable(i64 %n) sanitize_thread {
 ; loaded from %a and returned: under the default integer-copy closure that
 ; would make %a escape, and the toggle would not apply.
 ; CHECK-LABEL: define void @both_private
-; EA: store i1 false, ptr @InterceptorEnabled
+; EA: %tsan.interceptors.off{{[0-9]*}} = add i32
 ; EA: call void @llvm.memcpy
-; OFF: store i1 false, ptr @InterceptorEnabled
+; OFF: %tsan.interceptors.off{{[0-9]*}} = add i32
 ; OFF: call void @llvm.memcpy
 ; NOEA: @__tsan_memcpy_nosrc(ptr %a, ptr %b, i64 %n)
 define void @both_private(i64 %n) sanitize_thread {

@@ -88,10 +88,12 @@
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Support/xxhash.h"
 #include <fstream>
+#include <optional>
 #include <array>
 #include <bitset>
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -326,11 +328,18 @@ static cl::opt<bool> ClDERelaxedAtomicNoSync(
              "lowers to the runtime does not synchronize, as the runtime moves "
              "no clock for one (with its default force_seq_cst_atomics=0)"),
     cl::Hidden);
+static cl::opt<bool> ClEAToggleWithoutSummary(
+    "tsan-ea-toggle-without-summary", cl::init(false), cl::Hidden,
+    cl::desc("Let EA's interceptor toggle wrap a C-library call in a compile "
+             "that has no whole-program list of the names the program "
+             "defines itself, on the premise that the program defines no "
+             "function with a name the C library reserves (C11 7.1.3)"));
 static cl::opt<bool> ClLoopGuard(
     "tsan-loop-guard", cl::init(false),
-    cl::desc("Check an access whose address is the same in every iteration "
-             "of its loop only until it has been checked, and again after "
-             "anything in the loop that may synchronize has run"),
+    cl::desc("Rejected (see ThreadSanitizer::initialize). Was: check an "
+             "access whose address is the same in every iteration of its "
+             "loop only until it has been checked, and again after anything "
+             "in the loop that may synchronize has run"),
     cl::Hidden);
 static cl::opt<unsigned> ClLoopGuardMaxLoop(
     "tsan-loop-guard-max-loop", cl::init(20),
@@ -1797,8 +1806,6 @@ static const HotList *getHotList() {
 
 namespace {
 
-GlobalVariable *InterceptorEnabled;
-
 /// ThreadSanitizer: instrument the code in module to find races.
 ///
 /// Instantiating ThreadSanitizer inserts the tsan runtime library API function
@@ -2246,6 +2253,11 @@ private:
   // -tsan-inline-func-entry-exit on a target whose runtime layout the inline
   // form hard-codes.
   bool InlineFuncEntryExitTarget = false;
+  /// EA's interceptor toggle goes through __tsan_thread_placeholder, which the
+  /// runtime defines everywhere but on Darwin; there the interceptor stays.
+  bool InterceptorToggleTarget = false;
+  GlobalVariable *threadPlaceholder(Module &M);
+  bool programLeavesLibcall(const Module &M, StringRef Name);
   void inlineFuncEntryExit(CallInst *Call, Value *PC);
   void feSinkCensus(Function &F, ArrayRef<WeakTrackingVH> Accesses,
                     ArrayRef<bool> InEntryBlock);
@@ -2612,18 +2624,19 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
   if (loObjPrivateMode())
     insertLoObjPrivateCtor(M);
 
-  // Declare an external global variable InterceptorEnabled in the module
-  // Thread-local: the runtime defines it as THREADLOCAL, and a process-wide
-  // flag would let one thread's window suppress interceptors in all others.
-  InterceptorEnabled = new GlobalVariable(
-      M, Type::getInt1Ty(M.getContext()), /*isConstant=*/false,
-      GlobalValue::ExternalLinkage, nullptr, "InterceptorEnabled", nullptr,
-      GlobalValue::GeneralDynamicTLSModel);
-
   return PreservedAnalyses::none();
 }
 
 void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
+  // The loop guard skipped a re-check while __tsan_shadow_generation was
+  // unchanged. The runtime keeps no such counter any more (its bump on every
+  // eviction of a race report's marker cost the stock path), so the guard is
+  // rejected rather than left unsound; an object built by an older compiler
+  // with the guard fails to link against the symbol.
+  if (ClLoopGuard)
+    report_fatal_error("-tsan-loop-guard is not supported: the runtime keeps "
+                       "no shadow generation",
+                       /*gen_crash_diag=*/false);
   const DataLayout &DL = M.getDataLayout();
   LLVMContext &Ctx = M.getContext();
   IntptrTy = DL.getIntPtrType(Ctx);
@@ -2636,16 +2649,11 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
                         TT.isOSLinux();
   InlineFuncEntryExitTarget = ClInlineFuncEntryExit &&
                               TT.getArch() == Triple::x86_64 && TT.isOSLinux();
-  if (InlineHitTestTarget || InlineFuncEntryExitTarget) {
-    Type *PlaceholderTy = ArrayType::get(Type::getInt8Ty(Ctx), 0);
-    TsanThreadPlaceholder = cast<GlobalVariable>(
-        M.getOrInsertGlobal("__tsan_thread_placeholder", PlaceholderTy, [&] {
-          return new GlobalVariable(M, PlaceholderTy, /*isConstant=*/false,
-                                    GlobalValue::ExternalLinkage, nullptr,
-                                    "__tsan_thread_placeholder", nullptr,
-                                    GlobalValue::InitialExecTLSModel);
-        }));
-  }
+  // Android never sets placeholder->current, which the toggle reads.
+  InterceptorToggleTarget = !TT.isOSDarwin() && !TT.isAndroid();
+  TsanThreadPlaceholder = nullptr;
+  if (InlineHitTestTarget || InlineFuncEntryExitTarget)
+    threadPlaceholder(M);
 
   IRBuilder<> IRB(Ctx);
   AttributeList Attr;
@@ -6050,8 +6058,12 @@ bool ThreadSanitizer::sanitizeFunction(
       Res |= instrumentMemIntrinsic(Inst, TLI, EAIGlobal);
     }
 
-  for (CallInst *CI: InterceptedCalls)
-    Res |= instrumentInterceptedCalls(CI, TLI, EAIGlobal);
+  // Only in a function TSan instruments: one that is not may run before its
+  // thread's state is set up (placeholder->current still null), and it is
+  // not checked anyway.
+  if (SanitizeFunction)
+    for (CallInst *CI : InterceptedCalls)
+      Res |= instrumentInterceptedCalls(CI, TLI, EAIGlobal);
 
   if (ClInstrumentMemoryAccesses && SanitizeFunction &&
       ThreadCountGuard) {
@@ -8370,16 +8382,77 @@ static ConstantInt *createOrdering(IRBuilder<> *IRB, AtomicOrdering ord) {
   return IRB->getInt32(v);
 }
 
+/// The whole-program pass's list of the toggled C-library names the program
+/// defines itself (EscapeAnalysis.cpp, writeLibcallDefs), read once; none
+/// when this compile has no such summary.
+static const std::optional<StringSet<>> &programLibcallDefs() {
+  static const std::optional<StringSet<>> Defs =
+      []() -> std::optional<StringSet<>> {
+    std::ifstream In;
+    if (!openSummary(In, EALibcallDefsFileName))
+      return std::nullopt;
+    StringSet<> S;
+    for (std::string Line; std::getline(In, Line);)
+      if (!Line.empty())
+        S.insert(Line);
+    return S;
+  }();
+  return Defs;
+}
+
+/// Whether the toggle may wrap a call that reaches the C library's \p Name:
+/// no unit of the program defines a function of that name. A whole-program
+/// module answers itself; a per-unit compile asks the whole-program pass's
+/// list, and without one only -tsan-ea-toggle-without-summary lets it.
+bool ThreadSanitizer::programLeavesLibcall(const Module &M, StringRef Name) {
+  if (TsanWholeProgram) {
+    const Function *F = M.getFunction(Name);
+    return !F || F->isDeclaration();
+  }
+  const std::optional<StringSet<>> &Defs = programLibcallDefs();
+  if (!Defs)
+    return ClEAToggleWithoutSummary;
+  return !Defs->contains(Name);
+}
+
+/// The thread's state as the runtime keeps it (declared on first use, so a
+/// module that never needs it does not name it).
+GlobalVariable *ThreadSanitizer::threadPlaceholder(Module &M) {
+  if (!TsanThreadPlaceholder) {
+    Type *PlaceholderTy = ArrayType::get(Type::getInt8Ty(M.getContext()), 0);
+    TsanThreadPlaceholder = cast<GlobalVariable>(
+        M.getOrInsertGlobal("__tsan_thread_placeholder", PlaceholderTy, [&] {
+          return new GlobalVariable(M, PlaceholderTy, /*isConstant=*/false,
+                                    GlobalValue::ExternalLinkage, nullptr,
+                                    "__tsan_thread_placeholder", nullptr,
+                                    GlobalValue::InitialExecTLSModel);
+        }));
+  }
+  return TsanThreadPlaceholder;
+}
+
 void ThreadSanitizer::disableInterceptorForInstr(
     Instruction *I, InstrumentationIRBuilder &IRB) {
-  // Save and restore rather than forcing the flag back on afterwards: the
-  // guarded call may sit inside a region where interceptors were already
-  // disabled, and storing true would re-arm them early.
-  Value *Saved = IRB.CreateLoad(IRB.getInt1Ty(), InterceptorEnabled,
-                                "tsan.interceptors.saved");
-  IRB.CreateStore(IRB.getInt1(false), InterceptorEnabled);
+  // ThreadState::ignore_interceptors of the running state: the int at byte 8
+  // of placeholder->current (byte 40), as the inline hit test reaches the
+  // state; the runtime checks both offsets at start. Not the OS thread's own
+  // placeholder: under the fiber API another OS thread may be running that
+  // state, and this thread would silence its interceptors and atomics and
+  // race with its own updates of the count. Every interceptor already tests
+  // the count, so the runtime pays nothing when no code toggles. Nested
+  // toggles and the runtime's own scopes compose, and a signal handler runs
+  // with it at 0 (the runtime saves and restores it around the handler). The
+  // toggled callee cannot switch fibers, so one load serves both updates.
+  threadPlaceholder(*I->getModule());
+  Value *Cnt = IRB.CreateConstGEP1_64(IRB.getInt8Ty(), emitThrLoad(IRB, false),
+                                      8, "tsan.ignore.interceptors");
+  IRB.CreateStore(IRB.CreateAdd(IRB.CreateLoad(IRB.getInt32Ty(), Cnt),
+                                IRB.getInt32(1), "tsan.interceptors.off"),
+                  Cnt);
   IRB.SetInsertPoint(++BasicBlock::iterator(I));
-  IRB.CreateStore(Saved, InterceptorEnabled);
+  IRB.CreateStore(IRB.CreateSub(IRB.CreateLoad(IRB.getInt32Ty(), Cnt),
+                                IRB.getInt32(1), "tsan.interceptors.on"),
+                  Cnt);
 }
 
 /// Whether the interceptor for a memory or string call on \p Ptr must stay
@@ -8468,12 +8541,18 @@ bool ThreadSanitizer::instrumentInterceptedCalls(
   // LLVM_DEBUG(dbgs() << "Check " << *CI << "\n");
 
   Function *Callee = CI->getCalledFunction();
-  // The toggle clears InterceptorEnabled before the call and restores it in
-  // the instruction after. A call that unwinds never reaches that
-  // instruction and leaves the thread's interceptors off for good, losing
-  // every later intercepted access; only a call that cannot unwind may be
-  // guarded.
-  if (!CI->doesNotThrow())
+  // The toggle raises the thread's ignore_interceptors count before the call
+  // and lowers it in the instruction after. A call that unwinds never reaches
+  // that instruction and leaves the thread's interceptors off for good,
+  // losing every later intercepted access; only a call that cannot unwind may
+  // be guarded. The count silences every interceptor and atomic the callee
+  // reaches, so the callee must be the C library's function: a declaration
+  // the target library knows, not a program's own function of that name.
+  LibFunc LF;
+  if (!CI->doesNotThrow() || !InterceptorToggleTarget || !Callee ||
+      !Callee->isDeclaration() || !TLI.getLibFunc(*Callee, LF) ||
+      !TLI.has(LF) ||
+      !programLeavesLibcall(*CI->getModule(), Callee->getName()))
     return true;
   bool ArePointersEscaped = true;
 
@@ -8506,6 +8585,14 @@ bool ThreadSanitizer::instrumentInterceptedCalls(
 // Since tsan is running after everyone else, the calls should not be
 // replaced back with intrinsics. If that becomes wrong at some point,
 // we will need to call e.g. __tsan_memset to avoid the intrinsics.
+/// Whether the module defines its own function under a memory intrinsic's
+/// libcall name: the intrinsic may then lower to a call to it, and the toggle
+/// would silence everything that function does.
+static bool definesLibcall(const Module &M, StringRef Name) {
+  const Function *F = M.getFunction(Name);
+  return F && !F->isDeclaration();
+}
+
 bool ThreadSanitizer::instrumentMemIntrinsic(
     Instruction *I, const TargetLibraryInfo &TLI,
     EscapeAnalysisGlobalInfo *EAIGlobal) {
@@ -8518,7 +8605,10 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
     Value *Cast2 = IRB.CreateIntCast(M->getArgOperand(2), IntptrTy, false);
 
     // Check if pointer is not escape
-    if (!isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI)) {
+    if (InterceptorToggleTarget &&
+        !definesLibcall(*I->getModule(), "memset") &&
+        programLeavesLibcall(*I->getModule(), "memset") &&
+        !isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI)) {
       LLVM_DEBUG(dbgs() << "MemIntrinsic does not escape any pointers\n");
       disableInterceptorForInstr(I, IRB);
       NumMemIntrinsicsInterceptorSkipped++;
@@ -8542,7 +8632,12 @@ bool ThreadSanitizer::instrumentMemIntrinsic(
   } else if (MemTransferInst *M = dyn_cast<MemTransferInst>(I)) {
  
     // Check if pointers are not escape
-    if (!isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI) &&
+    if (InterceptorToggleTarget &&
+        !definesLibcall(*I->getModule(),
+                        isa<MemMoveInst>(M) ? "memmove" : "memcpy") &&
+        programLeavesLibcall(*I->getModule(),
+                             isa<MemMoveInst>(M) ? "memmove" : "memcpy") &&
+        !isPointerEscaped(M->getArgOperand(0), I, TLI, EAIGlobal, CurLOI) &&
         !isPointerEscaped(M->getArgOperand(1), I, TLI, EAIGlobal, CurLOI)) {
       disableInterceptorForInstr(I, IRB);
       NumMemIntrinsicsInterceptorSkipped++;

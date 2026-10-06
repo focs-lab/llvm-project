@@ -13,10 +13,9 @@
 ; RUN: opt < %s -passes=tsan -tsan-use-dominance-analysis-dom -tsan-de-merge -tsan-de-verified -S | FileCheck %s --check-prefix=MERGE-VER
 ; RUN: opt < %s -passes=tsan -tsan-use-dominance-analysis -tsan-de-loop-ranges -S | FileCheck %s --check-prefix=RANGES
 ; RUN: opt < %s -passes=tsan -tsan-use-dominance-analysis -tsan-de-loop-ranges -tsan-de-verified -S | FileCheck %s --check-prefix=RANGES-VER
-; Verified sites stay out of the loop guard and out of batches; covered
+; Verified sites stay out of batches; covered
 ; accesses the test cannot take keep the plain call; on another target there
 ; is no test at all.
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-dom -tsan-de-verified -tsan-loop-guard -S | FileCheck %s --check-prefix=LG
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-dom -tsan-de-verified -tsan-batch-checks -S | FileCheck %s --check-prefix=BATCH
 ; RUN: opt < %s -passes=tsan -tsan-use-dominance-analysis-dom -tsan-de-verified -tsan-compound-read-before-write -S | FileCheck %s --check-prefix=COMPOUND
 ; RUN: opt < %s -passes=tsan -tsan-use-dominance-analysis-dom -tsan-de-verified -mtriple=aarch64-unknown-linux-gnu -S | FileCheck %s --check-prefix=AARCH64
@@ -377,9 +376,9 @@ exit:
   ret void
 }
 
-; The cover's address is the same in every iteration, so the loop guard may
-; take it; the covered store keeps its hit test, not the guard's skip. The
-; cover runs in the loop too, so the test computes its shadow address there.
+; The cover's address is the same in every iteration; the covered store keeps
+; its hit test. The cover runs in the loop too, so the test computes its shadow
+; address there.
 define void @loop_cover(i32 %k) sanitize_thread {
 ; VER-LABEL: define void @loop_cover(
 ; VER-NOT:     inttoptr
@@ -389,13 +388,6 @@ define void @loop_cover(i32 %k) sanitize_thread {
 ; VER:         %tsan.shadow{{[0-9]*}} = inttoptr
 ; VER:         call void @__tsan_write4_miss2(ptr %tsan.thr{{[0-9]*}}, ptr @x,
 ; VER:         store i32 %i, ptr @x
-; LG-LABEL: define void @loop_cover(
-; LG:         %tsan.lg.gen{{[0-9]*}} = load atomic volatile i64, ptr @__tsan_shadow_generation
-; LG:         call void @__tsan_write4(ptr @x)
-; LG:         store i32 %i, ptr @x
-; LG-NOT:     %tsan.lg.gen
-; LG:         call void @__tsan_write4_miss2(ptr %tsan.thr{{[0-9]*}}, ptr @x,
-; LG:         store i32 %i, ptr @x
 entry:
   br label %loop
 loop:

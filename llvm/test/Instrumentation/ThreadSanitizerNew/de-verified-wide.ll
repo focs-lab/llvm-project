@@ -14,9 +14,6 @@
 ; RUN: opt < %s -passes=tsan -tsan-use-dominance-analysis-dom -tsan-de-verified -S | FileCheck %s --check-prefix=VER
 ; RUN: opt < %s -passes=tsan -tsan-use-dominance-analysis-dom -tsan-de-verified -tsan-de-verified-wide-census -disable-output 2>&1 | FileCheck %s --check-prefix=CENSUS
 ; RUN: opt < %s -passes=tsan -tsan-use-dominance-analysis-dom -tsan-de-verified -tsan-de-verified-wide-census -S 2>/dev/null | FileCheck %s --check-prefix=VER
-; A site given the test stays out of the loop guard, as DE's verified sites do.
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-dom -tsan-de-verified -tsan-de-verified-wide -tsan-loop-guard -S | FileCheck %s --check-prefix=WIDE-LG
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-dom -tsan-de-verified -tsan-loop-guard -S | FileCheck %s --check-prefix=LG
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
@@ -141,13 +138,6 @@ exit:
   ret void
 }
 
-; WIDE-LG-LABEL: define void @lc(
-; WIDE-LG-NOT:     tsan.lg.gen
-; WIDE-LG:         call void @__tsan_write4_miss2(ptr %tsan.thr{{[0-9]*}}, ptr @x,
-; LG-LABEL: define void @lc(
-; LG:         %tsan.lg.gen{{[0-9]*}} = load atomic volatile i64, ptr @__tsan_shadow_generation
-; LG-NOT:     _miss2
-; LG:         ret void
 
 ; Twin of @lc: the pointer is defined in the loop, a new address in every
 ; iteration, so nothing checked in one iteration helps the next.

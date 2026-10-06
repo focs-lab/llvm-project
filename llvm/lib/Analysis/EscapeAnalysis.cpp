@@ -3931,8 +3931,10 @@ EscapeAnalysisGlobalInfo::EscapeAnalysisGlobalInfo(CallGraph &CG, Module &M_,
   LLVM_DEBUG(printArgEscStatus(););
 
   // As in SingleThreadedInfo: only the whole-program pass writes a summary.
-  if (TsanUseAnalysisSummaries && TsanWholeProgram)
+  if (TsanUseAnalysisSummaries && TsanWholeProgram) {
     writeIPASummary();
+    writeLibcallDefs();
+  }
 
   DEBUG_WITH_TYPE(PRINT_ESCAPING_CALLEES,
       if (EscFuncsFile.is_open()) { EscFuncsFile.close(); });
@@ -4062,6 +4064,32 @@ void EscapeAnalysisGlobalInfo::print(Module &M, raw_ostream &O) const {
       continue;
     }
     It->second.print(O, &MST);
+  }
+}
+
+ArrayRef<StringLiteral> llvm::eaToggleLibcalls() {
+  static constexpr StringLiteral Names[] = {"memchr", "memcpy",  "memmove",
+                                            "memset", "strcmp", "strlen"};
+  return Names;
+}
+
+/// The toggled C-library names the program defines itself. Only a definition
+/// in the linked IR is seen: one in assembly or in an object outside the IR
+/// is not.
+void EscapeAnalysisGlobalInfo::writeLibcallDefs() {
+  createLogDir();
+  const std::string FileName =
+      tsanSummaryDir() + "/" + EALibcallDefsFileName;
+  std::ofstream Out(FileName, std::ios::out);
+  if (!Out.is_open()) {
+    errs() << "Error opening summary file: " << FileName << "\n";
+    return;
+  }
+  Out << summaryHeader();
+  for (StringRef Name : eaToggleLibcalls()) {
+    const Function *F = M.getFunction(Name);
+    if (F && !F->isDeclaration())
+      Out << Name.str() << "\n";
   }
 }
 

@@ -50,16 +50,14 @@ void *__tsan_memmove(void *dst, const void *src, uptr size) {
 // platform does not tell them apart). So the destination is checked as stock
 // checks it: in the same interceptor scope, with the same caller pc and ignore
 // handling; only the top frame of a report names the _nosrc entry.
-#define TSAN_NOSRC_IMPL(ctx, func, dst, src, size)          \
-  {                                                         \
-    if (InterceptorEnabled) {                               \
-      if (COMMON_INTERCEPTOR_NOTHING_IS_INITIALIZED)        \
-        return internal_memmove(dst, src, size);            \
-      COMMON_INTERCEPTOR_ENTER(ctx, func, dst, src, size);  \
-      if (common_flags()->intercept_intrin)                 \
-        COMMON_INTERCEPTOR_WRITE_RANGE(ctx, dst, size);     \
-    }                                                       \
-    return REAL(func)(dst, src, size);                      \
+#define TSAN_NOSRC_IMPL(ctx, func, dst, src, size)        \
+  {                                                       \
+    if (COMMON_INTERCEPTOR_NOTHING_IS_INITIALIZED)        \
+      return internal_memmove(dst, src, size);            \
+    COMMON_INTERCEPTOR_ENTER(ctx, func, dst, src, size);  \
+    if (common_flags()->intercept_intrin)                 \
+      COMMON_INTERCEPTOR_WRITE_RANGE(ctx, dst, size);     \
+    return REAL(func)(dst, src, size);                    \
   }
 
 void *__tsan_memcpy_nosrc(void *dst, const void *src, uptr size) {

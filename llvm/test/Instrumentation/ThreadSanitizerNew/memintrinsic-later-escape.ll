@@ -18,8 +18,8 @@
 ; stored. This test's controls do that with plain data, and it checks another
 ; rule, so it runs with the closure off; the closure has its own test
 ; (escape-loaded-contents.ll).
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-integer-copies-escape=false -S | FileCheck %s --check-prefixes=CHECK,SOUND
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-integer-copies-escape=false -tsan-ea-trust-first-receiver -S | FileCheck %s --check-prefixes=CHECK,TRUST
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-toggle-without-summary -tsan-ea-integer-copies-escape=false -S | FileCheck %s --check-prefixes=CHECK,SOUND
+; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-toggle-without-summary -tsan-ea-integer-copies-escape=false -tsan-ea-trust-first-receiver -S | FileCheck %s --check-prefixes=CHECK,TRUST
 
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v64:64:64-v128:128:128-a0:0:64-s0:64:64-f80:128:128-n8:16:32:64-S128"
 
@@ -30,9 +30,9 @@ declare i32 @pthread_create(ptr, ptr, ptr, ptr)
 declare ptr @worker(ptr)
 
 ; CHECK-LABEL: define void @escapes_later
-; CHECK-NOT: store i1 false, ptr @InterceptorEnabled
+; CHECK-NOT: %tsan.interceptors.off{{[0-9]*}} = add i32
 ; CHECK: @__tsan_memcpy(ptr %tv, ptr %src, i64 16)
-; CHECK-NOT: store i1 false, ptr @InterceptorEnabled
+; CHECK-NOT: %tsan.interceptors.off{{[0-9]*}} = add i32
 ; CHECK: @select(
 define void @escapes_later() sanitize_thread {
 entry:
@@ -47,9 +47,9 @@ use:
 }
 
 ; CHECK-LABEL: define i64 @never_escapes
-; CHECK: store i1 false, ptr @InterceptorEnabled
+; CHECK: %tsan.interceptors.off{{[0-9]*}} = add i32
 ; CHECK: call void @llvm.memcpy
-; CHECK: store i1 %{{.*}}, ptr @InterceptorEnabled
+; CHECK: %tsan.interceptors.on{{[0-9]*}} = sub i32
 define i64 @never_escapes() sanitize_thread {
   %tv = alloca %struct.tv, align 8
   %src = alloca %struct.tv, align 8
@@ -60,12 +60,12 @@ define i64 @never_escapes() sanitize_thread {
 }
 
 ; CHECK-LABEL: define void @published_by_create
-; SOUND-NOT: store i1 false, ptr @InterceptorEnabled
+; SOUND-NOT: %tsan.interceptors.off{{[0-9]*}} = add i32
 ; SOUND: @__tsan_memcpy(ptr %tv, ptr %src, i64 16)
-; SOUND-NOT: store i1 false, ptr @InterceptorEnabled
-; TRUST: store i1 false, ptr @InterceptorEnabled
+; SOUND-NOT: %tsan.interceptors.off{{[0-9]*}} = add i32
+; TRUST: %tsan.interceptors.off{{[0-9]*}} = add i32
 ; TRUST: call void @llvm.memcpy
-; TRUST: store i1 %{{.*}}, ptr @InterceptorEnabled
+; TRUST: %tsan.interceptors.on{{[0-9]*}} = sub i32
 ; CHECK: @pthread_create(
 define void @published_by_create() sanitize_thread {
 entry:

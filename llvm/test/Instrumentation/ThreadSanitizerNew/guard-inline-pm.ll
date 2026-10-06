@@ -1,13 +1,10 @@
-; -tsan-loop-guard, -tsan-inline-hit-test with -tsan-inline-hit-test-max-loop=20
-; and -tsan-preserve-most-entries together. In a small loop, the load whose
-; address is the same in every iteration is the guard's: its check, on the
-; guard's rare path, stays a call, to the _pm entry with the preserve_most
-; convention. The loop's other access, a stream, gets the inline hit test. The
-; load outside any loop keeps its call, to the _pm entry. No call reaches a _pm
-; entry without the convention. Each pair of flags alone is the control.
+; -tsan-inline-hit-test with -tsan-inline-hit-test-max-loop=20 and
+; -tsan-preserve-most-entries together. Both accesses of the small loop get the
+; inline hit test; the load outside any loop keeps its call, to the _pm entry
+; with the preserve_most convention. No call reaches a _pm entry without the
+; convention. (The test also combined them with -tsan-loop-guard, which the
+; compiler now rejects: loop-guard.ll.)
 
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-loop-guard -tsan-inline-hit-test -tsan-inline-hit-test-max-loop=20 -tsan-preserve-most-entries -S | FileCheck %s --check-prefix=ALL --implicit-check-not="call void @__tsan_read4_pm" --implicit-check-not="call void @__tsan_write4_pm"
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-loop-guard -tsan-preserve-most-entries -S | FileCheck %s --check-prefix=GPM --implicit-check-not=_miss2
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-inline-hit-test -tsan-inline-hit-test-max-loop=20 -tsan-preserve-most-entries -S | FileCheck %s --check-prefix=IPM --implicit-check-not=__tsan_shadow_generation
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
@@ -17,20 +14,6 @@ target triple = "x86_64-unknown-linux-gnu"
 @h = global i32 0, align 4
 
 define void @f(ptr %a, i64 %n) sanitize_thread {
-; ALL-LABEL: @f(
-; ALL:         call preserve_mostcc void @__tsan_read4_pm(ptr @g)
-; ALL:       loop:
-; ALL:         load atomic volatile i64, ptr @__tsan_shadow_generation acquire
-; ALL:         call preserve_mostcc void @__tsan_read4_pm(ptr @h)
-; ALL:         load volatile <4 x i32>
-; ALL:         call void @__tsan_write4_miss2(
-; ALL:         ret void
-; GPM-LABEL: @f(
-; GPM:         call preserve_mostcc void @__tsan_read4_pm(ptr @g)
-; GPM:         load atomic volatile i64, ptr @__tsan_shadow_generation acquire
-; GPM:         call preserve_mostcc void @__tsan_read4_pm(ptr @h)
-; GPM:         call preserve_mostcc void @__tsan_write4_pm(ptr %p)
-; GPM:         ret void
 ; IPM-LABEL: @f(
 ; IPM:         call preserve_mostcc void @__tsan_read4_pm(ptr @g)
 ; IPM:       loop:

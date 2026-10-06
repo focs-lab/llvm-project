@@ -80,25 +80,6 @@ extern __sanitizer::u64 __tsan_lo_obj_private_epoch;
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE volatile __sanitizer::atomic_uint32_t
     __tsan_active_thread_count;
 
-// Bumped whenever the runtime drops shadow records without an access to them:
-// a global reset (after the shadow is wiped), the granule cleared by a race
-// report, a kRodata marker evicted, mmap/munmap, a thread attaching to a slot
-// or finishing. Code that skips a re-check because an earlier record is still
-// in the shadow (-tsan-loop-guard) checks again once it changes; it reads the
-// word with acquire, so the dropped state is visible when the new value is.
-// 64 bits: it never wraps. Its own cache line: it is read on every guarded
-// iteration and written rarely.
-struct alignas(64) ShadowGenerationLine {
-  __sanitizer::atomic_uint64_t value;
-  char pad[64 - sizeof(__sanitizer::atomic_uint64_t)];
-};
-extern "C" SANITIZER_INTERFACE_ATTRIBUTE ShadowGenerationLine
-    __tsan_shadow_generation;
-inline void BumpShadowGeneration() {
-  __sanitizer::atomic_fetch_add(&__tsan_shadow_generation.value, 1,
-                                __sanitizer::memory_order_release);
-}
-
 #if SANITIZER_WORDSIZE != 64
 # error "ThreadSanitizer is supported only on 64-bit platforms"
 #endif
@@ -236,12 +217,15 @@ struct ThreadState {
   // other thread's accesses happen before its current point, so its accesses
   // cannot race and need not be recorded. Set for main at its start and by
   // the join that leaves the joiner the only thread, if that join acquired;
-  // cleared when the thread creates another. Tested next to the ignore bit:
-  // in MemoryAccess after the fast-path test, so a hit costs what it did, and
+  // cleared when the thread creates another. The runtime tests fast_state's
+  // copy of it together with the ignore bit (FastState::SkipsAccesses): in
+  // MemoryAccess after the fast-path test, so a hit costs what it did, and
   // likewise in MemoryAccessGivenTest, where the miss paths of the inline hit
   // test and of the preserve_most entries continue; at the start of the
-  // 16-byte, unaligned and range paths, as the bit is. Written only through
-  // SetDynstcSingle, which keeps fast_state's single bit equal to it.
+  // 16-byte, unaligned and range paths. Compiled code built with
+  // -tsan-inline-hit-test-skip-single reads this field or the copy. Written
+  // only through SetDynstcSingle, which keeps fast_state's single bit equal
+  // to it.
   u32 dynstc_single;
 #endif
   uptr *shadow_stack_pos;

@@ -43,6 +43,29 @@ class FastState {
   void SetSingleBit(bool single) { part_.single_ = single; }
   bool GetSingleBit() const { return part_.single_; }
 
+  // The single bit and the ignore bit as the raw word holds them. Either one
+  // means the thread records none of its accesses, so the access paths test
+  // both at once (SkipsAccesses). The bit-fields put them where Shadow keeps
+  // its read and atomic bits (kIsReadShift, kIsAtomicShift), so the positions
+  // follow the byte order as those do. Initialize checks them.
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  static constexpr u32 kSingleBit = 1u << 30;
+  static constexpr u32 kIgnoreBit = 1u << 31;
+#else
+  static constexpr u32 kSingleBit = 1u << 1;
+  static constexpr u32 kIgnoreBit = 1u << 0;
+#endif
+  bool SkipsAccesses() const { return raw_ & (kSingleBit | kIgnoreBit); }
+  static bool SkipBitsAsLaidOut() {
+    FastState s;
+    s.part_.single_ = 1;
+    const u32 single = s.raw_ & (kSingleBit | kIgnoreBit);
+    s.part_.single_ = 0;
+    s.part_.ignore_accesses_ = 1;
+    return single == kSingleBit &&
+           (s.raw_ & (kSingleBit | kIgnoreBit)) == kIgnoreBit;
+  }
+
  private:
   friend class Shadow;
   struct Parts {
@@ -66,6 +89,26 @@ class Shadow {
 
   Shadow(FastState state, u32 addr, u32 size, AccessType typ) {
     state.part_.single_ = 0;
+    Init(state, addr, size, typ);
+  }
+
+  // As above, but the fast state's single bit stays, on the read bit: the
+  // access word as the inline hit test's compiled code builds it. Only for the
+  // access paths, which return on FastState::SkipsAccesses() before they store
+  // the word or check a race with it; a single-mode write's word then reads as
+  // a read in the hit test, which can only return early, and the thread
+  // records nothing either way. Not clearing the bit saves an instruction on
+  // every access.
+  struct KeepSingle {};
+  Shadow(FastState state, u32 addr, u32 size, AccessType typ, KeepSingle) {
+    Init(state, addr, size, typ);
+  }
+
+  explicit Shadow(RawShadow x = Shadow::kEmpty) { raw_ = static_cast<u32>(x); }
+
+ private:
+  ALWAYS_INLINE void Init(FastState state, u32 addr, u32 size,
+                          AccessType typ) {
     raw_ = state.raw_;
     DCHECK_GT(size, 0);
     DCHECK_LE(size, 8);
@@ -76,13 +119,12 @@ class Shadow {
             (((((1u << size) - 1) << (addr & 0x7)) & 0xff) << kAccessShift);
     // Note: we don't check kAccessAtomic because it overlaps with
     // FastState::ignore_accesses_ and it may be set spuriously.
-    DCHECK_EQ(part_.is_read_, !!(typ & kAccessRead));
+    DCHECK(part_.is_read_ == !!(typ & kAccessRead) || state.GetSingleBit());
     DCHECK_EQ(sid(), sid0);
     DCHECK_EQ(epoch(), epoch0);
   }
 
-  explicit Shadow(RawShadow x = Shadow::kEmpty) { raw_ = static_cast<u32>(x); }
-
+ public:
   RawShadow raw() const { return static_cast<RawShadow>(raw_); }
   Sid sid() const { return part_.sid_; }
   Epoch epoch() const { return static_cast<Epoch>(part_.epoch_); }

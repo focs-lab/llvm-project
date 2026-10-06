@@ -15,12 +15,14 @@
 
 #include "ValueTracking.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/CallGraph.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 
@@ -735,6 +737,13 @@ private:
   EscReasonTy getArgEscTopDownIPA(unsigned ArgNo, const Function *Func) const;
 };
 
+/// EA's interceptor toggle (ThreadSanitizer.cpp) skips the interceptor of a
+/// call to one of these C-library functions when every pointer it gets is
+/// private. The whole-program pass lists the ones the program defines itself
+/// in EALibcallDefsFileName; a per-unit compile toggles only the others.
+ArrayRef<StringLiteral> eaToggleLibcalls();
+inline constexpr const char *EALibcallDefsFileName = "ea_libcall_defs.txt";
+
 /// Interface to access safety global (interprocedural) analysis results.
 class EscapeAnalysisGlobalInfo {
   Module &M;
@@ -814,6 +823,7 @@ class EscapeAnalysisGlobalInfo {
   /// Write information on program (non-library) functions whose arguments don't
   /// escape, based on the IPA analysis
   void writeIPASummary();
+  void writeLibcallDefs();
 
 public:
   explicit EscapeAnalysisGlobalInfo(CallGraph &CG, Module &M,

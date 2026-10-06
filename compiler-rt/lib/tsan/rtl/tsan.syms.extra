@@ -1,6 +1,5 @@
 __tsan_init
 __tsan_active_thread_count
-__tsan_shadow_generation
 __tsan_thread_placeholder
 __tsan_flush_memory
 __tsan_read*

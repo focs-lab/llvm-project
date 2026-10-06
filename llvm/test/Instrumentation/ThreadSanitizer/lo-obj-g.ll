@@ -99,9 +99,6 @@
 ; RUN:   | FileCheck %t/embedded.ll --check-prefix=COMBO
 ; RUN: opt < %t/embedded.ll -passes='module(tsan-module),function(tsan)' \
 ; RUN:   -tsan-lo-obj-spec=%t/embedded.spec -tsan-lo-obj-version=false \
-; RUN:   -tsan-loop-guard -S | FileCheck %t/embedded.ll --check-prefix=COMBO
-; RUN: opt < %t/embedded.ll -passes='module(tsan-module),function(tsan)' \
-; RUN:   -tsan-lo-obj-spec=%t/embedded.spec -tsan-lo-obj-version=false \
 ; RUN:   -tsan-use-active-thread-count -S \
 ; RUN:   | FileCheck %t/embedded.ll --check-prefix=COMBO
 ; The same with plain copies: the guarded copy keeps the shapes, the plain
@@ -115,9 +112,6 @@
 ; RUN: opt < %t/embedded.ll -passes='module(tsan-module),function(tsan)' \
 ; RUN:   -tsan-lo-obj-spec=%t/embedded.spec -tsan-use-dominance-analysis \
 ; RUN:   -tsan-de-merge -S | FileCheck %t/embedded.ll --check-prefixes=COMBO,VCOPY
-; RUN: opt < %t/embedded.ll -passes='module(tsan-module),function(tsan)' \
-; RUN:   -tsan-lo-obj-spec=%t/embedded.spec -tsan-loop-guard -S \
-; RUN:   | FileCheck %t/embedded.ll --check-prefixes=COMBO,VCOPY
 ; RUN: opt < %t/embedded.ll -passes='module(tsan-module),function(tsan)' \
 ; RUN:   -tsan-lo-obj-spec=%t/embedded.spec -tsan-use-active-thread-count -S \
 ; RUN:   | FileCheck %t/embedded.ll --check-prefixes=COMBO,VCOPY

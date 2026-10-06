@@ -2,7 +2,7 @@
 ; load, store, read-modify-write, or a compare-exchange whose success and
 ; failure orders are both relaxed, that the pass lowers to a __tsan_atomic*
 ; entry, moves no clock in the runtime. It blocks neither dominance nor
-; post-dominance elimination, nor the loop guard, and a callee whose only
+; post-dominance elimination, and a callee whose only
 ; atomics are such is sync-free. Any acquire or release component still
 ; blocks, as does an atomic the pass leaves to the backend. Post-dominance still
 ; needs the cover to be reached, so a relaxed spin keeps blocking it.
@@ -15,8 +15,6 @@
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-postdom -tsan-de-relaxed-atomic-nosync -S | FileCheck %s --check-prefixes=CHECK,P1,PDON
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-dom -tsan-de-relaxed-atomic-nosync -tsan-sfi-directional -tsan-sfi-judge-calls -S | FileCheck %s --check-prefix=DIRDOM
 ; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-use-dominance-analysis-postdom -tsan-de-relaxed-atomic-nosync -tsan-sfi-directional -tsan-sfi-judge-calls -S | FileCheck %s --check-prefix=DIRPD
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-loop-guard -tsan-loop-guard-skip-sync-every-iteration=false -S | FileCheck %s --check-prefix=LGOFF
-; RUN: opt < %s -passes='module(tsan-module),function(tsan)' -tsan-loop-guard -tsan-loop-guard-skip-sync-every-iteration=false -tsan-de-relaxed-atomic-nosync -S | FileCheck %s --check-prefix=LGON
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
@@ -344,100 +342,5 @@ define void @lowering() sanitize_thread {
   store atomic i32 1, ptr @f monotonic, align 4
   %c = atomicrmw add ptr @f, i32 1 monotonic, align 4
   %d = cmpxchg ptr @f, i32 0, i32 1 monotonic monotonic, align 4
-  ret void
-}
-
-; ---- The loop guard (with every loop guarded, so that the sync points show;
-; by default a loop that syncs in every iteration is not guarded at all):
-; without the flag each relaxed atomic bumps the loop's
-; count, with it none does; a release, or a compare-exchange that releases on
-; success, still bumps. An acquire bumps too (conservative: the guard reasons
-; like dominance, which an acquire does not block).
-
-; LGOFF-LABEL: @guard_across_relaxed(
-; LGOFF:         call void @__tsan_read4(ptr @g)
-; LGOFF:         call i32 @__tsan_atomic32_load(ptr @f, i32 0)
-; LGOFF:         add i64 %{{.*}}, 1
-; LGOFF-NEXT:    call void @__tsan_atomic32_store(ptr @f, i32 1, i32 0)
-; LGOFF-NEXT:    add i64 %{{.*}}, 1
-; LGOFF:         call i32 @__tsan_atomic32_fetch_add(ptr @f, i32 1, i32 0)
-; LGOFF-NEXT:    add i64 %{{.*}}, 1
-; LGOFF:         call i32 @__tsan_atomic32_compare_exchange_val(
-; LGOFF:         add i64 %{{.*}}, 1
-; LGOFF:         ret void
-; LGON-LABEL: @guard_across_relaxed(
-; LGON:          load atomic volatile i64, ptr @__tsan_shadow_generation acquire
-; LGON:          call void @__tsan_read4(ptr @g)
-; LGON:          call i32 @__tsan_atomic32_load(ptr @f, i32 0)
-; LGON-NOT:      add i64
-; LGON:          ret void
-define void @guard_across_relaxed(i32 %k) sanitize_thread {
-entry:
-  br label %loop
-loop:
-  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
-  %v = load i32, ptr @g, align 4
-  %a = load atomic i32, ptr @f monotonic, align 4
-  store atomic i32 1, ptr @f monotonic, align 4
-  %b = atomicrmw add ptr @f, i32 1 monotonic, align 4
-  %c = cmpxchg ptr @f, i32 0, i32 1 monotonic monotonic, align 4
-  %i.next = add i32 %i, 1
-  %done = icmp eq i32 %i.next, %k
-  br i1 %done, label %exit, label %loop
-exit:
-  ret void
-}
-
-; LGON-LABEL: @guard_across_release(
-; LGON:          call void @__tsan_atomic32_store(ptr @f, i32 1, i32 3)
-; LGON-NEXT:     add i64 %{{.*}}, 1
-; LGON:          ret void
-define void @guard_across_release(i32 %k) sanitize_thread {
-entry:
-  br label %loop
-loop:
-  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
-  %v = load i32, ptr @g, align 4
-  store atomic i32 1, ptr @f release, align 4
-  %i.next = add i32 %i, 1
-  %done = icmp eq i32 %i.next, %k
-  br i1 %done, label %exit, label %loop
-exit:
-  ret void
-}
-
-; LGON-LABEL: @guard_across_release_relaxed_cas(
-; LGON:          call i32 @__tsan_atomic32_compare_exchange_val(ptr @f, i32 0, i32 1, i32 3, i32 0)
-; LGON:          add i64 %{{.*}}, 1
-; LGON:          ret void
-define void @guard_across_release_relaxed_cas(i32 %k) sanitize_thread {
-entry:
-  br label %loop
-loop:
-  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
-  %v = load i32, ptr @g, align 4
-  %c = cmpxchg ptr @f, i32 0, i32 1 release monotonic, align 4
-  %i.next = add i32 %i, 1
-  %done = icmp eq i32 %i.next, %k
-  br i1 %done, label %exit, label %loop
-exit:
-  ret void
-}
-
-; LGON-LABEL: @guard_across_acquire(
-; LGON:          call i32 @__tsan_atomic32_load(ptr @f, i32 2)
-; LGON:          add i64 %{{.*}}, 1
-; LGON:          ret void
-define void @guard_across_acquire(i32 %k) sanitize_thread {
-entry:
-  br label %loop
-loop:
-  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
-  %v = load i32, ptr @g, align 4
-  %a = load atomic i32, ptr @f acquire, align 4
-  %i.next = add i32 %i, 1
-  %done = icmp eq i32 %i.next, %k
-  br i1 %done, label %exit, label %loop
-exit:
   ret void
 }
