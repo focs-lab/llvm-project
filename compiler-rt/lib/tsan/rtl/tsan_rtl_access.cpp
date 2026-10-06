@@ -561,7 +561,7 @@ ALWAYS_INLINE void MemoryAccessGivenTest(ThreadState* thr, uptr pc, uptr addr,
 
 #if !SANITIZER_GO
 // The constants the inline test compiles in (ThreadSanitizer.cpp,
-// -tsan-inline-hit-test; design note n1-inline-spec.md). Checked
+// -tsan-inline-hit-test; the handoff notes' n1-inline-spec.md). Checked
 // once at start: a runtime that disagrees would have compiled code read the
 // wrong memory without a word, so it aborts instead.
 void CheckInlineHitTestAbi(ThreadState* thr) {
@@ -588,6 +588,37 @@ void CheckInlineHitTestAbi(ThreadState* thr) {
   for (uptr a : probes)
     CHECK_EQ(reinterpret_cast<uptr>(MemToShadow(a)),
              0x100000000000ull + ((a & 0xffff8ffffffffff8ull) << 1));
+#  endif
+}
+
+// The constants -tsan-inline-func-entry-exit compiles in (ThreadSanitizer.cpp,
+// inlineFuncEntryExit; the handoff notes' inline-func-entry-exit.md):
+// FuncEntry/FuncExit's fast path. Checked once at start, as for the inline hit
+// test: a runtime that disagreed would have compiled code write the wrong
+// memory.
+void CheckInlineFuncEntryExitAbi(ThreadState* thr) {
+#  if SANITIZER_LINUX && defined(__x86_64__) && !SANITIZER_ANDROID
+  auto off = [thr](const void* field) {
+    return reinterpret_cast<uptr>(field) - reinterpret_cast<uptr>(thr);
+  };
+  CHECK_EQ(off(&thr->current), 40);
+  CHECK_EQ(off(&thr->shadow_stack_pos), 16);
+  CHECK_EQ(off(&thr->trace_pos), 24);
+  CHECK_EQ(reinterpret_cast<uptr>(thr),
+           reinterpret_cast<uptr>(__tsan_thread_placeholder));
+  CHECK_EQ(TracePart::kAlignment, 0xff0);
+  CHECK_EQ(sizeof(Event), 8);
+  CHECK(kCollectHistory);
+  const uptr pcs[] = {0, 0x55555555a010ull, 0x7ffff7a01234ull};
+  for (uptr pc : pcs) {
+    EventFunc ev = {};
+    ev.is_access = 0;
+    ev.is_func = 1;
+    ev.pc = pc;
+    u64 word;
+    internal_memcpy(&word, &ev, sizeof(word));
+    CHECK_EQ(word, (static_cast<u64>(pc) << 2) | 2);
+  }
 #  endif
 }
 #endif

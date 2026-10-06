@@ -155,8 +155,11 @@ bool isReachableOutsideIR(const GlobalValue &GV, StringRef ModuleAsm);
 /// is not local, except under -tsan-whole-program, where only the names listed
 /// in -tsan-external-symbols can (the symbols the plugins, UDFs and modules a
 /// run loads import from the executable). A symbol that can be named keeps
-/// "unknown callers" or "unknown accesses".
-bool isNamedOutsideProgram(const GlobalValue &GV);
+/// "unknown callers" or "unknown accesses". An externally visible main always
+/// can: the C runtime calls it. \p CountEntry false leaves that reason out,
+/// for a question the runtime's one call to main at start does not bear on
+/// (whether an opaque call the program makes can reach main).
+bool isNamedOutsideProgram(const GlobalValue &GV, bool CountEntry = true);
 
 /// Whether \p M opens a region in which TSan stops tracking synchronization
 /// (AnnotateIgnoreSyncBegin). Inside one a mutex excludes but orders nothing,

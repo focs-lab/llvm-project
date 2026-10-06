@@ -8,7 +8,7 @@
 
 ; RUN: rm -rf %t && mkdir -p %t && split-file %s %t
 ; RUN: llvm-link -S %t/a.ll %t/b.ll -o %t/linked.ll
-; RUN: opt < %t/linked.ll -passes='print<lock-ownership>' -disable-output -tsan-use-analysis-summaries -tsan-whole-program -tsan-summary-dir=%t/sum -tsan-summary-id=t1 2>&1 | FileCheck %s --check-prefix=LINKED --implicit-check-not='* unguarded'
+; RUN: opt < %t/linked.ll -passes='print<lock-ownership>' -disable-output -tsan-use-analysis-summaries -tsan-whole-program -tsan-external-symbols=%S/Inputs/no-external-symbols.txt -tsan-summary-dir=%t/sum -tsan-summary-id=t1 2>&1 | FileCheck %s --check-prefix=LINKED --implicit-check-not='* unguarded'
 ; RUN: opt < %t/b.ll -passes='print<lock-ownership>' -disable-output 2>&1 | FileCheck %s --check-prefix=ALONE --implicit-check-not='* counter'
 ; RUN: opt < %t/b.ll -passes='print<lock-ownership>' -disable-output -tsan-use-analysis-summaries -tsan-summary-dir=%t/sum -tsan-summary-id=t1 2>&1 | FileCheck %s --check-prefix=SEEDED --implicit-check-not='* unguarded'
 

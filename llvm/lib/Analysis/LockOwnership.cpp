@@ -362,7 +362,13 @@ static bool startsRoutineOnNewThreadOnly(const Function &Callee) {
 /// a thread creator that runs it only on the new thread, which cannot release
 /// a mutex the creating thread holds.
 static bool mayBeCalledBack(const Function &F, StringRef ModuleAsm) {
-  if (isNamedOutsideProgram(F) ||
+  // main is named outside the program because the C runtime calls it, once,
+  // before anything the program does; no library calls it back from inside a
+  // call the program makes. So main's being the entry does not count here:
+  // under -tsan-whole-program it is judged by its uses, as before it was
+  // named outside (audit A14's S3), and without that flag its external linkage
+  // still counts, as ever.
+  if (isNamedOutsideProgram(F, /*CountEntry=*/false) ||
       isReachableOutsideIR(F, ModuleAsm))
     return true;
   for (const Use &U : F.uses()) {
@@ -710,10 +716,11 @@ LockOwnershipInfo::LockOwnershipInfo(CallGraph &CG_, Module &MM_,
   doIPALockOwnershipAnalysis(true);
 
   findProtectedGlobalVariables(STI);
-  if (TsanUseAnalysisSummaries)
+  // As in SingleThreadedInfo: a per-unit compile only reads a summary, and
+  // only the whole-program pass writes one.
+  if (TsanUseAnalysisSummaries && !TsanWholeProgram)
     SummaryLoaded = loadSummary();
-  // Never over the summary this compile was seeded from.
-  if (TsanUseAnalysisSummaries && !SummaryLoaded)
+  if (TsanUseAnalysisSummaries && TsanWholeProgram)
     writeSummary();
 }
 

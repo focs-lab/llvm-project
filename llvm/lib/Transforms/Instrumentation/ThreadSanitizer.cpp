@@ -49,6 +49,7 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/ProfileData/InstrProf.h"
 #include "llvm/Support/CommandLine.h"
@@ -79,6 +80,10 @@
 #include <array>
 #include <bitset>
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/Analysis/BlockFrequencyInfo.h"
+#include "llvm/Analysis/BranchProbabilityInfo.h"
+#include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/Support/Format.h"
 #include "llvm/IR/CycleInfo.h"
 
 using namespace llvm;
@@ -348,6 +353,38 @@ static cl::opt<bool> ClDEVerified(
              "ranges, whose covered accesses could not be verified so, are "
              "off (x86-64 Linux)"),
     cl::Hidden);
+static cl::opt<bool> ClDEVerifiedWide(
+    "tsan-de-verified-wide", cl::init(false),
+    cl::desc("With -tsan-de-verified: also give the inline hit test to an "
+             "access dominance does not cover, where its location was likely "
+             "checked earlier in the same epoch (on some paths, after an "
+             "access it post-dominates, or around a loop)"),
+    cl::Hidden);
+static cl::opt<bool> ClDEVerifiedWideCensus(
+    "tsan-de-verified-wide-census", cl::init(false),
+    cl::desc("With -tsan-de-verified: print for every access the inline hit "
+             "test could take its class and its estimated probability of a "
+             "hit (TSAN-WIDE lines on stderr); changes nothing"),
+    cl::Hidden);
+static cl::opt<double> ClDEVerifiedWideThreshold(
+    "tsan-de-verified-wide-threshold", cl::init(0.5),
+    cl::desc("-tsan-de-verified-wide: the least estimated probability of a "
+             "hit at which an access gets the inline test"),
+    cl::Hidden);
+static cl::opt<bool> ClDEVerifiedWideLoopsOnly(
+    "tsan-de-verified-wide-loops-only", cl::init(false),
+    cl::desc("-tsan-de-verified-wide: place the inline test only in blocks "
+             "inside a loop. A loop body is the one static sign of repetition "
+             "that needs no comparison across functions; elsewhere the test's "
+             "code costs more than the calls it saves"),
+    cl::Hidden);
+static cl::opt<double> ClDEVerifiedWideMinFreq(
+    "tsan-de-verified-wide-min-freq", cl::init(0.0),
+    cl::desc("-tsan-de-verified-wide: the least static frequency of an "
+             "access's block, relative to its function's entry, at which the "
+             "access gets the inline test (0: no floor). A test where the "
+             "block seldom runs saves little and still costs its code"),
+    cl::Hidden);
 static cl::opt<bool> ClDELoopRanges(
     "tsan-de-loop-ranges", cl::init(false),
     cl::desc("After dominance-based elimination, check the accesses of a "
@@ -383,6 +420,17 @@ static cl::opt<bool> ClPreserveMostEntries(
     cl::Hidden);
 // Enable/disable the load/store fast-path that skips calling into TSan runtime
 // when the runtime reports only one active thread.
+static cl::opt<bool> ClInlineFuncEntryExit(
+    "tsan-inline-func-entry-exit", cl::init(false),
+    cl::desc("Emit the fast path of __tsan_func_entry/__tsan_func_exit inline "
+             "(x86-64 Linux): the trace event, the trace position and the "
+             "shadow stack, with the call only where a trace part ends"),
+    cl::Hidden);
+static cl::opt<unsigned> ClInlineFuncExitMax(
+    "tsan-inline-func-exit-max", cl::init(8),
+    cl::desc("With -tsan-inline-func-entry-exit, a function with more exits "
+             "than this keeps the call at its exits (its entry is inlined)"),
+    cl::Hidden);
 static cl::opt<bool> ClInlineHitTest(
     "tsan-inline-hit-test", cl::init(false),
     cl::desc("Emit the runtime's fast-path hit test inline for plain aligned "
@@ -418,6 +466,27 @@ static cl::opt<BatchControl> ClBatchChecksUnsoundControl(
                           "let a run span calls")),
     cl::Hidden);
 
+STATISTIC(NumInlineFuncEntryExit, "Function entries and exits emitted inline");
+static cl::opt<bool> ClInlineFuncExitUnified(
+    "tsan-inline-func-exit-unified", cl::init(false),
+    cl::desc("With -tsan-inline-func-entry-exit, merge a function's returns "
+             "into one return block first, so that it carries one inline "
+             "exit whatever its number of returns"),
+    cl::Hidden);
+static cl::opt<unsigned> ClInlineFuncEntryExitMaxInsts(
+    "tsan-inline-func-entry-exit-max-insts", cl::init(0),
+    cl::desc("With -tsan-inline-func-entry-exit, a function of more than "
+             "this many IR instructions before instrumentation keeps the "
+             "entry and exit calls (0: no limit)"),
+    cl::Hidden);
+static cl::opt<bool> ClInlineFuncExitColdUnwind(
+    "tsan-inline-func-exit-cold-unwind", cl::init(false),
+    cl::desc("With -tsan-inline-func-entry-exit, keep the call at the exits "
+             "on unwinding paths (cleanup pads, resumes) and emit only the "
+             "exit before a normal return inline"),
+    cl::Hidden);
+STATISTIC(NumUnifiedReturns,
+          "Returns merged into one for -tsan-inline-func-exit-unified");
 STATISTIC(NumInstrumentedReads, "Number of instrumented reads");
 STATISTIC(NumInstrumentedWrites, "Number of instrumented writes");
 STATISTIC(NumOmittedReadsBeforeWrite,
@@ -490,6 +559,9 @@ STATISTIC(NumOmittedBySWMR,
           "Number of accesses omitted: global never written in MT context");
 STATISTIC(NumDEVerified,
           "Covered accesses checked by the inline hit test (-tsan-de-verified)");
+STATISTIC(NumDEVerifiedWide,
+          "Accesses dominance does not cover that get the inline hit test "
+          "(-tsan-de-verified-wide)");
 STATISTIC(NumDEVerifiedHoisted,
           "Verified tests whose shadow address and mask are computed in "
           "front of their loop");
@@ -783,6 +855,8 @@ private:
 
   /// Widen one access's call to check its neighbours' bytes too, and drop
   /// theirs. See the definition for the conditions.
+  void placeWideTests(SmallVectorImpl<InstructionInfo> &AllInstr,
+                      const TargetLibraryInfo &TLI, LoopInfo &LI);
   void mergeAdjacentAccesses(SmallVectorImpl<InstructionInfo> &AllInstr,
                              const TargetLibraryInfo &TLI);
 
@@ -923,6 +997,10 @@ private:
   FunctionCallee TsanWriteMiss2[kNumberOfAccessSizes - 1];
   GlobalVariable *TsanThreadPlaceholder = nullptr;
   bool InlineHitTestTarget = false;
+  // -tsan-inline-func-entry-exit on a target whose runtime layout the inline
+  // form hard-codes.
+  bool InlineFuncEntryExitTarget = false;
+  void inlineFuncEntryExit(CallInst *Call, Value *PC);
   // With -tsan-inline-hit-test-max-loop, the accesses of the current function
   // that get the inline test; the others keep their call.
   SmallPtrSet<const Instruction *, 16> InlineHitTestSites;
@@ -1258,7 +1336,9 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
   InlineHitTestTarget = (ClInlineHitTest || ClDEVerified) &&
                         TT.getArch() == Triple::x86_64 &&
                         TT.isOSLinux();
-  if (InlineHitTestTarget) {
+  InlineFuncEntryExitTarget = ClInlineFuncEntryExit &&
+                              TT.getArch() == Triple::x86_64 && TT.isOSLinux();
+  if (InlineHitTestTarget || InlineFuncEntryExitTarget) {
     Type *PlaceholderTy = ArrayType::get(Type::getInt8Ty(Ctx), 0);
     TsanThreadPlaceholder = cast<GlobalVariable>(
         M.getOrInsertGlobal("__tsan_thread_placeholder", PlaceholderTy, [&] {
@@ -2203,6 +2283,289 @@ bool ThreadSanitizer::sameInstanceAtCover(Instruction *Removed,
 /// The widened call sits at the group's first access. A race on a later
 /// access's bytes is then reported at the first access's pc, with the
 /// group's size.
+/// -tsan-de-verified-wide and its census (de-verified-wide.md). The inline hit
+/// test is exact at any site: it is the first step of the runtime's own check,
+/// and on a miss the runtime continues where its check would. So where it goes
+/// is a question of cost alone, and it goes where its location was likely
+/// checked earlier in the same epoch: an earlier access through the same
+/// pointer, of the same size, of a kind whose record the test matches (a
+/// write's for a write; any for a read), with nothing between that may
+/// release. That likelihood is estimated by one forward dataflow per location
+/// over static block frequencies: the value entering a block is the
+/// frequency-weighted mean of what its predecessors pass on; an access of the
+/// location sets it to 1, an instruction that may release to 0, and so does
+/// the pointer's own definition: an SSA pointer defined in a loop is a new
+/// address in every iteration, and nothing checked through its old value
+/// helps the new one. A back edge of a loop that holds none of these passes
+/// the value through unchanged, and is left out of the mean, so that such
+/// loops need no iteration. Estimates err low when the rounds run out, which
+/// only places fewer tests.
+void ThreadSanitizer::placeWideTests(SmallVectorImpl<InstructionInfo> &AllInstr,
+                                     const TargetLibraryInfo &TLI,
+                                     LoopInfo &LI) {
+  if (AllInstr.empty())
+    return;
+  Function &F = *AllInstr.front().Inst->getFunction();
+  const DataLayout &DL = F.getParent()->getDataLayout();
+
+  auto isWriteRecord = [](const InstructionInfo &II) {
+    return isa<StoreInst>(II.Inst) || (II.Flags & InstructionInfo::kCompoundRW);
+  };
+  auto sizeOf = [&](Instruction *I) {
+    return DL.getTypeStoreSize(getLoadStoreType(I)).getFixedValue();
+  };
+  // What emitCheck takes: a plain aligned 1-8 byte load or store.
+  auto testable = [&](const InstructionInfo &II) {
+    Instruction *I = II.Inst;
+    if ((II.Flags & InstructionInfo::kCompoundRW) || II.MergedSize ||
+        isVtableAccess(I))
+      return false;
+    bool Volatile;
+    if (const auto *L = dyn_cast<LoadInst>(I))
+      Volatile = L->isVolatile();
+    else if (const auto *S = dyn_cast<StoreInst>(I))
+      Volatile = S->isVolatile();
+    else
+      return false;
+    if (Volatile && ClDistinguishVolatile)
+      return false;
+    if (getLoadStorePointerOperand(I)->isSwiftError())
+      return false;
+    const uint64_t Size = sizeOf(I);
+    return (Size == 1 || Size == 2 || Size == 4 || Size == 8) &&
+           getLoadStoreAlignment(I) >= Align(Size);
+  };
+
+  // Locations: accesses through one pointer value, of one size.
+  DenseMap<std::pair<const Value *, uint64_t>, SmallVector<size_t, 4>> Groups;
+  for (size_t Idx = 0; Idx < AllInstr.size(); ++Idx) {
+    Instruction *I = AllInstr[Idx].Inst;
+    if ((!isa<LoadInst>(I) && !isa<StoreInst>(I)) || isVtableAccess(I))
+      continue;
+    Groups[{getLoadStorePointerOperand(I), sizeOf(I)}].push_back(Idx);
+  }
+
+  // Blocks in reverse post-order, positions of the accesses in their blocks,
+  // and the positions of the instructions that may release.
+  ReversePostOrderTraversal<Function *> RPOT(&F);
+  SmallVector<BasicBlock *, 32> Blocks(RPOT.begin(), RPOT.end());
+  const unsigned N = Blocks.size();
+  DenseMap<const BasicBlock *, unsigned> Order;
+  for (unsigned K = 0; K < N; ++K)
+    Order[Blocks[K]] = K;
+  DenseMap<const Instruction *, unsigned> AccessIdx;
+  for (size_t Idx = 0; Idx < AllInstr.size(); ++Idx)
+    AccessIdx[AllInstr[Idx].Inst] = Idx;
+  SmallVector<unsigned, 64> Pos(AllInstr.size(), 0);
+  SmallVector<SmallVector<unsigned, 2>, 32> Releases(N);
+  for (unsigned K = 0; K < N; ++K) {
+    unsigned P = 0;
+    for (Instruction &I : *Blocks[K]) {
+      if (const auto It = AccessIdx.find(&I); It != AccessIdx.end())
+        Pos[It->second] = P;
+      else if (classifySyncEffect(&I, TLI, SFI) & SYNC_BLOCKS_DOM)
+        Releases[K].push_back(P);
+      ++P;
+    }
+  }
+  // Loops holding an instruction that may release.
+  SmallPtrSet<const Loop *, 8> LoopReleases;
+  for (unsigned K = 0; K < N; ++K)
+    if (!Releases[K].empty())
+      for (const Loop *L = LI.getLoopFor(Blocks[K]); L; L = L->getParentLoop())
+        LoopReleases.insert(L);
+
+  // Incoming edges, weighted by static frequency.
+  BranchProbabilityInfo BPI(F, LI, &TLI);
+  BlockFrequencyInfo BFI(F, BPI, LI);
+  struct InEdge {
+    unsigned From;
+    double W;
+    bool Back;
+  };
+  SmallVector<SmallVector<InEdge, 2>, 32> Preds(N);
+  for (unsigned K = 0; K < N; ++K) {
+    SmallPtrSet<const BasicBlock *, 4> Seen;
+    for (BasicBlock *P : predecessors(Blocks[K])) {
+      const auto It = Order.find(P);
+      if (It == Order.end() || !Seen.insert(P).second)
+        continue;
+      const double W = double(
+          (BFI.getBlockFreq(P) * BPI.getEdgeProbability(P, Blocks[K]))
+              .getFrequency());
+      Preds[K].push_back({It->second, W, It->second >= K});
+    }
+  }
+
+  std::optional<PostDominatorTree> PDT;
+  if (ClDEVerifiedWideCensus)
+    PDT.emplace(F);
+
+  for (auto &[Key, Members] : Groups) {
+    bool Wanted = false;
+    for (const size_t Idx : Members)
+      Wanted |= !(AllInstr[Idx].Flags & InstructionInfo::kDEVerified) &&
+                testable(AllInstr[Idx]);
+    if (!Wanted && !ClDEVerifiedWideCensus)
+      continue;
+
+    // Per block: the last write and the last access of the location in it.
+    DenseMap<unsigned, std::pair<int, int>> Last; // block -> (write, any)
+    SmallPtrSet<const Loop *, 4> MemberLoops;
+    // Where the pointer is defined, if in this function: a new address from
+    // there on.
+    int DefK = -1, DefPos = -1;
+    if (const auto *Def = dyn_cast<Instruction>(Key.first))
+      if (const auto OIt = Order.find(Def->getParent()); OIt != Order.end()) {
+        DefK = OIt->second;
+        DefPos = 0;
+        for (const Instruction &I : *Def->getParent()) {
+          if (&I == Def)
+            break;
+          ++DefPos;
+        }
+        for (const Loop *L = LI.getLoopFor(Def->getParent()); L;
+             L = L->getParentLoop())
+          MemberLoops.insert(L);
+      }
+    // The last event before position \p Before in block \p K that makes the
+    // location unchecked: a release, or the pointer's definition.
+    auto lastReset = [&](unsigned K, unsigned Before) {
+      int Rel = -1;
+      for (const unsigned R : Releases[K])
+        if (R < Before)
+          Rel = std::max<int>(Rel, R);
+      if (int(K) == DefK && unsigned(DefPos) < Before)
+        Rel = std::max(Rel, DefPos);
+      return Rel;
+    };
+    for (const size_t Idx : Members) {
+      const BasicBlock *BB = AllInstr[Idx].Inst->getParent();
+      const auto OIt = Order.find(BB);
+      if (OIt == Order.end())
+        continue;
+      auto &[LW, LA] = Last.try_emplace(OIt->second, -1, -1).first->second;
+      LA = std::max<int>(LA, Pos[Idx]);
+      if (isWriteRecord(AllInstr[Idx]))
+        LW = std::max<int>(LW, Pos[Idx]);
+      for (const Loop *L = LI.getLoopFor(BB); L; L = L->getParentLoop())
+        MemberLoops.insert(L);
+    }
+    auto transfer = [&](unsigned K, double In, bool WriteOnly) {
+      int Acc = -1;
+      if (const auto It = Last.find(K); It != Last.end())
+        Acc = WriteOnly ? It->second.first : It->second.second;
+      const int Rel = lastReset(K, ~0u);
+      if (Acc < 0 && Rel < 0)
+        return In;
+      return Acc > Rel ? 1.0 : 0.0;
+    };
+    // A back edge of a loop that holds neither the location, nor its
+    // pointer's definition, nor a release.
+    auto passesThrough = [&](unsigned K) {
+      const Loop *L = LI.getLoopFor(Blocks[K]);
+      return L && L->getHeader() == Blocks[K] && !LoopReleases.count(L) &&
+             !MemberLoops.count(L);
+    };
+
+    SmallVector<double, 32> InW(N, 0.0), InA(N, 0.0), OutW(N, 0.0),
+        OutA(N, 0.0);
+    for (unsigned Round = 0; Round < 32; ++Round) {
+      double Change = 0.0;
+      for (unsigned K = 0; K < N; ++K) {
+        double T = 0.0, SW = 0.0, SA = 0.0;
+        const bool Through = passesThrough(K);
+        for (const InEdge &E : Preds[K]) {
+          if (E.Back && Through)
+            continue;
+          T += E.W;
+          SW += E.W * OutW[E.From];
+          SA += E.W * OutA[E.From];
+        }
+        const double NW = T > 0.0 ? SW / T : 0.0;
+        const double NA = T > 0.0 ? SA / T : 0.0;
+        Change = std::max({Change, std::abs(NW - InW[K]), std::abs(NA - InA[K])});
+        InW[K] = NW;
+        InA[K] = NA;
+        OutW[K] = transfer(K, NW, true);
+        OutA[K] = transfer(K, NA, false);
+      }
+      if (Change < 1e-3)
+        break;
+    }
+
+    for (const size_t Idx : Members) {
+      InstructionInfo &II = AllInstr[Idx];
+      if (!testable(II))
+        continue;
+      const BasicBlock *BB = II.Inst->getParent();
+      const auto OIt = Order.find(BB);
+      if (OIt == Order.end())
+        continue;
+      const unsigned K = OIt->second;
+      const bool WriteOnly = isWriteRecord(II);
+      // The last event before the access in its own block, if any.
+      int Acc = -1;
+      for (const size_t Other : Members)
+        if (Other != Idx && AllInstr[Other].Inst->getParent() == BB &&
+            Pos[Other] < Pos[Idx] &&
+            (!WriteOnly || isWriteRecord(AllInstr[Other])))
+          Acc = std::max<int>(Acc, Pos[Other]);
+      const int Rel = lastReset(K, Pos[Idx]);
+      const double P = (Acc < 0 && Rel < 0) ? (WriteOnly ? InW[K] : InA[K])
+                                             : (Acc > Rel ? 1.0 : 0.0);
+      const bool Dom = II.Flags & InstructionInfo::kDEVerified;
+      // How often the block runs per entry of the function, by the same static
+      // estimate the hit probability uses.
+      const double EntryFreq = double(BFI.getEntryFreq().getFrequency());
+      const double RelFreq =
+          EntryFreq > 0.0
+              ? double(BFI.getBlockFreq(BB).getFrequency()) / EntryFreq
+              : 0.0;
+
+      if (ClDEVerifiedWideCensus) {
+        StringRef Class = "NONE";
+        const Value *Ptr = getLoadStorePointerOperand(II.Inst);
+        const Loop *L = LI.getLoopFor(BB);
+        if (Dom) {
+          Class = "DOM";
+        } else if (P > 0.0 &&
+                   llvm::any_of(Members, [&](size_t A) {
+                     return A != Idx &&
+                            (!WriteOnly || isWriteRecord(AllInstr[A])) &&
+                            PDT->dominates(II.Inst, AllInstr[A].Inst);
+                   })) {
+          Class = "RPD";
+        } else if (P > 0.0 && L &&
+                   !(isa<Instruction>(Ptr) &&
+                     L->contains(cast<Instruction>(Ptr)))) {
+          Class = "LC";
+        } else if (P > 0.0) {
+          Class = "PA";
+        }
+        StringRef Name = F.getName();
+        unsigned Line = 0;
+        if (const DILocation *Loc = II.Inst->getDebugLoc()) {
+          Line = Loc->getLine();
+          if (const DISubprogram *SP = Loc->getScope()->getSubprogram())
+            Name = SP->getName();
+        }
+        errs() << "TSAN-WIDE " << Class << ' ' << format("%.3f", P) << ' '
+               << Name << ' ' << Line << ' ' << format("%.3f", RelFreq) << ' '
+               << LI.getLoopDepth(BB) << '\n';
+      }
+
+      if (ClDEVerifiedWide && !Dom && P >= ClDEVerifiedWideThreshold &&
+          RelFreq >= ClDEVerifiedWideMinFreq &&
+          (!ClDEVerifiedWideLoopsOnly || LI.getLoopDepth(BB) >= 1)) {
+        II.Flags |= InstructionInfo::kDEVerified;
+        II.VerifiedHoist = nullptr;
+        ++NumDEVerifiedWide;
+      }
+    }
+  }
+}
+
 void ThreadSanitizer::mergeAdjacentAccesses(
     SmallVectorImpl<InstructionInfo> &AllInstr, const TargetLibraryInfo &TLI) {
   if (AllInstr.size() < 2)
@@ -3213,6 +3576,50 @@ void ThreadSanitizer::InsertRuntimeIgnores(Function &F) {
   }
 }
 
+/// -tsan-inline-func-exit-unified: route every return of F through one new
+/// block, the returned value through a phi, so that the exit is emitted once
+/// rather than at each return. Between an old return and the new block there
+/// is only a branch (and the phi): no access and no call, so the trace and the
+/// shadow stack at each exit stay what they were. A return right after a
+/// musttail call must stay where it is; a function with one is left alone.
+static void unifyReturns(Function &F) {
+  SmallVector<ReturnInst *, 8> Rets;
+  for (BasicBlock &BB : F)
+    if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator())) {
+      if (BB.getTerminatingMustTailCall())
+        return;
+      Rets.push_back(RI);
+    }
+  if (Rets.size() < 2)
+    return;
+  LLVMContext &C = F.getContext();
+  BasicBlock *Unified = BasicBlock::Create(C, "tsan.unified.ret", &F);
+  PHINode *PN = nullptr;
+  if (!F.getReturnType()->isVoidTy())
+    PN = PHINode::Create(F.getReturnType(), Rets.size(), "tsan.ret.value",
+                         Unified);
+  ReturnInst *NewRet = ReturnInst::Create(C, PN, Unified);
+  if (DISubprogram *SP = F.getSubprogram())
+    NewRet->setDebugLoc(DILocation::get(C, 0, 0, SP));
+  for (ReturnInst *RI : Rets) {
+    BasicBlock *BB = RI->getParent();
+    Value *V = RI->getReturnValue();
+    DebugLoc DL = RI->getDebugLoc();
+    RI->eraseFromParent();
+    BranchInst::Create(Unified, BB)->setDebugLoc(DL);
+    if (PN)
+      PN->addIncoming(V, BB);
+  }
+  NumUnifiedReturns += Rets.size();
+}
+
+static unsigned countInstructions(const Function &F) {
+  unsigned N = 0;
+  for (const BasicBlock &BB : F)
+    N += BB.size();
+  return N;
+}
+
 bool ThreadSanitizer::sanitizeFunction(
     Function &F, const TargetLibraryInfo &TLI,
     const EscapeAnalysisInfo *EAI,
@@ -3273,6 +3680,10 @@ bool ThreadSanitizer::sanitizeFunction(
   // "destroy of a locked mutex" warning and failed on the frames underneath it.
 
   initialize(*F.getParent(), TLI);
+  // Before instrumentation: -tsan-inline-func-entry-exit-max-insts compares
+  // the function's own size.
+  const unsigned OriginalInsts =
+      ClInlineFuncEntryExitMaxInsts ? countInstructions(F) : 0;
   SmallVector<InstructionInfo, 8> AllLoadsAndStores;
   SmallVector<Instruction*, 8> LocalLoadsAndStores;
   SmallVector<Instruction*, 8> AtomicAccesses;
@@ -3373,6 +3784,13 @@ bool ThreadSanitizer::sanitizeFunction(
       eliminateInstrByPrePostDominance(AllLoadsAndStores, PDT, AA, TLI, LI, SE,
                                        DT);
   }
+
+  // After dominance has marked the accesses it covers, before anything below
+  // changes the CFG.
+  if (ClDEVerified && InlineHitTestTarget && LI && SanitizeFunction &&
+      ClInstrumentMemoryAccesses &&
+      (ClDEVerifiedWide || ClDEVerifiedWideCensus))
+    placeWideTests(AllLoadsAndStores, TLI, *LI);
 
   //////////////////////////////////////////////////////////////////////////////
   // This is for disabling/enabling TSan instrumentation
@@ -3525,20 +3943,133 @@ bool ThreadSanitizer::sanitizeFunction(
       ClStcSkipFuncEntryExit && ClUseSingleThreadedAnalysis &&
       (STI != nullptr) && STI->isSingleThreaded(&F);
   if ((Res || HasCalls) && ClInstrumentFuncEntryExit && !SkipEntryExit) {
-    InstrumentationIRBuilder IRB(F.getEntryBlock().getFirstNonPHI());
+    // A function larger than -tsan-inline-func-entry-exit-max-insts keeps the
+    // calls: there they are a small share of its cost.
+    const bool InlineHere =
+        InlineFuncEntryExitTarget &&
+        (!ClInlineFuncEntryExitMaxInsts ||
+         OriginalInsts <= ClInlineFuncEntryExitMaxInsts);
+    // Before the entry's place is taken: merging the returns may replace the
+    // entry block's own return.
+    if (InlineHere && ClInlineFuncExitUnified)
+      unifyReturns(F);
+    // With -tsan-inline-func-entry-exit the entry goes after the entry
+    // block's allocas: splitting the block above them would make them dynamic.
+    BasicBlock::iterator EntryIP = F.getEntryBlock().getFirstNonPHIIt();
+    if (InlineHere)
+      while (isa<AllocaInst>(*EntryIP) || isa<DbgInfoIntrinsic>(*EntryIP))
+        ++EntryIP;
+    InstrumentationIRBuilder IRB(&*EntryIP);
     Value *ReturnAddress = IRB.CreateCall(
         Intrinsic::getDeclaration(F.getParent(), Intrinsic::returnaddress),
         IRB.getInt32(0));
-    IRB.CreateCall(TsanFuncEntry, ReturnAddress);
+    WeakTrackingVH Entry = IRB.CreateCall(TsanFuncEntry, ReturnAddress);
 
+    // The exits as calls first: rewriting them while EscapeEnumerator walks
+    // the function would show it the split blocks again.
+    SmallVector<WeakTrackingVH, 8> Exits;
     EscapeEnumerator EE(F, "tsan_cleanup", ClHandleCxxExceptions);
     while (IRBuilder<> *AtExit = EE.Next()) {
       InstrumentationIRBuilder::ensureDebugInfo(*AtExit, F);
-      AtExit->CreateCall(TsanFuncExit, {});
+      Exits.push_back(AtExit->CreateCall(TsanFuncExit, {}));
+    }
+    if (InlineHere) {
+      // A module that declares the entry points itself without nounwind (the
+      // Java interface tests do) has had these calls turned into invokes by
+      // EscapeEnumerator; those stay as they are.
+      auto Rewrite = [&](Value *V, Value *PC) {
+        if (auto *Call = dyn_cast_or_null<CallInst>(V))
+          inlineFuncEntryExit(Call, PC);
+      };
+      Rewrite(Entry, ReturnAddress);
+      // Every exit gets its own copy; a function with many (returns and
+      // cleanup pads alike) keeps the calls there, which is just as exact.
+      // With -tsan-inline-func-exit-cold-unwind only the exits before a
+      // normal return count and are inlined: an exit whose block ends in a
+      // resume is on an unwinding path, cold by definition, and keeps its call.
+      auto IsReturnExit = [](Value *V) {
+        auto *Call = dyn_cast_or_null<CallInst>(V);
+        return Call && isa<ReturnInst>(Call->getParent()->getTerminator());
+      };
+      SmallVector<Value *, 8> ToInline;
+      for (Value *Exit : Exits)
+        if (!ClInlineFuncExitColdUnwind || IsReturnExit(Exit))
+          ToInline.push_back(Exit);
+      if (ToInline.size() <= ClInlineFuncExitMax)
+        for (Value *Exit : ToInline)
+          Rewrite(Exit, nullptr);
     }
     Res = true;
   }
   return Res;
+}
+
+/// -tsan-inline-func-entry-exit: the fast path of FuncEntry/FuncExit
+/// (tsan_rtl.h) in place of the call, which stays for a trace part's end.
+/// FuncEntry(thr, pc), thr = cur_thread() = placeholder->current (byte 40):
+///   pos = trace_pos (byte 24, relaxed);
+///   if (((pos + 8) & TracePart::kAlignment) == 0) the part ends: the runtime
+///     switches parts and does all of what follows itself (the call);
+///   else *pos = EventFunc{is_access 0, is_func 1, pc} = (pc << 2) | 2,
+///        trace_pos = pos + 8 (relaxed),
+///        *shadow_stack_pos++ = pc (byte 16);
+/// FuncExit: the same with pc 0 (the word 2), then shadow_stack_pos--. Outside
+/// Go the shadow stack does not grow (the runtime checks its end only in debug
+/// builds). The same stores in the same order, so the trace and the shadow
+/// stack after every entry and exit are what the call leaves. The runtime
+/// checks the offsets and the encoding at start-up
+/// (CheckInlineFuncEntryExitAbi). Volatile throughout, the trace position
+/// atomic as the runtime's relaxed accesses: no later pass may merge, sink or
+/// delete any of it, or fold an exit into the next entry.
+void ThreadSanitizer::inlineFuncEntryExit(CallInst *Call, Value *PC) {
+  LLVMContext &C = Call->getContext();
+  Type *I8 = Type::getInt8Ty(C), *I64 = Type::getInt64Ty(C);
+  Type *PtrTy = PointerType::get(C, 0);
+  auto *NoSanitize = MDNode::get(C, {});
+  auto Mark = [&](Value *V) {
+    cast<Instruction>(V)->setMetadata(LLVMContext::MD_nosanitize, NoSanitize);
+    return V;
+  };
+  IRBuilder<> IRB(Call);  // the call's location for everything emitted
+  Value *TP = IRB.CreateThreadLocalAddress(TsanThreadPlaceholder);
+  Value *Thr = Mark(IRB.CreateAlignedLoad(
+      PtrTy, IRB.CreateConstInBoundsGEP1_64(I8, TP, 40), Align(8),
+      /*isVolatile=*/true, "tsan.thr"));
+  Value *TracePosP = IRB.CreateConstInBoundsGEP1_64(I8, Thr, 24);
+  LoadInst *Pos = IRB.CreateAlignedLoad(I64, TracePosP, Align(8),
+                                        /*isVolatile=*/true, "tsan.tpos");
+  Pos->setAtomic(AtomicOrdering::Monotonic);
+  Mark(Pos);
+  Value *Next = IRB.CreateAdd(Pos, ConstantInt::get(I64, 8), "tsan.tpos.next");
+  Value *PartEnd = IRB.CreateICmpEQ(
+      IRB.CreateAnd(Next, ConstantInt::get(I64, 0xff0)), ConstantInt::get(I64, 0),
+      "tsan.tpart.end");
+  Instruction *ThenTerm = nullptr, *ElseTerm = nullptr;
+  SplitBlockAndInsertIfThenElse(PartEnd, Call, &ThenTerm, &ElseTerm,
+                                MDBuilder(C).createUnlikelyBranchWeights());
+  Call->moveBefore(ThenTerm);  // the part's end: the runtime does it all
+  IRB.SetInsertPoint(ElseTerm);
+  Value *PCInt = PC ? IRB.CreatePtrToInt(PC, I64) : nullptr;
+  Value *Word = PC ? IRB.CreateOr(IRB.CreateShl(PCInt, 2), 2)
+                   : ConstantInt::get(I64, 2);
+  Mark(IRB.CreateAlignedStore(Word, IRB.CreateIntToPtr(Pos, PtrTy), Align(8),
+                              /*isVolatile=*/true));
+  StoreInst *NewPos =
+      IRB.CreateAlignedStore(Next, TracePosP, Align(8), /*isVolatile=*/true);
+  NewPos->setAtomic(AtomicOrdering::Monotonic);
+  Mark(NewPos);
+  Value *SPP = IRB.CreateConstInBoundsGEP1_64(I8, Thr, 16);
+  Value *SP = Mark(IRB.CreateAlignedLoad(PtrTy, SPP, Align(8),
+                                         /*isVolatile=*/true, "tsan.ssp"));
+  if (PC) {
+    Mark(IRB.CreateAlignedStore(PCInt, SP, Align(8), /*isVolatile=*/true));
+    Mark(IRB.CreateAlignedStore(IRB.CreateConstInBoundsGEP1_64(I64, SP, 1), SPP,
+                                Align(8), /*isVolatile=*/true));
+  } else {
+    Mark(IRB.CreateAlignedStore(IRB.CreateConstGEP1_64(I64, SP, -1), SPP,
+                                Align(8), /*isVolatile=*/true));
+  }
+  NumInlineFuncEntryExit++;
 }
 
 Value *ThreadSanitizer::checkActiveThreadCount(IRBuilderBase &IRB, Module &M) {

@@ -8,7 +8,7 @@
 
 ; RUN: rm -rf %t && mkdir -p %t && split-file %s %t
 ; RUN: llvm-link -S %t/a.ll %t/b.ll -o %t/linked.ll
-; RUN: opt < %t/linked.ll -passes='print<single-threaded>' -disable-output -tsan-use-analysis-summaries -tsan-whole-program -tsan-summary-dir=%t/sum -tsan-summary-id=t1 2>&1 | FileCheck %s --check-prefix=LINKED
+; RUN: opt < %t/linked.ll -passes='print<single-threaded>' -disable-output -tsan-use-analysis-summaries -tsan-whole-program -tsan-external-symbols=%S/Inputs/no-external-symbols.txt -tsan-summary-dir=%t/sum -tsan-summary-id=t1 2>&1 | FileCheck %s --check-prefix=LINKED
 ; RUN: cat %t/sum/st_summary.txt | FileCheck %s --check-prefix=FILE
 ; RUN: opt < %t/a.ll -passes='print<single-threaded>' -disable-output 2>&1 | FileCheck %s --check-prefix=ALONE
 ; RUN: opt < %t/a.ll -passes='print<single-threaded>' -disable-output -tsan-use-analysis-summaries -tsan-summary-dir=%t/sum -tsan-summary-id=t1 2>&1 | FileCheck %s --check-prefix=SEEDED

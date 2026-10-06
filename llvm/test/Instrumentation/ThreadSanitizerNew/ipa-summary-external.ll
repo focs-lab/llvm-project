@@ -13,7 +13,7 @@
 ; stored. This test's controls do that with plain data, and it checks another
 ; rule, so it runs with the closure off; the closure has its own test
 ; (escape-loaded-contents.ll).
-; RUN: opt < %t/linked.ll -passes='print<escape-analysis-global>' -tsan-ea-integer-copies-escape=false -disable-output -tsan-use-analysis-summaries -tsan-whole-program -tsan-summary-dir=%t/sum -tsan-summary-id=t1 2>&1 > /dev/null
+; RUN: opt < %t/linked.ll -passes='print<escape-analysis-global>' -tsan-ea-integer-copies-escape=false -disable-output -tsan-use-analysis-summaries -tsan-whole-program -tsan-external-symbols=%S/Inputs/no-external-symbols.txt -tsan-summary-dir=%t/sum -tsan-summary-id=t1 2>&1 > /dev/null
 ; RUN: cat %t/sum/ea_summary.txt | FileCheck %s --check-prefix=FILE
 ; RUN: opt < %t/b.ll -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-integer-copies-escape=false -S | FileCheck %s --check-prefix=ALONE
 ; RUN: opt < %t/b.ll -passes='module(tsan-module),function(tsan)' -tsan-use-escape-analysis-global -tsan-ea-integer-copies-escape=false -tsan-use-analysis-summaries -tsan-summary-dir=%t/sum -tsan-summary-id=t1 -S | FileCheck %s --check-prefix=SEEDED

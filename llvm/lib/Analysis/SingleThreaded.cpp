@@ -12,6 +12,7 @@
 
 #include "llvm/Analysis/SingleThreaded.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -25,21 +26,25 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MD5.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/TargetParser/Triple.h"
 
 #include <filesystem>
 #include <fstream>
+#include <vector>
 
 using namespace llvm;
 
 #define DEBUG_TYPE "single-threaded"
 
 cl::opt<bool> llvm::TsanUseAnalysisSummaries(
-    "tsan-use-analysis-summaries", cl::init(false), cl::Hidden,
-    cl::desc("Seed the TSan analyses from summaries written while compiling "
-             "earlier modules. Only sound in a build that analyses every "
-             "module before instrumenting any of them."));
+    "tsan-use-analysis-summaries", cl::init(true), cl::Hidden,
+    cl::desc("Seed the TSan analyses from the summaries the whole-program "
+             "pass (-tsan-whole-program) wrote for this program, read from "
+             "-tsan-summary-dir under -tsan-summary-id. A compile that names "
+             "no id reads nothing and gets the per-unit verdicts; only the "
+             "whole-program pass writes a summary."));
 
 cl::opt<bool> llvm::TsanWholeProgram(
     "tsan-whole-program", cl::init(false), cl::Hidden,
@@ -51,11 +56,20 @@ cl::opt<bool> llvm::TsanWholeProgram(
 
 static cl::opt<std::string> ClExternalSymbols(
     "tsan-external-symbols", cl::init(""), cl::Hidden,
-    cl::desc("With -tsan-whole-program: a file of the symbol names code "
-             "outside the program may name (plugins' imports from the "
-             "executable), one per line; `nm -D` output is accepted. A listed "
-             "function keeps unknown callers and a listed variable unknown "
-             "accesses, as without -tsan-whole-program"));
+    cl::desc("Required with -tsan-whole-program: a file of the symbol names "
+             "code outside the program may name (plugins' imports from the "
+             "executable, what hand-written assembly calls), one per line "
+             "after the header line '# tsan-external-symbols v1'; `nm` output "
+             "is accepted. A listed function keeps unknown callers and a "
+             "listed variable unknown accesses, as without "
+             "-tsan-whole-program. For a program nothing outside names, the "
+             "header alone"));
+
+/// The first line of every -tsan-external-symbols file. "Nothing outside the
+/// program names anything" is this line alone, so that it is always said on
+/// purpose.
+static constexpr StringLiteral ExternalSymbolsHeader =
+    "# tsan-external-symbols v1";
 
 cl::opt<std::string> llvm::TsanSummaryId(
     "tsan-summary-id", cl::init(""), cl::Hidden,
@@ -78,24 +92,54 @@ static cl::list<std::string> ClThreadFreeNames(
 
 std::string llvm::tsanSummaryDir() { return ClSummaryDir; }
 
+static const StringSet<> &externalSymbols();
+
+/// The MD5 of -tsan-external-symbols' names, which a summary records, or
+/// "none" without a list. The sorted set of names, not the file's bytes: the
+/// same list in another order (sorted under another locale) is the same list.
+static std::string externalSymbolsDigest() {
+  if (ClExternalSymbols.empty())
+    return "none";
+  std::vector<std::string> Names;
+  for (const auto &E : externalSymbols())
+    Names.push_back(E.getKey().str());
+  llvm::sort(Names);
+  MD5 Hash;
+  for (const std::string &N : Names) {
+    Hash.update(N);
+    Hash.update("\n");
+  }
+  MD5::MD5Result Result;
+  Hash.final(Result);
+  return std::string(Result.digest().str());
+}
+
 std::string llvm::summaryHeader() {
   return SummaryIdPrefix + TsanSummaryId + "\n" + SummaryFlagsPrefix +
          "whole-program=" + (TsanWholeProgram ? "1" : "0") +
-         " external-symbols=" + ClExternalSymbols.getValue() + "\n";
+         " external-symbols=" + ClExternalSymbols.getValue() +
+         " external-symbols-md5=" + externalSymbolsDigest() + "\n";
 }
 
-/// The names in -tsan-external-symbols, read once. A line is a name, or a line
-/// of `nm`'s default output: "value type name", or "type name" for an
-/// undefined symbol, where type is one letter; a version suffix `@...` is
-/// dropped. Blank lines and `#` comments are skipped. Anything else -- another
-/// `nm` format, demangled names -- is an error, as is a list that cannot be
-/// read: taken for fewer names, it would claim that nothing outside the
-/// program names what it does.
+/// The names in -tsan-external-symbols, read once; only -tsan-whole-program
+/// reads them. The file starts with ExternalSymbolsHeader. After it, a line is
+/// a name, or a line of `nm`'s default output: "value type name", or "type
+/// name" for an undefined symbol, where type is one letter; a version suffix
+/// `@...` is dropped. Blank lines and `#` comments are skipped. Anything else
+/// -- another `nm` format, demangled names -- is an error, as is a list that
+/// cannot be read, one without the header (an empty file from a failed `nm`,
+/// say), and -tsan-whole-program with no list at all: each, taken for fewer
+/// names, would claim that nothing outside the program names what it does.
 static const StringSet<> &externalSymbols() {
   static const StringSet<> Names = [] {
-    StringSet<> S;
     if (ClExternalSymbols.empty())
-      return S;
+      report_fatal_error("tsan: -tsan-whole-program needs "
+                         "-tsan-external-symbols: the names code outside the "
+                         "program may use, or the line '" +
+                             Twine(ExternalSymbolsHeader) +
+                             "' alone if there are none",
+                         /*gen_crash_diag=*/false);
+    StringSet<> S;
     auto fail = [](const Twine &Why) {
       report_fatal_error("tsan: -tsan-external-symbols file '" +
                              Twine(ClExternalSymbols.getValue()) +
@@ -108,9 +152,19 @@ static const StringSet<> &externalSymbols() {
       fail(Buf.getError().message());
     SmallVector<StringRef, 0> Lines;
     (*Buf)->getBuffer().split(Lines, '\n');
+    bool SawHeader = false;
     for (StringRef Line : Lines) {
       StringRef L = Line.trim();
-      if (L.empty() || L.starts_with("#"))
+      if (L.empty())
+        continue;
+      if (!SawHeader) {
+        if (L != ExternalSymbolsHeader)
+          fail("the first line must be '" + Twine(ExternalSymbolsHeader) +
+               "'");
+        SawHeader = true;
+        continue;
+      }
+      if (L.starts_with("#"))
         continue;
       SmallVector<StringRef, 4> Fields;
       L.split(Fields, ' ', -1, /*KeepEmpty=*/false);
@@ -132,18 +186,34 @@ static const StringSet<> &externalSymbols() {
              "format)");
       S.insert(Name);
     }
+    if (!SawHeader)
+      fail("empty; a program nothing outside names has the line '" +
+           Twine(ExternalSymbolsHeader) + "' alone");
     return S;
   }();
   return Names;
 }
 
-bool llvm::isNamedOutsideProgram(const GlobalValue &GV) {
+bool llvm::isNamedOutsideProgram(const GlobalValue &GV, bool CountEntry) {
   if (GV.hasLocalLinkage())
     return false;
+  // The C runtime calls main, whatever the program's IR holds, and hands it
+  // arrays the libc keeps too: glibc's environ is main's envp. So main has a
+  // caller outside even a whole program's IR, and its arguments are not only
+  // what the program passes.
+  if (CountEntry && isa<Function>(GV) && GV.getName() == "main")
+    return true;
   return !TsanWholeProgram || externalSymbols().contains(GV.getName());
 }
 
 bool llvm::openSummary(std::ifstream &In, const std::string &FileName) {
+  // A summary is read only under an id the build names, and the same one it
+  // was written under. The directory is relative to the working directory by
+  // default: without an id, a summary some other build left there (another
+  // program, another compiler) would pass the check below as easily as the
+  // one this build made.
+  if (TsanSummaryId.empty())
+    return false;
   In.open(tsanSummaryDir() + "/" + FileName);
   if (!In.is_open())
     return false;
@@ -158,10 +228,28 @@ bool llvm::openSummary(std::ifstream &In, const std::string &FileName) {
     In.close();
     return false;
   }
-  // Skip the remaining header lines.
+  // The flags line records the external-symbols list the summary was made
+  // with, by its contents. A compile that has a list must not load results
+  // computed under another one, a summary rerun into the same directory with
+  // a new list included: they would claim what the new list forbids. A compile
+  // without a list, a per-unit build reading the summaries, takes them as they
+  // are.
+  std::string Digest = "none";
   while (In.peek() == '#') {
-    std::string Skip;
-    std::getline(In, Skip);
+    std::string Line;
+    std::getline(In, Line);
+    if (Line.rfind(SummaryFlagsPrefix, 0) != 0)
+      continue;
+    const StringRef Key = "external-symbols-md5=";
+    const size_t P = Line.find(Key.str());
+    if (P != std::string::npos)
+      Digest = StringRef(Line).substr(P + Key.size()).split(' ').first.str();
+  }
+  if (!ClExternalSymbols.empty() && Digest != externalSymbolsDigest()) {
+    errs() << "warning: ignoring " << FileName
+           << ": written with another -tsan-external-symbols list\n";
+    In.close();
+    return false;
   }
   return true;
 }
@@ -388,6 +476,10 @@ static const StringSet<> ThreadFreeNames = {
     "close", "dup", "dup2", "dup3", "pipe", "pipe2", "fcntl", "fcntl64",
     "ioctl", "lseek", "lseek64", "fsync", "fdatasync", "ftruncate",
     "ftruncate64", "truncate", "readv", "writev", "pread64", "pwrite64",
+    // glibc names STC-WL found in memcached, and their POSIX siblings: file
+    // I/O into and out of the caller's buffers, or parsing of a string the
+    // caller owns. No thread, no synchronisation, no write outside those.
+    "preadv", "preadv64", "pwritev", "pwritev64", "__getdelim", "getsubopt",
     "sendfile", "poll", "ppoll", "select", "pselect", "epoll_create",
     "epoll_create1", "epoll_ctl", "epoll_wait", "epoll_pwait", "eventfd",
     "eventfd_read", "eventfd_write", "inotify_init", "inotify_init1",
@@ -995,7 +1087,9 @@ bool SingleThreadedInfo::runSTMTAnalysis() {
 SingleThreadedInfo::SingleThreadedInfo(CallGraph &CG_, Module &MM_)
     : M(MM_), CG(&CG_) {
   LLVM_DEBUG(dbgs() << "\n=== Single Threaded Analysis ===\n");
-  if (TsanUseAnalysisSummaries)
+  // A summary seeds a per-unit compile only. The whole-program pass is what
+  // writes them, from the linked program it sees entire, and never takes one.
+  if (TsanUseAnalysisSummaries && !TsanWholeProgram)
     SummaryLoaded = loadSummary();
 
   // Seed creators: the known ones and every declaration not known
@@ -1038,9 +1132,11 @@ SingleThreadedInfo::SingleThreadedInfo(CallGraph &CG_, Module &MM_)
         MTBlocksInMain.insert(&BB);
     SWMRGlobals.clear();
   }
-  // Only write a summary if something may read one, and never over the one
-  // this compile was seeded from.
-  if (TsanUseAnalysisSummaries && !SummaryLoaded)
+  // Only the whole-program pass writes a summary. A per-unit compile's
+  // verdicts rest on this unit alone (its SWMR globals, say, without the
+  // other units' writers); written where the next compile reads, they would
+  // seed that compile as if they covered the program.
+  if (TsanUseAnalysisSummaries && TsanWholeProgram)
     writeSummary();
 }
 

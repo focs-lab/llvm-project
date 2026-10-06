@@ -37,6 +37,8 @@
 #include <variant>
 
 namespace llvm {
+
+class ModuleSlotTracker;
 /// This is the implementation of simple escape analysis
 
 using FieldPathTy = SmallVector<unsigned>;
@@ -152,7 +154,10 @@ public:
       std::shared_ptr<IPABottomTopMap> IPAFuncEscInfo = nullptr,
       std::shared_ptr<IPAArgEscFromCallsMap> IPAArgEscFromCallers_ = nullptr);
 
-  void print(raw_ostream &OS) const;
+  /// \p MST, if given, numbers the printed values; a caller printing many
+  /// functions of one module shares one, since building a tracker per value
+  /// numbers the module's metadata again every time.
+  void print(raw_ostream &OS, ModuleSlotTracker *MST = nullptr) const;
 
   /// Recursively search in the instruction for the underlying objects which
   /// may escape.
@@ -696,7 +701,8 @@ private:
   EscInfoTy getEscInfoRet(const Use &U) const;
 
   /// Print escaped objects in some path from Entry to BB
-  void printEscapingForBB(const BasicBlock *BB, raw_ostream &OS) const;
+  void printEscapingForBB(const BasicBlock *BB, raw_ostream &OS,
+                          ModuleSlotTracker *MST = nullptr) const;
 
   /// Taken from CaptureTracker
   static bool isDereferenceableOrNull(const Value *O, const DataLayout &DL);
@@ -718,6 +724,9 @@ class EscapeAnalysisGlobalInfo {
   Module &M;
   DenseMap<const Function *, EscapeAnalysisInfo> FuncEscapeInfo;
   ModuleAnalysisManager &MAM;
+  /// The module's assembler text, read once: a symbol it names (.symver, an
+  /// asm alias) is reachable from code the IR does not show.
+  std::string ModuleAsm;
 
   /// List of functions whose arguments don't escape
   static constexpr auto FuncWhiteListFileName = "ea_summary.txt";

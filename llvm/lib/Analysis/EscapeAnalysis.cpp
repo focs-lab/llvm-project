@@ -28,6 +28,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Signals.h"
@@ -2887,7 +2888,8 @@ bool EscapeAnalysisInfo::isEscapedForFunc(const ObjAndPath &OAP,
 }
 
 void EscapeAnalysisInfo::printEscapingForBB(const BasicBlock *BB,
-                                            raw_ostream &OS) const {
+                                            raw_ostream &OS,
+                                            ModuleSlotTracker *MST) const {
   const auto It = BBEscapeStates.find(BB);
   if ((It == BBEscapeStates.end()) || (It->second.numEscObjs() == 0))
     return;
@@ -2899,19 +2901,24 @@ void EscapeAnalysisInfo::printEscapingForBB(const BasicBlock *BB,
       PrintedEscapeHeader = true;
     }
 
-    if (!isa<GlobalValue>(OAP.Obj))
-      OS << *OAP.Obj << dbgPathToStr(OAP.Path) << "\n";
+    if (!isa<GlobalValue>(OAP.Obj)) {
+      if (MST)
+        OAP.Obj->print(OS, *MST);
+      else
+        OS << *OAP.Obj;
+      OS << dbgPathToStr(OAP.Path) << "\n";
+    }
   });
   if (PrintedEscapeHeader)
     OS << "\n";
 }
 
-void EscapeAnalysisInfo::print(raw_ostream &OS) const {
+void EscapeAnalysisInfo::print(raw_ostream &OS, ModuleSlotTracker *MST) const {
   if (Abandoned)
     OS << "(escape analysis abandoned: " << AbandonReason
        << "; every object treated as escaped)\n";
   for (const auto &BB : AnalyzedFunc)
-    printEscapingForBB(&BB, OS);
+    printEscapingForBB(&BB, OS, MST);
   // LLVM_DEBUG(if (IPAFuncEscInfo)
   // OS << "IsRetEscape: " << IsRetEscape << "\n\n");
 }
@@ -2954,9 +2961,30 @@ bool EscapeAnalysisGlobalInfo::isRecursiveCallGraphNode(
   return false;
 }
 
+static cl::opt<bool> ClEATopEscapesArgs(
+    "tsan-ea-top-escapes-args", cl::init(true), cl::Hidden,
+    cl::desc("A function in which some operand could not be resolved to its "
+             "objects lets every argument and its return value escape in its "
+             "summary, as when the analysis gives up on it. Off only to "
+             "measure what this costs: off, a caller may elide accesses a "
+             "callee publishes through such an operand"));
+
 void EscapeAnalysisGlobalInfo::updIPAFuncEscInfo(
     const Function *F, const EscapeAnalysisInfo &EAI) const {
   LLVM_DEBUG(dbgs() << "Upd IPAFuncEscInfo for F '" << F->getName() << "'\n");
+  // An operand the object walk cannot resolve (a vector from a masked load,
+  // a pointer rebuilt from integer arithmetic) is Top in its block. The
+  // function's own queries answer "escaped" for everything there, but the
+  // summary asks about each argument by name and never saw Top, so a caller
+  // took an argument that reaches a publication only through such an operand
+  // for unescaped: a callee masked-loading a vector of pointers from its
+  // argument and masked-storing it to a global left the caller's access to
+  // what the vector held elided (audit A11's M1). With Top anywhere in the
+  // function, every argument escapes, and the return value, as abandon()
+  // has it.
+  const bool HasTop =
+      ClEATopEscapesArgs &&
+      EAI.findObjInFuncEscState(F, {EAI.UnknownObj, EmptyFieldPath}).any();
   for (const auto &Arg : F->args()) {
     EscapeAnalysisInfo::EscReasonTy ArgEscReason;
     LLVM_DEBUG(dbgs() << "@@@@@@@@@ ArgEsc: " << Arg << " -- Escape status: "
@@ -2975,10 +3003,13 @@ void EscapeAnalysisGlobalInfo::updIPAFuncEscInfo(
       }
     }
 
+    if (HasTop)
+      ArgEscReason |=
+          EscapeAnalysisInfo::EscReasonTy(EscapeAnalysisInfo::OTHER);
     (*IPABottomTopEscInfo)[F].ArgEscapes[Arg.getArgNo()] = ArgEscReason;
   }
   LLVM_DEBUG(dbgs() << "@@@@@@@@@ RetEsc: " << EAI.getIsRetEscape() << "\n");
-  (*IPABottomTopEscInfo)[F].IsRetEscape = EAI.getIsRetEscape();
+  (*IPABottomTopEscInfo)[F].IsRetEscape = EAI.getIsRetEscape() || HasTop;
 }
 
 bool EscapeAnalysisGlobalInfo::traverseSCCsAndInitIPAEscInfo(
@@ -3051,7 +3082,11 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
   // pointer in a dispatch table's initializer, a store into a slot, or a
   // pass to a defined registrar that merely keeps it were not calls, and
   // the callers behind them pass whatever they please.
-  if (F->hasAddressTaken() || isNamedOutsideProgram(*F)) {
+  // Reachable outside the IR (a section, an alias another unit may name, the
+  // module's assembler text) is the same as named outside, as for STC, SWMR
+  // and Lock Ownership.
+  if (F->hasAddressTaken() || isNamedOutsideProgram(*F) ||
+      isReachableOutsideIR(*F, ModuleAsm)) {
     LLVM_DEBUG(dbgs() << "Function " << F->getName()
                       << " is reachable through its address.\n");
     IPATopDownArgEscInfo->try_emplace(F, F->arg_size(), true);
@@ -3130,8 +3165,16 @@ void EscapeAnalysisGlobalInfo::evalTopDownArgEscStatus(
         IsArgEscaped[ArgIdx] = true;
         continue;
       }
+      // The bottom-up pass builds escape info only for the functions the call
+      // graph reaches from its external node. A caller it never reached -- an
+      // internal function nothing calls, which GlobalDCE deletes only after
+      // this pass -- has none, and its call sites are still among F's. With
+      // no evidence, the argument escapes.
       const auto EAIIt = FuncEscapeInfo.find(CB->getFunction());
-      assert(EAIIt != FuncEscapeInfo.end());
+      if (EAIIt == FuncEscapeInfo.end()) {
+        IsArgEscaped[ArgIdx] = true;
+        continue;
+      }
       const EscapeAnalysisInfo &CallEAI = EAIIt->second;
       const Function *Caller = CB->getFunction();
 
@@ -3262,6 +3305,7 @@ void EscapeAnalysisGlobalInfo::traverseCGTopDown(
         // We consider only localy defined, static functions
         if (!isLocalAndExactFunc(F) ||
             isNamedOutsideProgram(*F) ||
+            isReachableOutsideIR(*F, ModuleAsm) ||
             // For now, conservatively skip all ObjC methods
             isFuncPassedToObjCSelector(F))
           continue;
@@ -3309,7 +3353,7 @@ void EscapeAnalysisGlobalInfo::readNonEscapingFuncs() {
   // is read from the same directory it is written to. Previously the write
   // went to tsan-logs/ and the read looked in the working directory, so this
   // path only ever fired on a file someone had put there by hand.
-  if (!TsanUseAnalysisSummaries)
+  if (!TsanUseAnalysisSummaries || TsanWholeProgram)
     return;
 
   std::ifstream WhiteListFile;
@@ -3376,7 +3420,7 @@ static void createLogDir() {
 
 EscapeAnalysisGlobalInfo::EscapeAnalysisGlobalInfo(CallGraph &CG, Module &M_,
                                                    ModuleAnalysisManager &MAM_)
-    : M(M_), MAM(MAM_) {
+    : M(M_), MAM(MAM_), ModuleAsm(collectModuleAsm(M_)) {
   DEBUG_WITH_TYPE(PRINT_ESCAPING_CALLEES,
     const auto FileName = tsanSummaryDir() + "/escaping_callees_" +
                           getFileNameFromPath(M.getName().str()) + ".txt";
@@ -3431,8 +3475,8 @@ EscapeAnalysisGlobalInfo::EscapeAnalysisGlobalInfo(CallGraph &CG, Module &M_,
 
   LLVM_DEBUG(printArgEscStatus(););
 
-  // Never over the summary this compile was seeded from.
-  if (TsanUseAnalysisSummaries && !SummaryLoaded)
+  // As in SingleThreadedInfo: only the whole-program pass writes a summary.
+  if (TsanUseAnalysisSummaries && TsanWholeProgram)
     writeIPASummary();
 
   DEBUG_WITH_TYPE(PRINT_ESCAPING_CALLEES,
@@ -3542,15 +3586,26 @@ bool EscapeAnalysisGlobalInfo::isEscapedUndrlObjOrPointeeAnywhere(
 }
 
 void EscapeAnalysisGlobalInfo::print(Module &M, raw_ostream &O) const {
+  // One tracker for the whole printout. Printing a value on its own builds a
+  // tracker that numbers the module's metadata first, which made this printer
+  // take hours on a whole program built with -g (FFmpeg, 26 Sep: 97 % of the
+  // time in SlotTracker).
+  ModuleSlotTracker MST(&M);
   for (const Function &F : M) {
     if (!isLocalAndExactFunc(&F))
       continue;
 
-    const auto It = FuncEscapeInfo.find(&F);
-    assert(It != FuncEscapeInfo.end() && "Function EA results must exist\n");
     O << "Printing analysis 'Escape Analysis' for function '" << F.getName()
       << "':\n";
-    It->second.print(O);
+    // A function the call graph never reaches from its external node has no
+    // escape info (see evalTopDownArgEscStatus); every query about it answers
+    // "escaped".
+    const auto It = FuncEscapeInfo.find(&F);
+    if (It == FuncEscapeInfo.end()) {
+      O << "  (not reached by the call graph: everything escapes)\n";
+      continue;
+    }
+    It->second.print(O, &MST);
   }
 }
 
@@ -3814,6 +3869,13 @@ getUnderlObjsWithoutPHIInvCheck(const Value *V,
   } while (!Worklist.empty());
 }
 
+static cl::opt<bool> ClEAIntAddConstantOnly(
+    "tsan-ea-int-add-constant-only", cl::init(true), cl::Hidden,
+    cl::desc("The walk from an inttoptr back to its object follows an add "
+             "only past a constant addend. Off only to measure what this "
+             "costs: off, it also follows past a multiplied value or a phi, "
+             "and can miss a pointer the addend carries"));
+
 /// This is the function that does the work of looking through basic
 /// ptrtoint+arithmetic+inttoptr sequences.
 static const Value *getUnderlyingObjectFromInt(const Value *V) {
@@ -3823,16 +3885,20 @@ static const Value *getUnderlyingObjectFromInt(const Value *V) {
       // regular getUnderlyingObjectFromInt.
       if (U->getOpcode() == Instruction::PtrToInt)
         return U->getOperand(0);
-      // If we find an add of a constant, a multiplied value, or a phi, it's
-      // likely that the other operand will lead us to the base
-      // object. We don't have to worry about the case where the
-      // object address is somehow being computed by the multiply,
-      // because our callers only care when the result is an
-      // identifiable object.
+      // Only an add of a constant keeps the base object in operand 0. The
+      // heuristic this came from (BasicAA's) also followed operand 0 past a
+      // multiplied value or a phi, "because callers only care when the result
+      // is identifiable": right for alias analysis, wrong for escape. There
+      // the addend may carry the pointer -- base + (uintptr_t)p through a phi
+      // -- and following operand 0 alone named base's object as a complete
+      // list, so p's publication was lost (audit A14's M1). Anything but a
+      // constant addend stops here; the caller finds no pointer and treats the
+      // value as unresolvable.
       if (U->getOpcode() != Instruction::Add ||
           (!isa<ConstantInt>(U->getOperand(1)) &&
-           Operator::getOpcode(U->getOperand(1)) != Instruction::Mul &&
-           !isa<PHINode>(U->getOperand(1))))
+           (ClEAIntAddConstantOnly ||
+            (Operator::getOpcode(U->getOperand(1)) != Instruction::Mul &&
+             !isa<PHINode>(U->getOperand(1))))))
         return V;
       V = U->getOperand(0);
     } else {

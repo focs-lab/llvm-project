@@ -627,6 +627,8 @@ void MemoryAccess(ThreadState *thr, uptr pc, uptr addr, uptr size,
 // Aborts if the constants of -tsan-inline-hit-test's compiled test disagree
 // with this runtime (see tsan_rtl_access.cpp).
 void CheckInlineHitTestAbi(ThreadState *thr);
+// The same for -tsan-inline-func-entry-exit's compiled function entry/exit.
+void CheckInlineFuncEntryExitAbi(ThreadState *thr);
 void UnalignedMemoryAccess(ThreadState *thr, uptr pc, uptr addr, uptr size,
                            AccessType typ);
 // This creates 2 non-inlined specialized versions of MemoryAccessRange.

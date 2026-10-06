@@ -1,0 +1,1 @@
+# tsan-external-symbols v1

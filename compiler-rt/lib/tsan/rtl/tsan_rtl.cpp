@@ -756,6 +756,7 @@ void Initialize(ThreadState *thr) {
   ThreadStart(thr, tid, GetTid(), ThreadType::Regular);
 #if !SANITIZER_GO
   CheckInlineHitTestAbi(thr);
+  CheckInlineFuncEntryExitAbi(thr);
 #endif
 #if TSAN_CONTAINS_UBSAN
   __ubsan::InitAsPlugin();

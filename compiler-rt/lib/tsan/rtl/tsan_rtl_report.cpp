@@ -859,4 +859,63 @@ SANITIZER_INTERFACE_ATTRIBUTE
 void __sanitizer_print_stack_trace() {
   PrintCurrentStackSlow(StackTrace::GetCurrentPc());
 }
+
+#if !SANITIZER_GO
+// Test-only: for tests that compare two builds of one program (e.g.
+// -tsan-inline-func-entry-exit against the entry/exit calls).
+// A digest of the calling thread's trace: the kind of every event in order
+// (access, function entry, function exit, or the other event's type), the
+// number of parts, the position in the last part and the shadow-stack depth.
+// Addresses and PCs are left out: they differ between two binaries. An access
+// is an EventAccess or an EventAccessExt depending on its pc's distance from
+// the previous one's, which also differs between two binaries: both count as
+// an access, but the Ext takes two slots, so positions agree only where the
+// program's own code has made no plain access since the start of the thread.
+SANITIZER_INTERFACE_ATTRIBUTE
+u64 __tsan_testonly_trace_digest() {
+  ThreadState *thr = cur_thread();
+  Trace *trace = &thr->tctx->trace;
+  Lock lock(&trace->mtx);
+  const Event *end =
+      reinterpret_cast<const Event *>(atomic_load_relaxed(&thr->trace_pos));
+  u64 h = 1469598103934665603ull, parts = 0, pos = 0;
+  auto mix = [&h](u64 v) { h = (h ^ v) * 1099511628211ull; };
+  for (TracePart *part = trace->parts.Front(); part;
+       part = trace->parts.Next(part)) {
+    parts++;
+    for (uptr i = 0; i < TracePart::kSize; i++) {
+      const Event *ev = &part->events[i];
+      if (ev == end) {
+        pos = i;
+        break;
+      }
+      if (ev->is_access) {
+        mix(1);
+      } else if (ev->is_func) {
+        mix(reinterpret_cast<const EventFunc *>(ev)->pc ? 2 : 3);
+      } else {
+        mix(ev->type == EventType::kAccessExt ? 1 : 4 + static_cast<u64>(ev->type));
+        // These take two slots; the second is not an event.
+        if (ev->type == EventType::kAccessExt ||
+            ev->type == EventType::kAccessRange ||
+            ev->type == EventType::kLock || ev->type == EventType::kRLock)
+          i++;
+      }
+    }
+  }
+  mix(parts);
+  mix(pos);
+  mix(thr->shadow_stack_pos - thr->shadow_stack);
+  return h;
+}
+
+// The calling thread's shadow stack, symbolized as in a report.
+SANITIZER_INTERFACE_ATTRIBUTE
+void __tsan_testonly_print_shadow_stack() {
+  ThreadState *thr = cur_thread();
+  VarSizeStackTrace stack;
+  ObtainCurrentStack(thr, 0, &stack);
+  PrintStack(SymbolizeStack(stack));
+}
+#endif
 }  // extern "C"

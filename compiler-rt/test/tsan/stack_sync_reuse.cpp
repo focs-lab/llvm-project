@@ -30,19 +30,19 @@ void *Thread(void *x) {
   return NULL;
 }
 
-void __attribute__((noinline)) foobar() {
+// One function makes both frames, so that s is at the same address in both
+// activations whatever the instrumentation adds to the frame: release selects
+// the first frame's part (publish &s and wait) or the second's (acquire).
+void __attribute__((noinline)) frame(int release) {
   __attribute__((aligned(64))) long s;
-
-  addr = &s;
-  __atomic_store_n(&s, 0, __ATOMIC_RELAXED);
-  __atomic_store_n(&syncp, &s, __ATOMIC_RELEASE);
-  while (__atomic_load_n(&syncp, __ATOMIC_RELAXED) != 0)
-    usleep(1000);  // spin wait
-}
-
-void __attribute__((noinline)) barfoo() {
-  __attribute__((aligned(64))) long s;
-
+  if (release) {
+    addr = &s;
+    __atomic_store_n(&s, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&syncp, &s, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&syncp, __ATOMIC_RELAXED) != 0)
+      usleep(1000);  // spin wait
+    return;
+  }
   if (addr != &s) {
     printf("address mismatch addr=%p &s=%p\n", addr, &s);
     exit(1);
@@ -56,8 +56,8 @@ void __attribute__((noinline)) barfoo() {
 int main() {
   pthread_t t;
   pthread_create(&t, 0, Thread, 0);
-  foobar();
-  barfoo();
+  frame(1);
+  frame(0);
   pthread_join(t, 0);
   if (sink != 0)
     exit(1);
