@@ -159,6 +159,10 @@ void MutexDestroy(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
 }
 
 void MutexPreLock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on))
+    PhaseWaitOn(thr, addr);
+#endif
   DPrintf("#%d: MutexPreLock %zx flagz=0x%x\n", thr->tid, addr, flagz);
   if (flagz & MutexFlagTryLock)
     return;
@@ -236,6 +240,10 @@ void MutexPostLock(ThreadState *thr, uptr pc, uptr addr, u32 flagz, int rec) {
   if (g_filter)
     thr->filter_ctx.process_lock(addr);
 #endif
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on))
+    PhaseAcquire(thr, addr, false);
+#endif
 }
 
 int MutexUnlock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
@@ -276,6 +284,10 @@ int MutexUnlock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
       }
     }
     if (released) {
+#if !SANITIZER_GO
+      if (UNLIKELY(phase_on))
+        PhaseRelease(thr, addr);  // before the increment: the published epoch
+#endif
       IncrementEpoch(thr);
 #if TSAN_REX_FILTER
       if (g_filter)
@@ -353,6 +365,10 @@ void MutexPostReadLock(ThreadState *thr, uptr pc, uptr addr, u32 flagz) {
   if (g_filter)
     thr->filter_ctx.process_lock(addr);
 #endif
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on))
+    PhaseAcquire(thr, addr, false);
+#endif
 }
 
 void MutexReadUnlock(ThreadState *thr, uptr pc, uptr addr) {
@@ -385,6 +401,10 @@ void MutexReadUnlock(ThreadState *thr, uptr pc, uptr addr) {
       }
     }
     if (released) {
+#if !SANITIZER_GO
+      if (UNLIKELY(phase_on))
+        PhaseRelease(thr, addr);  // before the increment: the published epoch
+#endif
       IncrementEpoch(thr);
 #if TSAN_REX_FILTER
       if (g_filter)
@@ -444,6 +464,10 @@ void MutexReadOrWriteUnlock(ThreadState *thr, uptr pc, uptr addr) {
       }
     }
     if (released) {
+#if !SANITIZER_GO
+      if (UNLIKELY(phase_on))
+        PhaseRelease(thr, addr);  // before the increment: the published epoch
+#endif
       IncrementEpoch(thr);
 #if TSAN_REX_FILTER
       if (g_filter)
@@ -494,6 +518,10 @@ void Acquire(ThreadState *thr, uptr pc, uptr addr) {
   if (!s->clock)
     return;
   thr->clock.Acquire(s->clock);
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on))
+    PhaseAcquire(thr, addr, false);
+#endif
 }
 
 void AcquireGlobal(ThreadState *thr) {
@@ -514,6 +542,11 @@ void Release(ThreadState *thr, uptr pc, uptr addr) {
     Lock lock(&s->mtx);
     thr->clock.Release(&s->clock);
   }
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on)) {
+    PhaseRelease(thr, addr);
+  }
+#endif
   IncrementEpoch(thr);
 }
 
@@ -527,6 +560,11 @@ void ReleaseStore(ThreadState *thr, uptr pc, uptr addr) {
     Lock lock(&s->mtx);
     thr->clock.ReleaseStore(&s->clock);
   }
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on)) {
+    PhaseRelease(thr, addr);
+  }
+#endif
   IncrementEpoch(thr);
 }
 
@@ -540,6 +578,12 @@ void ReleaseStoreAcquire(ThreadState *thr, uptr pc, uptr addr) {
     Lock lock(&s->mtx);
     thr->clock.ReleaseStoreAcquire(&s->clock);
   }
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on)) {
+    PhaseAcquire(thr, addr, false);
+    PhaseRelease(thr, addr);
+  }
+#endif
   IncrementEpoch(thr);
 }
 

@@ -178,9 +178,15 @@ static void DoResetImpl(uptr epoch) {
   ThreadRegistryLock lock0(&ctx->thread_registry);
   Lock lock1(&ctx->slot_mtx);
   CHECK_EQ(ctx->global_epoch, epoch);
-  ctx->global_epoch++;
+  // resetting before the epoch moves: a reader that sees the new epoch sees
+  // the reset in progress until the wipe below is done (A47a L2).
   CHECK(!ctx->resetting);
-  ctx->resetting = true;
+  __atomic_store_n(&ctx->resetting, true, __ATOMIC_RELAXED);
+  __atomic_store_n(&ctx->global_epoch, ctx->global_epoch + 1, __ATOMIC_RELEASE);
+#if !SANITIZER_GO
+  if (phase_on)
+    PhaseNoteReset();
+#endif
   for (u32 i = ctx->thread_registry.NumThreadsLocked(); i--;) {
     ThreadContext* tctx = (ThreadContext*)ctx->thread_registry.GetThreadLocked(
         static_cast<Tid>(i));
@@ -266,7 +272,8 @@ static void DoResetImpl(uptr epoch) {
   DPrintf("Resetting meta shadow...\n");
   ctx->metamap.ResetClocks();
   StoreShadow(&ctx->last_spurious_race, Shadow::kEmpty);
-  ctx->resetting = false;
+  // A release (A48a L8): a reader that sees the clear sees the wipe done.
+  __atomic_store_n(&ctx->resetting, false, __ATOMIC_RELEASE);
 }
 
 // Clang does not understand locking all slots in the loop:
@@ -466,6 +473,9 @@ ThreadState::ThreadState(Tid tid)
 #endif
   shadow_stack_pos = shadow_stack;
   shadow_stack_end = shadow_stack + kInitStackSize;
+#if !SANITIZER_GO
+  phase_skip = 0;
+#endif
 #if TSAN_EVICTION_STATS
   evict_total = 0;
   evict_concurrent_foreign = 0;
@@ -742,6 +752,9 @@ void Initialize(ThreadState *thr) {
   CacheBinaryName();
   CheckASLR();
   InitializeFlags(&ctx->flags, options, env_name);
+#if !SANITIZER_GO
+  PhaseInit();
+#endif
 
   AvoidCVE_2016_2143();
   __sanitizer::InitializePlatformEarly();
@@ -906,6 +919,9 @@ int Finalize(ThreadState *thr) {
 #endif
 
   ThreadFinalize(thr);
+#if !SANITIZER_GO
+  PhasePrintStats();
+#endif
 
   if (ctx->nreported) {
     failed = true;
@@ -1207,7 +1223,10 @@ void ThreadIgnoreEnd(ThreadState *thr) {
   CHECK_GT(thr->ignore_reads_and_writes, 0);
   thr->ignore_reads_and_writes--;
   if (thr->ignore_reads_and_writes == 0) {
-    thr->fast_state.ClearIgnoreBit();
+#if !SANITIZER_GO
+    if (!thr->phase_quiet)  // quiet mode's trap keeps the bit
+#endif
+      thr->fast_state.ClearIgnoreBit();
 #if !SANITIZER_GO
     thr->mop_ignore_set.Reset();
 #endif

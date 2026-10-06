@@ -54,6 +54,17 @@ struct EvConfSummaryPass : public PassInfoMixin<EvConfSummaryPass> {
   static bool isRequired() { return true; }
 };
 
+/// The phase guard's whole-program admission record: on the linked program
+/// (-tsan-whole-program), write phase_summary.txt, the extern globals whose
+/// address every unit hands only to atomic operations, the pthread calls of
+/// one kind, and plain loads and stores; every unit compiled with the summaries
+/// then keeps its plain accesses to them checked, and the defining one
+/// registers them. For summary generators that run only analyses.
+struct PhaseSummaryPass : public PassInfoMixin<PhaseSummaryPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static bool isRequired() { return true; }
+};
+
 /// A module pass for tsan instrumentation.
 ///
 /// Create ctor and init functions.

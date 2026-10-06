@@ -100,3 +100,25 @@ TSAN_FLAG(bool, dynstc_rt, false,
           "thread and every other thread's accesses happen before its own: "
           "from the start of main until it creates a thread, and after the "
           "acquiring join that leaves it the only one (runtime DynSTC).")
+TSAN_FLAG(bool, phase_guard, false,
+          "Phase guard (quiet-thread mode): the main thread skips its plain "
+          "checks while every other live thread is quiet (released since its "
+          "last recorded access) and acknowledged; code built with "
+          "-tsan-phase-guard-spec or -tsan-phase-quiet-words registers the "
+          "objects and attests the functions. Off: the __tsan_phase_* entries "
+          "do nothing.")
+TSAN_FLAG(bool, phase_guard_ranges, false,
+          "With phase_guard: while the main thread skips its plain checks, "
+          "it also skips its range checks (compiler ranges and the range "
+          "interceptors) unless the range overlaps a registered object: "
+          "kinds 1-4, or kind 5 for a write. Honoured only if every module "
+          "was built with -tsan-phase-register-excluded and none was "
+          "initialized after a thread was created, outside dlopen.")
+TSAN_FLAG(bool, phase_guard_stats, false,
+          "With phase_guard: print one line at exit (skip intervals, quiet "
+          "periods begun and ended, global resets and the first one's time, "
+          "the latch, violations).")
+TSAN_FLAG(const char *, phase_guard_test_mutant, "",
+          "Tests only, UNSOUND: with phase_guard, no-ack sets the main "
+          "thread's bit without the acknowledgement; no-unpark-check drops "
+          "the quiet-end check and its report.")

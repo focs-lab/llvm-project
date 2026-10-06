@@ -243,6 +243,10 @@ static T AtomicLoad(ThreadState *thr, uptr pc, const volatile T *a, morder mo) {
     v = NoTsanAtomicLoad(a, mo);
   }
   MemoryAccess(thr, pc, (uptr)a, AccessSize<T>(), kAccessRead | kAccessAtomic);
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on))
+    PhaseAcquire(thr, (uptr)a, true);  // an acquire load is a wait object
+#endif
   return v;
 }
 
@@ -276,6 +280,12 @@ static void AtomicStore(ThreadState *thr, uptr pc, volatile T *a, T v,
     auto s = ctx->metamap.GetSyncOrCreate(thr, pc, (uptr)a, false);
     Lock lock(&s->mtx);
     thr->clock.ReleaseStore(&s->clock);
+#if !SANITIZER_GO
+    // Before the store is visible: a thread that reads it and releases again
+    // must find its wake registered (quiet mode). The epoch is the published one.
+    if (UNLIKELY(phase_on))
+      PhaseRelease(thr, (uptr)a);
+#endif
     NoTsanAtomicStore(a, v, mo);
   }
   IncrementEpoch(thr);
@@ -296,8 +306,16 @@ static T AtomicRMW(ThreadState *thr, uptr pc, volatile T *a, T v, morder mo) {
       thr->clock.Release(&s->clock);
     else if (IsAcquireOrder(mo))
       thr->clock.Acquire(s->clock);
+#if !SANITIZER_GO
+    if (UNLIKELY(phase_on) && IsReleaseOrder(mo))
+      PhaseRelease(thr, (uptr)a);  // before the value is visible, as in a store
+#endif
     v = F(a, v);
   }
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on) && IsAcquireOrder(mo))
+    PhaseAcquire(thr, (uptr)a, true);
+#endif
   if (IsReleaseOrder(mo))
     IncrementEpoch(thr);
   return v;
@@ -426,6 +444,13 @@ static bool AtomicCAS(ThreadState *thr, uptr pc, volatile T *a, T *c, T v,
   {
     auto s = ctx->metamap.GetSyncOrCreate(thr, pc, (uptr)a, false);
     RWLock lock(&s->mtx, release);
+#if !SANITIZER_GO
+    // Before the value is visible, as in a store, so also when the CAS fails:
+    // a spurious wake, or a quiet period that M can acknowledge only through
+    // the thread's next release (a failed CAS keeps the epoch).
+    if (UNLIKELY(phase_on) && release)
+      PhaseRelease(thr, (uptr)a);
+#endif
     T cc = *c;
     T pr = func_cas(a, cc, v);
     success = pr == cc;
@@ -440,6 +465,10 @@ static bool AtomicCAS(ThreadState *thr, uptr pc, volatile T *a, T *c, T v,
     else if (IsAcquireOrder(mo))
       thr->clock.Acquire(s->clock);
   }
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on) && IsAcquireOrder(mo))
+    PhaseAcquire(thr, (uptr)a, true);
+#endif
   if (success && release)
     IncrementEpoch(thr);
   return success;

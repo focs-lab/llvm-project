@@ -363,6 +363,10 @@ void ScopedInterceptor::DisableIgnoresImpl() {
 struct BlockingCall {
   explicit BlockingCall(ThreadState *thr)
       : thr(thr) {
+    // A quiet thread in a call that can return without acquiring is woken
+    // (quiet mode); a cond wait's object covers its own blocking part.
+    if (UNLIKELY(phase_on))
+      PhaseBlocking(thr);
     EnterBlockingFunc(thr);
     // When we are in a "blocking call", we process signals asynchronously
     // (right when they arrive). In this context we do not expect to be
@@ -556,6 +560,8 @@ static void SetJmp(ThreadState *thr, uptr sp) {
 }
 
 static void LongJmp(ThreadState *thr, uptr *env) {
+  if (UNLIKELY(phase_on))
+    PhaseLongJmp(thr);
   uptr sp = ExtractLongJmpSp(env);
   // Find the saved buf with matching sp.
   for (uptr i = 0; i < thr->jmp_bufs.Size(); i++) {
@@ -1060,6 +1066,8 @@ TSAN_INTERCEPTOR(int, pthread_create,
   }
   if (res == 0) {
     p.tid = ThreadCreate(thr, pc, *(uptr *)th, IsStateDetached(detached));
+    if (UNLIKELY(phase_on))
+      PhaseThreadStartFn(p.tid, (uptr)callback);
     CHECK_NE(p.tid, kMainTid);
     // Synchronization on p.tid serves two purposes:
     // 1. ThreadCreate must finish before the new thread starts.
@@ -1219,10 +1227,13 @@ template <class Fn>
 int cond_wait(ThreadState *thr, uptr pc, ScopedInterceptor *si, const Fn &fn,
               void *c, void *m) {
   MemoryAccessRange(thr, pc, (uptr)c, sizeof(uptr), false);
+  if (UNLIKELY(phase_on))
+    PhaseWaitOn(thr, (uptr)c);
   MutexUnlock(thr, pc, (uptr)m);
   int res = 0;
   // This ensures that we handle mutex lock even in case of pthread_cancel.
   // See test/tsan/cond_cancel.cpp.
+  thr->phase_wait_covered++;
   {
     // Enable signal delivery while the thread is blocked.
     BlockingCall bc(thr);
@@ -1234,6 +1245,7 @@ int cond_wait(ThreadState *thr, uptr pc, ScopedInterceptor *si, const Fn &fn,
         [](void *arg) { ((const CondMutexUnlockCtx<Fn> *)arg)->Unlock(); },
         &arg);
   }
+  thr->phase_wait_covered--;
   if (res == errno_EOWNERDEAD) MutexRepair(thr, pc, (uptr)m);
   MutexPostLock(thr, pc, (uptr)m, MutexFlagDoPreLockOnPostLock);
   return res;
@@ -1289,6 +1301,8 @@ INTERCEPTOR(int, pthread_cond_signal, void *c) {
   void *cond = init_cond(c);
   SCOPED_TSAN_INTERCEPTOR(pthread_cond_signal, cond);
   MemoryAccessRange(thr, pc, (uptr)c, sizeof(uptr), false);
+  if (UNLIKELY(phase_on))
+    PhaseCondSignal(thr, (uptr)c);
   return REAL(pthread_cond_signal)(cond);
 }
 
@@ -1296,6 +1310,8 @@ INTERCEPTOR(int, pthread_cond_broadcast, void *c) {
   void *cond = init_cond(c);
   SCOPED_TSAN_INTERCEPTOR(pthread_cond_broadcast, cond);
   MemoryAccessRange(thr, pc, (uptr)c, sizeof(uptr), false);
+  if (UNLIKELY(phase_on))
+    PhaseCondSignal(thr, (uptr)c);
   return REAL(pthread_cond_broadcast)(cond);
 }
 
@@ -1341,7 +1357,9 @@ TSAN_INTERCEPTOR(int, pthread_mutex_destroy, void *m) {
 TSAN_INTERCEPTOR(int, pthread_mutex_lock, void *m) {
   SCOPED_TSAN_INTERCEPTOR(pthread_mutex_lock, m);
   MutexPreLock(thr, pc, (uptr)m);
+  thr->phase_wait_covered++;  // an untimed lock: no blocking-call wake
   int res = BLOCK_REAL(pthread_mutex_lock)(m);
+  thr->phase_wait_covered--;
   if (res == errno_EOWNERDEAD)
     MutexRepair(thr, pc, (uptr)m);
   if (res == 0 || res == errno_EOWNERDEAD)
@@ -1404,7 +1422,9 @@ TSAN_INTERCEPTOR(int, pthread_mutex_clocklock, void *m,
 TSAN_INTERCEPTOR(int, __pthread_mutex_lock, void *m) {
   SCOPED_TSAN_INTERCEPTOR(__pthread_mutex_lock, m);
   MutexPreLock(thr, pc, (uptr)m);
+  thr->phase_wait_covered++;  // an untimed lock: no blocking-call wake
   int res = BLOCK_REAL(__pthread_mutex_lock)(m);
+  thr->phase_wait_covered--;
   if (res == errno_EOWNERDEAD)
     MutexRepair(thr, pc, (uptr)m);
   if (res == 0 || res == errno_EOWNERDEAD)
@@ -1447,7 +1467,9 @@ TSAN_INTERCEPTOR(int, pthread_spin_destroy, void *m) {
 TSAN_INTERCEPTOR(int, pthread_spin_lock, void *m) {
   SCOPED_TSAN_INTERCEPTOR(pthread_spin_lock, m);
   MutexPreLock(thr, pc, (uptr)m);
+  thr->phase_wait_covered++;  // an untimed lock: no blocking-call wake
   int res = BLOCK_REAL(pthread_spin_lock)(m);
+  thr->phase_wait_covered--;
   if (res == 0) {
     MutexPostLock(thr, pc, (uptr)m);
   }
@@ -1522,7 +1544,9 @@ TSAN_INTERCEPTOR(int, pthread_rwlock_timedrdlock, void *m, void *abstime) {
 TSAN_INTERCEPTOR(int, pthread_rwlock_wrlock, void *m) {
   SCOPED_TSAN_INTERCEPTOR(pthread_rwlock_wrlock, m);
   MutexPreLock(thr, pc, (uptr)m);
+  thr->phase_wait_covered++;  // an untimed lock: no blocking-call wake
   int res = BLOCK_REAL(pthread_rwlock_wrlock)(m);
+  thr->phase_wait_covered--;
   if (res == 0) {
     MutexPostLock(thr, pc, (uptr)m);
   }
@@ -2083,6 +2107,15 @@ static void CallUserSignalHandler(ThreadState *thr, bool sync, bool acquire,
   // in_symbolizer we can get memory allocated with one being
   // feed with another, which can cause more crashes.
   int in_symbolizer = thr->in_symbolizer;
+  // This code races with sigaction. Be careful to not read sa_sigaction twice:
+  // the handler the phase guard attests is the one called (A45a L4). Also
+  // need to remember pc for reporting before the call, because the handler can
+  // reset it.
+  volatile uptr pc = (sigactions[sig].sa_flags & SA_SIGINFO)
+                         ? (uptr)sigactions[sig].sigaction
+                         : (uptr)sigactions[sig].handler;
+  if (UNLIKELY(phase_on))
+    PhaseHandlerEnter(thr, pc, sync);
   if (!ctx->after_multithreaded_fork) {
     thr->ignore_reads_and_writes = 0;
     thr->fast_state.ClearIgnoreBit();
@@ -2093,12 +2126,6 @@ static void CallUserSignalHandler(ThreadState *thr, bool sync, bool acquire,
   // Ensure that the handler does not spoil errno.
   const int saved_errno = errno;
   errno = 99;
-  // This code races with sigaction. Be careful to not read sa_sigaction twice.
-  // Also need to remember pc for reporting before the call,
-  // because the handler can reset it.
-  volatile uptr pc = (sigactions[sig].sa_flags & SA_SIGINFO)
-                         ? (uptr)sigactions[sig].sigaction
-                         : (uptr)sigactions[sig].handler;
   if (pc != sig_dfl && pc != sig_ign) {
     // The callback can be either sa_handler or sa_sigaction.
     // They have different signatures, but we assume that passing
@@ -2109,6 +2136,8 @@ static void CallUserSignalHandler(ThreadState *thr, bool sync, bool acquire,
     thr->ignore_reads_and_writes = ignore_reads_and_writes;
     if (ignore_reads_and_writes)
       thr->fast_state.SetIgnoreBit();
+    if (UNLIKELY(phase_on))
+      PhaseHandlerExit(thr);
     thr->ignore_interceptors = ignore_interceptors;
     thr->ignore_sync = ignore_sync;
 #if !SANITIZER_APPLE
@@ -2460,7 +2489,11 @@ static void HandleRecvmsg(ThreadState *thr, uptr pc,
   ({                                              \
     CheckNoDeepBind(filename, flag);              \
     ThreadIgnoreBegin(thr, 0);                    \
+    if (UNLIKELY(phase_on))                       \
+      PhaseDlopen(true);                          \
     void *res = REAL(dlopen)(filename, flag);     \
+    if (UNLIKELY(phase_on))                       \
+      PhaseDlopen(false);                         \
     ThreadIgnoreEnd(thr);                         \
     res;                                          \
   })

@@ -147,6 +147,10 @@ Tid ThreadCreate(ThreadState *thr, uptr pc, uptr uid, bool detached) {
   }
   Tid tid = ctx->thread_registry.CreateThread(uid, detached, parent, &arg);
   DPrintf("#%d: ThreadCreate tid=%d uid=%zu\n", parent, tid, uid);
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on) && tid != kMainTid)
+    PhaseThreadCreated(thr, tid);
+#endif
   return tid;
 }
 
@@ -172,6 +176,10 @@ void ThreadStart(ThreadState *thr, Tid tid, tid_t os_id,
   // NOTE: __tsan_active_thread_count is incremented in ThreadCreate.
 
   ctx->thread_registry.StartThread(tid, os_id, thread_type, thr);
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on) && tid != kMainTid)
+    PhaseThreadStarted(thr);
+#endif
 #if !SANITIZER_GO
   // Main starts as the only thread (ThreadCreate has counted just it).
   SetDynstcSingle(
@@ -239,6 +247,10 @@ void ThreadContext::OnStarted(void *arg) {
 }
 
 void ThreadFinish(ThreadState *thr) {
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on) && thr->tid != kMainTid)
+    PhaseThreadFinished(thr);
+#endif
   DPrintf("#%d: ThreadFinish\n", thr->tid);
   ThreadCheckIgnore(thr);
   if (thr->stk_addr && thr->stk_size)
@@ -387,6 +399,10 @@ void ThreadJoin(ThreadState *thr, uptr pc, Tid tid) {
   if (before == 2 && flags()->dynstc_rt &&
       !atomic_load(&dynstc_chain_broken, memory_order_relaxed))
     SetDynstcSingle(thr, true);
+#endif
+#if !SANITIZER_GO
+  if (UNLIKELY(phase_on))
+    PhaseThreadJoined(thr, tid);
 #endif
 }
 

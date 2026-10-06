@@ -20,7 +20,11 @@
 // exported.
 // This code linked into the main executable when -fsanitize=thread is in
 // the link flags. It can only use exported interface functions.
+// Not __tsan_init: that entry marks a module built without quiet words
+// (tsan_phase.cpp), and the preinit is the runtime's own.
+extern "C" void __tsan_preinit_init();
+
 __attribute__((section(".preinit_array"), used))
-void (*__local_tsan_preinit)(void) = __tsan_init;
+void (*__local_tsan_preinit)(void) = __tsan_preinit_init;
 
 #endif

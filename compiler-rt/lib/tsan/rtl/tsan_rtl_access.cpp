@@ -19,6 +19,49 @@
 
 namespace __tsan {
 
+// The ignore branch of the access paths: an ignored access returns, but a
+// quiet thread's trap (quiet mode, tsan_phase.cpp) goes on to record it.
+// may_stay: an atomic or interceptor access, which keeps the thread quiet if
+// it lies inside a registered object.
+#if !SANITIZER_GO
+#  define PHASE_IGNORED(thr, addr, size, may_stay) \
+    (!PhaseTrap(thr, pc, addr, size, may_stay))
+#else
+#  define PHASE_IGNORED(thr, addr, size, may_stay) true
+#endif
+
+// The slow side of the access paths' one-mask test (FastState::SkipsAccesses:
+// the ignore bit or the single bit, one test of the word already in a
+// register). With the phase guard either bit can mean something else: the
+// ignore bit a quiet thread's trap, which PhaseTrap records; the single bit
+// the main thread's phase skip (SetPhaseSkip), which only compiled code obeys,
+// dynstc_single being clear. True if the access is skipped; otherwise
+// fast_state is the word to check it with, its single bit cleared, so the
+// paths' Shadow::KeepSingle words stay right.
+ALWAYS_INLINE bool SkippedAfterMask(ThreadState* thr, uptr pc, uptr addr,
+                                    uptr size, bool may_stay,
+                                    FastState& fast_state) {
+#if SANITIZER_GO
+  return true;  // Go sets only the ignore bit
+#else
+  if (fast_state.GetIgnoreBit()) {
+    if (PHASE_IGNORED(thr, addr, size, may_stay))
+      return true;
+    // Recorded. A trap that keeps the thread quiet leaves the ignore bit in
+    // thr->fast_state (the trap stays armed), but the word must not carry it:
+    // bit 31 is the shadow's is_atomic, and a range inside a registered
+    // object recorded as atomic hides its race with another thread's atomic
+    // (A47a M1). An atomic access keeps is_atomic from its type.
+    fast_state = thr->fast_state;
+    fast_state.ClearIgnoreBit();
+  }
+  if (thr->dynstc_single)  // see ThreadState::dynstc_single
+    return true;
+  fast_state.SetSingleBit(false);
+  return false;
+#endif
+}
+
 ALWAYS_INLINE USED bool TryTraceMemoryAccess(ThreadState* thr, uptr pc,
                                              uptr addr, uptr size,
                                              AccessType typ) {
@@ -549,14 +592,17 @@ ALWAYS_INLINE USED void MemoryAccess(ThreadState* thr, uptr pc, uptr addr,
            DumpShadow(memBuf[3], shadow_mem[3]));
 
   FastState fast_state = thr->fast_state;
+  // The ignore bit or the single bit, in one test of the word already in a
+  // register, ahead of the hit test: the ignore bit doubles as the access
+  // word's is_atomic bit, so an ignored plain access could equal an atomic
+  // record of the same epoch, and a quiet thread's trap must not be missed.
+  if (UNLIKELY(fast_state.SkipsAccesses()) &&
+      SkippedAfterMask(thr, pc, addr, size, typ & kAccessAtomic, fast_state))
+    return;
   Shadow cur(fast_state, addr, size, typ, Shadow::KeepSingle());
 
   LOAD_CURRENT_SHADOW(cur, shadow_mem);
   if (LIKELY(ContainsSameAccess(shadow_mem, cur, shadow, access, typ)))
-    return;
-  // The ignore bit, or the single bit (ThreadState::dynstc_single's copy),
-  // in one test of the word already in a register.
-  if (UNLIKELY(fast_state.SkipsAccesses()))
     return;
   if (!TryTraceMemoryAccess(thr, pc, addr, size, typ))
     return TraceRestartMemoryAccess(thr, pc, addr, size, typ);
@@ -571,12 +617,18 @@ ALWAYS_INLINE void MemoryAccessGivenTest(ThreadState* thr, uptr pc, uptr addr,
                                          uptr size, AccessType typ,
                                          RawShadow* shadow_mem, u32 cur_raw) {
   Shadow cur(static_cast<RawShadow>(cur_raw));
+  FastState fast_state = thr->fast_state;
+  if (UNLIKELY(fast_state.SkipsAccesses())) {
+    if (SkippedAfterMask(thr, pc, addr, size, typ & kAccessAtomic, fast_state))
+      return;
+    // Checked after all (a quiet thread's trap, A45a R5 and L3, or the main
+    // thread's phase skip): the caller's word carried the ignore bit, which the
+    // shadow word reads as is_atomic, or the single bit, read as is_read, so
+    // it is rebuilt from the fast state the slow side left; the shadow is
+    // loaded after the trap, which took the phase lock and may have reported.
+    cur = Shadow(fast_state, addr, size, typ, Shadow::KeepSingle());
+  }
   LOAD_CURRENT_SHADOW(cur, shadow_mem);
-  // cur_raw is the fast state with the access's bits, loaded with no runtime
-  // call since: if it carries the single bit (Shadow's read bit), the bit is
-  // still set, the test returns, and cur is never used.
-  if (UNLIKELY(thr->fast_state.SkipsAccesses()))
-    return;
   if (!TryTraceMemoryAccess(thr, pc, addr, size, typ))
     return TraceRestartMemoryAccess(thr, pc, addr, size, typ);
   CheckRaces(thr, shadow_mem, cur, shadow, access, typ);
@@ -684,9 +736,8 @@ ALWAYS_INLINE USED void MemoryAccess16(ThreadState* thr, uptr pc, uptr addr,
                                        AccessType typ) {
   const uptr size = 16;
   FastState fast_state = thr->fast_state;
-  // The ignore and single bits; past this test both are 0, so the words
-  // below need not clear the single bit (Shadow::KeepSingle).
-  if (UNLIKELY(fast_state.SkipsAccesses()))
+  if (UNLIKELY(fast_state.SkipsAccesses()) &&
+      SkippedAfterMask(thr, pc, addr, size, typ & kAccessAtomic, fast_state))
     return;
   Shadow cur(fast_state, 0, 8, typ, Shadow::KeepSingle());
   RawShadow* shadow_mem = MemToShadow(addr);
@@ -727,9 +778,8 @@ ALWAYS_INLINE USED void UnalignedMemoryAccess(ThreadState* thr, uptr pc,
                                               AccessType typ) {
   DCHECK_LE(size, 8);
   FastState fast_state = thr->fast_state;
-  // The ignore and single bits; past this test both are 0, so the words
-  // below need not clear the single bit (Shadow::KeepSingle).
-  if (UNLIKELY(fast_state.SkipsAccesses()))
+  if (UNLIKELY(fast_state.SkipsAccesses()) &&
+      SkippedAfterMask(thr, pc, addr, size, typ & kAccessAtomic, fast_state))
     return;
   RawShadow* shadow_mem = MemToShadow(addr);
   bool traced = false;
@@ -828,6 +878,10 @@ void MemoryResetRange(ThreadState* thr, uptr pc, uptr addr, uptr size) {
 }
 
 void MemoryRangeFreed(ThreadState* thr, uptr pc, uptr addr, uptr size) {
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->phase_quiet))
+    PhaseQuietEnd(thr);
+#endif
 #if TSAN_REX_FILTER
   // Remove all address entries from the filter to consider memory reuse
   if (g_filter)
@@ -878,6 +932,10 @@ void MemoryRangeFreed(ThreadState* thr, uptr pc, uptr addr, uptr size) {
 }
 
 void MemoryRangeImitateWrite(ThreadState* thr, uptr pc, uptr addr, uptr size) {
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->phase_quiet))
+    PhaseQuietEnd(thr);
+#endif
   DCHECK_EQ(addr % kShadowCell, 0);
   size = RoundUp(size, kShadowCell);
   TraceMemoryAccessRange(thr, pc, addr, size, kAccessWrite);
@@ -887,6 +945,10 @@ void MemoryRangeImitateWrite(ThreadState* thr, uptr pc, uptr addr, uptr size) {
 
 void MemoryRangeImitateWriteOrResetRange(ThreadState* thr, uptr pc, uptr addr,
                                          uptr size) {
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->phase_quiet))
+    PhaseQuietEnd(thr);
+#endif
   if (thr->ignore_reads_and_writes == 0)
     MemoryRangeImitateWrite(thr, pc, addr, size);
   else
@@ -949,10 +1011,13 @@ void MemoryAccessRangeT(ThreadState* thr, uptr pc, uptr addr, uptr size) {
     return;
 
   FastState fast_state = thr->fast_state;
-  // The ignore and single bits; past this test both are 0, so the words
-  // below need not clear the single bit (Shadow::KeepSingle).
-  if (UNLIKELY(fast_state.SkipsAccesses()))
+  if (UNLIKELY(fast_state.SkipsAccesses()) &&
+      SkippedAfterMask(thr, pc, addr, size, true, fast_state))
     return;
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->phase_skip) && PhaseRangeSkips(thr, addr, size, !is_read))
+    return;
+#endif
 
   if (!TryTraceMemoryAccessRange(thr, pc, addr, size, typ))
     return RestartMemoryAccessRange<is_read>(thr, pc, addr, size);
@@ -1011,8 +1076,16 @@ void MemoryAccessRangeAllT(ThreadState* thr, uptr pc, uptr addr, uptr size) {
       (is_read ? kAccessRead : kAccessWrite) | kAccessKeepOnRace;
   RawShadow* shadow_mem = MemToShadow(addr);
   FastState fast_state = thr->fast_state;
-  if (UNLIKELY(fast_state.GetIgnoreBit()))
+  if (UNLIKELY(fast_state.GetIgnoreBit())) {
+    if (PHASE_IGNORED(thr, addr, size, true))
+      return;
+    fast_state = thr->fast_state;
+    fast_state.ClearIgnoreBit();  // as in SkippedAfterMask (A47a M1)
+  }
+#if !SANITIZER_GO
+  if (UNLIKELY(thr->phase_skip) && PhaseRangeSkips(thr, addr, size, !is_read))
     return;
+#endif
   if (!TryTraceMemoryAccessRange(thr, pc, addr, size, typ))
     return RestartMemoryAccessRangeAll<is_read>(thr, pc, addr, size);
 

@@ -299,6 +299,31 @@ struct ThreadState {
 
   const ReportDesc *current_report;
 
+#if !SANITIZER_GO
+  // Phase guard (flag phase_guard): set on the main thread only, in its own
+  // runtime calls, while every other live thread is parked and acknowledged
+  // (redis-phase-guard design); the fast state's single bit is
+  // dynstc_single || phase_skip, so code built with
+  // -tsan-inline-hit-test-skip-single=fs skips main's plain checks inline.
+  // dynstc_single, which the runtime's own paths read, is not touched: ranges,
+  // atomics and interceptors stay checked. At the end of the struct, so no
+  // offset the inline hit test relies on moves.
+  u32 phase_skip;
+  // Quiet mode (tsan_phase.cpp), on non-main threads: phase_quiet is 1 from
+  // one of the thread's releases until its next recorded access, which the
+  // fast state's ignore bit traps (2: the start-up trap from
+  // __tsan_phase_startup_end to the thread's first release); phase_wait_addr is the object the thread
+  // last waited on (an acquire load's address, a mutex it locks, a cond it
+  // waits on); phase_wait_covered marks the blocking part of a cond wait or
+  // an untimed lock, which returns only through an acquire of that object
+  // (its releases wake the thread), so it is no blocking-call wake;
+  // phase_attested_handler counts attested signal handlers running on it.
+  u8 phase_quiet;
+  u8 phase_wait_covered;
+  u8 phase_attested_handler;
+  atomic_uintptr_t phase_wait_addr;
+#endif
+
   explicit ThreadState(Tid tid);
 
 #if TSAN_EVICTION_STATS
@@ -323,11 +348,49 @@ inline bool LoObjEnabled() { return atomic_load_relaxed(&lo_obj_enabled); }
 #if !SANITIZER_GO
 // The flag and its copy in the fast state change together, in the thread's
 // own runtime calls: the inline hit test reads either one
-// (-tsan-inline-hit-test-skip-single, =fs the copy) and relies on both.
+// (-tsan-inline-hit-test-skip-single, =fs the copy) and relies on both. The
+// copy is also set while the phase guard lets the thread skip (phase_skip);
+// both are written only by the thread itself.
 ALWAYS_INLINE void SetDynstcSingle(ThreadState *thr, bool single) {
   thr->dynstc_single = single;
-  thr->fast_state.SetSingleBit(single);
+  thr->fast_state.SetSingleBit(single || thr->phase_skip);
 }
+
+// The phase guard's half of the single bit (main thread only, in its own
+// runtime calls).
+ALWAYS_INLINE void SetPhaseSkip(ThreadState *thr, bool skip) {
+  thr->phase_skip = skip;
+  thr->fast_state.SetSingleBit(thr->dynstc_single || skip);
+}
+
+// Quiet mode (tsan_phase.cpp). Call sites test phase_on first, so with the
+// flag off the cost is that test (and nothing on the hit path).
+extern bool phase_on;
+void PhaseInit();
+void PhaseRelease(ThreadState *thr, uptr addr);
+void PhaseAcquire(ThreadState *thr, uptr addr, bool learn_wait);
+void PhaseWaitOn(ThreadState *thr, uptr addr);
+void PhaseCondSignal(ThreadState *thr, uptr cond);
+void PhaseBlocking(ThreadState *thr);
+// The ignore branch of an access path: whether to go on and record the
+// access (a quiet thread's trap), or return as an ignored access.
+bool PhaseTrap(ThreadState *thr, uptr pc, uptr addr, uptr size, bool may_stay);
+// A quiet thread's event that is a recorded access without a trap (free,
+// allocation, thread creation, an unattested handler): end quiet first.
+void PhaseQuietEnd(ThreadState *thr,
+                   const char *why = "a free, an allocation or a thread creation");
+void PhaseLongJmp(ThreadState *thr);
+void PhaseHandlerEnter(ThreadState *thr, uptr handler, bool sync);
+bool PhaseRangeSkips(ThreadState *thr, uptr addr, uptr size, bool write);
+void PhaseHandlerExit(ThreadState *thr);
+void PhaseThreadCreated(ThreadState *thr, Tid tid);
+void PhaseThreadStartFn(Tid tid, uptr fn);
+void PhaseThreadStarted(ThreadState *thr);
+void PhaseThreadFinished(ThreadState *thr);
+void PhaseThreadJoined(ThreadState *thr, Tid tid);
+void PhaseNoteReset();
+void PhaseDlopen(bool begin);
+void PhasePrintStats();
 #endif
 
 #if !SANITIZER_GO

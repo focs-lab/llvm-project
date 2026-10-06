@@ -55,6 +55,7 @@ set(TSAN_SOURCES
   tsan_md5.cpp
   tsan_mman.cpp
   tsan_mutexset.cpp
+  tsan_phase.cpp
   tsan_report.cpp
   tsan_rtl.cpp
   tsan_rtl_access.cpp

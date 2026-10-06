@@ -20,7 +20,17 @@
 
 using namespace __tsan;
 
-void __tsan_init() { Initialize(cur_thread_init()); }
+// A module built without quiet words or a phase spec: quiet mode stays off for
+// the process (tsan_phase.cpp). The runtime's own preinit has its own entry.
+#if !SANITIZER_GO
+extern "C" void __tsan_note_plain_init();
+#endif
+void __tsan_init() {
+#if !SANITIZER_GO
+  __tsan_note_plain_init();
+#endif
+  Initialize(cur_thread_init());
+}
 
 void __tsan_flush_memory() {
   FlushShadowMemory();

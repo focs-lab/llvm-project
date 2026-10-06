@@ -118,6 +118,32 @@ void __tsan_read_range_all(void *addr, unsigned long size);
 SANITIZER_INTERFACE_ATTRIBUTE
 void __tsan_write_range_all(void *addr, unsigned long size);
 
+// Phase guard (flag phase_guard), called by code built with
+// -tsan-phase-guard-spec: register the park objects (kind 1 spin atomic,
+// 2 park mutex, 3 park cond), mark a thread's park region, or switch the guard
+// off for good.
+SANITIZER_INTERFACE_ATTRIBUTE
+void __tsan_phase_register(void *base, unsigned long count,
+                           unsigned long stride, unsigned long size,
+                           unsigned kind);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_park(void);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_unpark(void);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_latch_off(void);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_quiet_end(void);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_startup_end(void);
+// The quiet-thread mode: a module's runtime init with its report, and a
+// function the compiler checked (kind 1 start routine, 2 signal handler).
+SANITIZER_INTERFACE_ATTRIBUTE
+void __tsan_phase_init(unsigned long spec_hash, unsigned features);
+SANITIZER_INTERFACE_ATTRIBUTE
+void __tsan_phase_attest(unsigned kind, void *fn, unsigned long spec_hash);
+// Lock-scoped accesses (the spec's lock-scoped objects under their mutex):
+// recorded as usual, they never end a quiet period.
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_ls_read(void *addr, unsigned long size);
+SANITIZER_INTERFACE_ATTRIBUTE void __tsan_phase_ls_write(void *addr, unsigned long size);
+// Tests only: whether the calling (main) thread skips its plain checks now.
+SANITIZER_INTERFACE_ATTRIBUTE int __tsan_phase_skipping(void);
+
 // The check of a write that covers deleted checks (removal-mode dominance):
 // like __tsan_writeN, but the record is stored even when it reports a race.
 SANITIZER_INTERFACE_ATTRIBUTE void __tsan_write1_keep(void *addr);
